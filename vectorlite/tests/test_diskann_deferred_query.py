@@ -4126,16 +4126,49 @@ def _stream_budget():
     pytest.fail("no BlobStreaming budget in the calibrated ladder")
 
 
-def test_generation_codes_missing_mid_stream_slab_is_corrupt():
-    """D3/D9: a mid-stream slab deleted under BlobStreaming fails closed.
+def test_generation_codes_missing_entry_slab_is_corrupt_when_streaming():
+    """D3/D9: the entry slab deleted under BlobStreaming fails closed.
 
     The streaming reader reopens each slab by key instead of bulk-loading the
     generation, so a missing row surfaces as an ambiguous reopen error. The
     bounded SQL probe then confirms the row is gone and converts it to
     SQLITE_CORRUPT rather than letting the traversal read unverified bytes.
+
+    The victim is the first code slab, not an arbitrary mid-stream one. Codes are
+    packed in medoid-BFS order, so that slab holds the frozen medoid's first
+    neighbours: every admitted traversal expands the root and scores them, which
+    makes the read a property of the layout rather than of how far a particular
+    query walks. A mid-stream slab only fails closed when the walk happens to
+    reach it, so selecting one by index would make the test depend on graph
+    shape and on code-generation-sensitive pruning decisions.
     """
     budget = _stream_budget()
     db, _ = _quantized_fixture(budget)
+    try:
+        generation = _code_generation(db)
+        header = decode_code_header(_code_header(db))
+        assert header["code_slabs"] >= 3, header
+        entry_slab = header["param_chunks"] + 1
+        db.execute(
+            f"DELETE FROM {CODES_SUFFIX} WHERE slab_key=?",
+            ((generation << 32) | entry_slab,),
+        )
+        error = _assert_corrupt_query(db)
+        assert "slab" in str(error).lower() or "missing" in str(error).lower(), error
+    finally:
+        db.close()
+
+
+def test_generation_codes_missing_mid_slab_is_corrupt_when_bulk_loading():
+    """D3/D10: a mid-stream slab deleted under the bulk store fails closed.
+
+    At the default budget the whole generation is bulk-loaded before the
+    traversal starts, so the reader validates the declared slab population and
+    every slab length up front: the missing row is a count mismatch regardless of
+    which nodes the query would have visited. This keeps mid-stream coverage
+    without inheriting the coverage dependence of a lazy per-slab reader.
+    """
+    db, _ = _quantized_fixture()
     try:
         generation = _code_generation(db)
         header = decode_code_header(_code_header(db))

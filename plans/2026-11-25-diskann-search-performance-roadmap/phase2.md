@@ -695,3 +695,38 @@ Confirmed by user on 2026-11-28 (3 independent smart-tier reviewers):
 |---|---|---|
 | `MemoizedBlob` used infallible `vec![...]` allocation and lacked direct-slice read specification | Sol #1 | Specified fallible `codec::reserve` + `resize` with `handle.close()` on `SQLITE_NOMEM`, direct `&mut codes[start..end]` `BlobHandle::read` after `handle.bytes()? == expected_slab_bytes`, `loaded[slab_idx] = true` only after exact-length read succeeds, and a nonconsecutive-revisit zero-second-read test (D10 §2, T7b). |
 | Moving reduced-`K` fixture to `7,681D` still bisected whole-query `SQLITE_TOOBIG` rather than quantizer admission | Sol #2 | Kept whole-query `SQLITE_TOOBIG` test separately; specified counter-bracketed `7,681D` (`M=1921, K=2`) quantizer-admission test using Debug `code_*` and `rerank_reads` counters (below: FP32 fallback succeeds with 0 code/rerank reads; at/above: PQ traversal + rerank execute; 0-ULP identical distances on both sides) (T7b). |
+
+## 15. Post-approval CI fix (test-only)
+
+The first CI run of PR #60 failed one Python test on `macos-15`
+(`test_generation_codes_missing_mid_stream_slab_is_corrupt`, `DID NOT RAISE
+DatabaseError`); `ubuntu-latest` and `windows-latest` passed. No product code,
+plan commitment, gate or threshold changed.
+
+Root cause: the test deleted a code slab chosen **by index**
+(`param_chunks + 1 + code_slabs // 2`) under the calibrated `BlobStreaming`
+budget and required the query to fail closed. A lazy per-slab reader only
+authenticates the slabs the traversal actually reaches, so that expectation is a
+property of the graph shape (codes are packed in medoid-BFS order, and the slab a
+node lands in follows that order) rather than of the D3/D9 authentication
+contract. Pruning decisions are code-generation sensitive, so a different runner
+toolchain can move the victim slab outside the visited set — the documented
+"untouched missing/short slabs on streaming routes are recall-only" boundary,
+not a corruption escape.
+
+Fix (`vectorlite/tests/test_diskann_deferred_query.py`, tests only):
+
+| Test | Route | Victim | Why it is layout-independent |
+|---|---|---|---|
+| `test_generation_codes_missing_entry_slab_is_corrupt_when_streaming` | calibrated `BlobStreaming` budget | first code slab (`param_chunks + 1`) | it holds the frozen medoid's first neighbours, and every admitted traversal expands the root and scores them, so the reopen always happens |
+| `test_generation_codes_missing_mid_slab_is_corrupt_when_bulk_loading` | default (bulk) budget | mid code slab | the whole generation is bulk-loaded before traversal, so the missing row is a declared-population/geometry mismatch |
+
+Both splits were verified to reach the intended reader through the returned
+error text: the streaming case reports `DiskANN quantized code slab is missing`
+from the bounded SQL probe behind `reopen_failure`, while the bulk case reports a
+`load_bulk_codes` length/population mismatch — a different message from a
+different function, so each test pins its own route.
+
+Verification after the change — Debug and Release, `891 passed, 14 skipped` on
+both; the counts moved by one because the single test became two.
+
