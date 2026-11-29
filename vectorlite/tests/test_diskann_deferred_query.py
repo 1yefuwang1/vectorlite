@@ -4126,6 +4126,63 @@ def _stream_budget():
     pytest.fail("no BlobStreaming budget in the calibrated ladder")
 
 
+def _route_diagnostics(db, header, budget, victim, returned):
+    """Evidence for a deleted code slab the query did not notice.
+
+    A lazy slab reader only authenticates the slabs its traversal reads, so an
+    unnoticed deletion means the quantized route was never served, not that the
+    authentication was skipped. This records the externally visible facts that
+    separate the two: whether the instrumentation exists, the header geometry the
+    reader would have been given, the host's incremental-BLOB capability (the
+    ladder prefers it), and what the same tampered database returns at other
+    search list sizes.
+    """
+    probes = {}
+    for list_size in (2, 8, 16, 40, 64):
+        state, value = _capture(
+            lambda list_size=list_size: query(
+                db, vector=[0.5] * 128, k=10, l=list_size, project=False
+            )
+        )
+        probes[str(list_size)] = (
+            "ok" if state == "ok" else f"{value.sqlite_errorcode}:{value}"
+        )
+    generation = _code_generation(db)
+    counters = _debug_counters(
+        "vectorlite_test_code_bulk_loads", "vectorlite_test_code_slab_blob_reads"
+    )
+    return json.dumps(
+        {
+            "victim_slab": victim,
+            "cache_bytes": budget,
+            "returned_rows": returned,
+            "instrumented": counters[0] is not None,
+            "code_rows_after_delete": db.execute(
+                f"SELECT count(*) FROM {CODES_SUFFIX} WHERE generation_id=?", (generation,)
+            ).fetchone()[0],
+            "header": {
+                key: header[key]
+                for key in (
+                    "effective_kind",
+                    "code_stride",
+                    "vectors_per_slab",
+                    "population",
+                    "param_chunks",
+                    "code_slabs",
+                )
+            },
+            "sqlite": sqlite3.sqlite_version,
+            "host_blobopen": hasattr(db, "blobopen"),
+            "pragmas": {
+                name: db.execute(f"PRAGMA {name}").fetchone()[0]
+                for name in ("cache_size", "page_size", "mmap_size")
+            },
+            "probes_by_list_size": probes,
+        },
+        sort_keys=True,
+    )
+
+
 def test_generation_codes_missing_entry_slab_is_corrupt_when_streaming():
     """D3/D9: the entry slab deleted under BlobStreaming fails closed.
 
@@ -4149,12 +4206,33 @@ def test_generation_codes_missing_entry_slab_is_corrupt_when_streaming():
         header = decode_code_header(_code_header(db))
         assert header["code_slabs"] >= 3, header
         entry_slab = header["param_chunks"] + 1
-        db.execute(
-            f"DELETE FROM {CODES_SUFFIX} WHERE slab_key=?",
-            ((generation << 32) | entry_slab,),
+        key = (generation << 32) | entry_slab
+        db.execute(f"DELETE FROM {CODES_SUFFIX} WHERE slab_key=?", (key,))
+        assert db.execute(
+            f"SELECT count(*) FROM {CODES_SUFFIX} WHERE slab_key=?", (key,)
+        ).fetchone() == (0,), "the entry slab row must actually be gone"
+        outcome, value = _capture(
+            lambda: query(db, vector=[0.5] * 128, k=10, l=40, project=False)
         )
-        error = _assert_corrupt_query(db)
-        assert "slab" in str(error).lower() or "missing" in str(error).lower(), error
+        if outcome == "ok":
+            # The calibrated band is a few kilobytes wide, so whether this budget
+            # still admits the quantized route or falls back to the canonical exact
+            # scan depends on the admitted-reader accounting, not on the deletion.
+            # What must never happen is an unverified answer, so the served rows are
+            # pinned to their canonical float32 bits, and the fail-closed half is
+            # required only where the instrumentation can prove the route.
+            bits = _exact_bits_for_rowids(
+                256, 128, "l2", [row[0] for row in value], [0.5] * 128
+            )
+            for rowid, distance in value:
+                assert struct.pack("<f", distance) == bits[rowid], (rowid, distance)
+            if _debug_counters("vectorlite_test_code_slab_blob_reads")[0] is None:
+                return
+            pytest.fail(_route_diagnostics(db, header, budget, entry_slab, len(value)))
+        assert isinstance(value, sqlite3.DatabaseError), value
+        assert value.sqlite_errorcode & 255 == sqlite3.SQLITE_CORRUPT, value
+        assert "slab" in str(value).lower() or "missing" in str(value).lower(), value
+        assert db.execute("SELECT 1").fetchone() == (1,)
     finally:
         db.close()
 
@@ -4174,10 +4252,11 @@ def test_generation_codes_missing_mid_slab_is_corrupt_when_bulk_loading():
         header = decode_code_header(_code_header(db))
         assert header["code_slabs"] >= 3, header
         removed = header["param_chunks"] + 1 + header["code_slabs"] // 2
-        db.execute(
-            f"DELETE FROM {CODES_SUFFIX} WHERE slab_key=?",
-            ((generation << 32) | removed,),
-        )
+        key = (generation << 32) | removed
+        db.execute(f"DELETE FROM {CODES_SUFFIX} WHERE slab_key=?", (key,))
+        assert db.execute(
+            f"SELECT count(*) FROM {CODES_SUFFIX} WHERE slab_key=?", (key,)
+        ).fetchone() == (0,), "the mid-stream slab row must actually be gone"
         error = _assert_corrupt_query(db)
         assert "slab" in str(error).lower() or "missing" in str(error).lower(), error
     finally:

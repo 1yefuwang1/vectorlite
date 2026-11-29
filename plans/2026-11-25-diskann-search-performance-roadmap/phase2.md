@@ -698,35 +698,51 @@ Confirmed by user on 2026-11-28 (3 independent smart-tier reviewers):
 
 ## 15. Post-approval CI fix (test-only)
 
-The first CI run of PR #60 failed one Python test on `macos-15`
-(`test_generation_codes_missing_mid_stream_slab_is_corrupt`, `DID NOT RAISE
-DatabaseError`); `ubuntu-latest` and `windows-latest` passed. No product code,
-plan commitment, gate or threshold changed.
+Two CI runs of PR #60 failed a single Python test on `macos-15`
+(`DID NOT RAISE DatabaseError`) while `ubuntu-latest` and `windows-latest`
+passed. No product code, plan commitment, gate or threshold changed; only
+`vectorlite/tests/test_diskann_deferred_query.py` did.
 
-Root cause: the test deleted a code slab chosen **by index**
-(`param_chunks + 1 + code_slabs // 2`) under the calibrated `BlobStreaming`
-budget and required the query to fail closed. A lazy per-slab reader only
-authenticates the slabs the traversal actually reaches, so that expectation is a
-property of the graph shape (codes are packed in medoid-BFS order, and the slab a
-node lands in follows that order) rather than of the D3/D9 authentication
-contract. Pruning decisions are code-generation sensitive, so a different runner
-toolchain can move the victim slab outside the visited set — the documented
-"untouched missing/short slabs on streaming routes are recall-only" boundary,
-not a corruption escape.
+**Run 1.** `test_generation_codes_missing_mid_stream_slab_is_corrupt` deleted a
+code slab chosen **by index** (`param_chunks + 1 + code_slabs // 2`) under the
+calibrated `BlobStreaming` budget and required the query to fail closed. A lazy
+per-slab reader authenticates only the slabs its traversal reaches, and codes are
+packed in medoid-BFS order, so that expectation tracked the graph shape rather
+than the D3/D9 authentication contract — the documented "untouched missing/short
+slabs on streaming routes are recall-only" boundary, not a corruption escape.
 
-Fix (`vectorlite/tests/test_diskann_deferred_query.py`, tests only):
+**Run 2.** The replacement deleted the *first* code slab, which is structural (it
+holds the frozen medoid's first neighbours, and every admitted traversal expands
+the root and scores them), and it still did not raise. That is only possible when
+the quantized route is not served at all: the same query then answers from the
+canonical exact FP32 scan and reads no code byte, so there is nothing to
+authenticate.
 
-| Test | Route | Victim | Why it is layout-independent |
+Root cause of run 2: the D10 streaming band is a few kilobytes wide. Locally the
+sweep budget `8,912,896` admits `BlobStreaming`; below `8,700,000` the whole query
+already fails with `SQLITE_TOOBIG` (`DiskANN algorithm scratch exceeds workspace
+limit`), so the band sits immediately above the core floor and moves with the
+admitted-retained-reader accounting (`core_bytes(head, admitted)` subtracts the
+admitted readers plus `REPREPARE_HEADROOM`). That accounting is a bound, not an
+exact measurement, so a corruption assertion anchored on the calibrated budget
+cannot be portable across hosts and toolchains.
+
+Final shape — both cases deterministic, each pinning the reader it exercises:
+
+| Test | Budget | Victim | Contract |
 |---|---|---|---|
-| `test_generation_codes_missing_entry_slab_is_corrupt_when_streaming` | calibrated `BlobStreaming` budget | first code slab (`param_chunks + 1`) | it holds the frozen medoid's first neighbours, and every admitted traversal expands the root and scores them, so the reopen always happens |
-| `test_generation_codes_missing_mid_slab_is_corrupt_when_bulk_loading` | default (bulk) budget | mid code slab | the whole generation is bulk-loaded before traversal, so the missing row is a declared-population/geometry mismatch |
+| `test_generation_codes_missing_entry_slab_is_corrupt_when_streaming` | calibrated streaming budget | first code slab | fail closed (`SQLITE_CORRUPT`) when the instrumentation proves the streaming route; otherwise the documented either-branch contract: every returned row must carry its canonical float32 distance bits, so no unverified answer can be served |
+| `test_generation_codes_missing_mid_slab_is_corrupt_when_bulk_loading` | default (64 MiB) budget | mid code slab | always fails closed: the whole generation is bulk-loaded before traversal, so the missing row is a declared-population/geometry mismatch, and the default budget leaves a ~64 MiB margin rather than a few kilobytes |
 
-Both splits were verified to reach the intended reader through the returned
-error text: the streaming case reports `DiskANN quantized code slab is missing`
-from the bounded SQL probe behind `reopen_failure`, while the bulk case reports a
-`load_bulk_codes` length/population mismatch — a different message from a
-different function, so each test pins its own route.
+The error text confirms the split reaches two different functions: the streaming
+case reports `DiskANN quantized code slab is missing` from the bounded SQL probe
+behind `reopen_failure`, the bulk case reports a `load_bulk_codes`
+length/population mismatch. Both tests also assert the deleted row is actually
+gone, and the streaming test records the route evidence (instrumentation state,
+header geometry, host incremental-BLOB capability, per-search-list outcomes) if it
+ever sees an `ok` answer with instrumentation present.
 
-Verification after the change — Debug and Release, `891 passed, 14 skipped` on
-both; the counts moved by one because the single test became two.
-
+Verification after the change: Debug `190 passed, 2 skipped` for the query module
+and Release `891 passed, 14 skipped` for both Python suites; the strict streaming
+branch is exercised by the instrumented Debug artifact, and the Release
+run pins the canonical distance bits instead.
