@@ -86,152 +86,82 @@ pub(crate) fn bounded_blob(
     Ok(bytes)
 }
 
-pub(crate) fn encode_ids(
-    slots: &[(u64, u64)],
+/// Largest generation id a packed `node_key`/`slab_key` may carry.
+///
+/// `pack_gen_key` shifts the generation id into the high 32 bits, so the id must
+/// stay within the positive `i64` range the INTEGER PRIMARY KEY seeks use.
+pub(crate) const MAX_GENERATION_ID: u64 = i32::MAX as u64;
+
+/// Packs `(generation_id, sub_id)` into one positive `i64` key.
+///
+/// The result is always in `4_294_967_296..=i64::MAX`, so it is exact integer
+/// arithmetic with no REAL promotion and never collides with a bare rowid.
+pub(crate) fn pack_gen_key(generation_id: u64, sub_id: u32) -> Result<i64> {
+    if !(1..=MAX_GENERATION_ID).contains(&generation_id) {
+        return Err(corrupt(
+            "DiskANN generation ID for a packed node/slab key is out of range",
+        ));
+    }
+    Ok(((generation_id << 32) | u64::from(sub_id)) as i64)
+}
+
+/// The inclusive packed range covering every sub id of one generation.
+pub(crate) fn gen_key_bounds(generation_id: u64) -> Result<(i64, i64)> {
+    Ok((
+        pack_gen_key(generation_id, 0)?,
+        pack_gen_key(generation_id, u32::MAX)?,
+    ))
+}
+
+/// Packs four-byte little-endian `native_local_id` neighbor slots.
+///
+/// The frozen-root sentinel is an ordinary id: `root` is the owner's
+/// `total_count`, so the root slot is legal exactly once and only for the root
+/// itself. `owner` is the row's own id, which may never appear in its list.
+pub(crate) fn encode_u32_ids(
+    ids: &[u32],
     maximum: usize,
-    owner: Option<u64>,
-    root: u64,
+    owner: Option<u32>,
+    root: u32,
 ) -> Result<Vec<u8>> {
-    if slots.len() > maximum {
+    if ids.len() > maximum {
         return Err(corrupt("DiskANN adjacency exceeds physical degree"));
     }
     let mut output = Vec::new();
-    reserve(&mut output, checked_product(slots.len(), 16, "adjacency")?)?;
-    for (index, &(id, entry)) in slots.iter().enumerate() {
-        if id > root
-            || id > MAX_ID
-            || entry > MAX_ID
-            || (entry == 0) != (id == root)
-            || owner == Some(id)
-            || slots[..index].iter().any(|&(previous, _)| previous == id)
-        {
+    reserve(&mut output, checked_product(ids.len(), 4, "adjacency")?)?;
+    for (index, &id) in ids.iter().enumerate() {
+        if id > root || owner == Some(id) || ids[..index].contains(&id) {
             return Err(corrupt(
                 "DiskANN adjacency contains an invalid, duplicate, or self ID",
             ));
         }
         output.extend_from_slice(&id.to_le_bytes());
-        output.extend_from_slice(&entry.to_le_bytes());
     }
     Ok(output)
 }
 
-/// Shared adjacency envelope check: whole 16-byte slots and never more than the
-/// physical degree the caller validates against.
-fn check_slot_envelope(bytes: &[u8], maximum: usize) -> Result<()> {
-    if !bytes.len().is_multiple_of(16) || bytes.len() / 16 > maximum {
+/// Validates one four-byte slot blob and returns its `native_local_id`s.
+pub(crate) fn decode_u32_ids(
+    bytes: &[u8],
+    maximum: usize,
+    owner: Option<u32>,
+    root: u32,
+) -> Result<Vec<u32>> {
+    if !bytes.len().is_multiple_of(4) || bytes.len() / 4 > maximum {
         return Err(corrupt("DiskANN adjacency has an invalid byte length"));
     }
-    Ok(())
-}
-
-/// Reads one 16-byte little-endian slot as (native local id, entry id).
-fn read_slot(chunk: &[u8; 16]) -> (u64, u64) {
-    (
-        u64::from_le_bytes(chunk[..8].try_into().expect("eight-byte slot")),
-        u64::from_le_bytes(chunk[8..].try_into().expect("eight-byte slot")),
-    )
-}
-
-/// The one adjacency-slot identity predicate shared by both decoders.
-///
-/// `duplicate` is supplied by the caller from the ids it has already accepted:
-/// the pair decoder scans its pair buffer and the streaming decoder scans the id
-/// buffer, so both perform exactly the same validation with no extra storage.
-fn slot_identity_valid(
-    id: u64,
-    entry: u64,
-    owner: Option<u64>,
-    root: u64,
-    duplicate: bool,
-) -> bool {
-    id <= root
-        && id <= MAX_ID
-        && entry <= MAX_ID
-        && (entry == 0) == (id == root)
-        && owner != Some(id)
-        && !duplicate
-}
-
-/// Decode every validated slot identity as a (native local id, entry id) pair.
-///
-/// The pair is the frozen neighbour identity the query adapter needs to score a
-/// target from the canonical entries table without a join: the entry id is the
-/// snapshot-stable identity written by import, and zero is the frozen-root
-/// sentinel that is legal only for the root id itself.
-pub(crate) fn decode_slots(
-    bytes: &[u8],
-    maximum: usize,
-    owner: Option<u64>,
-    root: u64,
-) -> Result<Vec<(u64, u64)>> {
-    check_slot_envelope(bytes, maximum)?;
     let mut output = Vec::new();
-    reserve(&mut output, bytes.len() / 16)?;
-    for chunk in bytes.as_chunks::<16>().0 {
-        let (id, entry) = read_slot(chunk);
-        if !slot_identity_valid(
-            id,
-            entry,
-            owner,
-            root,
-            output.iter().any(|&(previous, _)| previous == id),
-        ) {
+    reserve(&mut output, bytes.len() / 4)?;
+    for chunk in bytes.as_chunks::<4>().0 {
+        let id = u32::from_le_bytes(*chunk);
+        if id > root || owner == Some(id) || output.contains(&id) {
             return Err(corrupt(
                 "DiskANN adjacency contains an invalid, duplicate, or self ID",
             ));
         }
-        output.push((id, entry));
+        output.push(id);
     }
     Ok(output)
-}
-
-/// Validate and stream every adjacency slot in one pass, with no pair buffer.
-///
-/// This performs exactly the validation `decode_slots` performs, but emits the
-/// 8-byte native local id, in slot order, into `ids` (the order the traversal
-/// core expects) and hands the frozen `(native local id, entry id)` pair straight
-/// to `pair`. The query reader's sink writes that pair into the operation's
-/// bounded, separately budget-charged pair cache, so the decoder's transient
-/// footprint is only the caller's copied blob (16 B per slot) plus `ids`
-/// (8 B per slot) = 24 B per slot, the unchanged D6 owner adjacency term; no
-/// intermediate pair Vec exists between the two.
-///
-/// `ids` must be empty on entry: it doubles as the duplicate-detection set, so
-/// its exact reservation is the only buffer this decoder allocates.
-pub(crate) fn decode_slots_streamed(
-    bytes: &[u8],
-    maximum: usize,
-    owner: Option<u64>,
-    root: u64,
-    ids: &mut Vec<u64>,
-    mut pair: impl FnMut(u64, u64) -> Result<()>,
-) -> Result<()> {
-    check_slot_envelope(bytes, maximum)?;
-    reserve(ids, bytes.len() / 16)?;
-    for chunk in bytes.as_chunks::<16>().0 {
-        let (id, entry) = read_slot(chunk);
-        if !slot_identity_valid(id, entry, owner, root, ids.contains(&id)) {
-            return Err(corrupt(
-                "DiskANN adjacency contains an invalid, duplicate, or self ID",
-            ));
-        }
-        ids.push(id);
-        pair(id, entry)?;
-    }
-    Ok(())
-}
-
-/// Decode ids only; the validated slot identities are discarded.
-pub(crate) fn decode_ids(
-    bytes: &[u8],
-    maximum: usize,
-    owner: Option<u64>,
-    root: u64,
-) -> Result<Vec<u64>> {
-    Ok(decode_slots(bytes, maximum, owner, root)?
-        .into_iter()
-        .map(|(id, _)| id)
-        .collect())
 }
 
 pub(crate) fn encode_vector(vector: &[f32]) -> Result<Vec<u8>> {
@@ -371,10 +301,19 @@ pub(crate) fn validate_journal_mode(mode: &str) -> Result<()> {
     }
 }
 
+/// The wire layout discriminator stored in every descriptor.
+///
+/// The v2 layout stores tagless code slabs (raw packed codes, no per-slab
+/// checksum tag). The unreleased v1 tagged-slab development format carries no
+/// `quantization_layout` key at all, so it is rejected fail-closed when
+/// `DiskAnnTable::open` compares the stored descriptor before any mutation.
+pub(crate) const QUANTIZATION_LAYOUT: &str = "v2-tagless";
+
 pub(crate) fn descriptor(space: &NamedVectorSpace, options: &DiskAnnOptions) -> serde_json::Value {
     serde_json::json!({
         "format_version": FORMAT_VERSION,
         "backend": "diskann",
+        "quantization_layout": QUANTIZATION_LAYOUT,
         "dimension": space.dim,
         "vector_type": "float32",
         "metric": if space.distance_type == DistanceType::Cosine { "cosine" } else { "l2_squared" },
@@ -390,6 +329,7 @@ pub(crate) fn descriptor(space: &NamedVectorSpace, options: &DiskAnnOptions) -> 
             "alpha": options.alpha,
             "cache_bytes": options.cache_bytes,
             "max_visits": options.max_visits,
+            "quantization": options.quantization.as_str(),
         }
     })
 }
@@ -401,6 +341,14 @@ pub(crate) fn validate_descriptor(bytes: &[u8], expected: &serde_json::Value) ->
     let actual: serde_json::Value =
         serde_json::from_slice(bytes).map_err(|_| corrupt("DiskANN descriptor is invalid JSON"))?;
     if &actual != expected {
+        // A descriptor written by the unreleased tagged-slab development format
+        // has no quantization_layout key: reject it with its own diagnostic so a
+        // stale database can never be read or mutated under the v2 wire layout.
+        if actual.get("quantization_layout") != expected.get("quantization_layout") {
+            return Err(corrupt(
+                "DiskANN on-disk quantization layout is unsupported; this unreleased tagged-slab format never shipped, so the index must be recreated (drop the table and rebuild it)",
+            ));
+        }
         return Err(corrupt(
             "DiskANN descriptor does not match the virtual-table declaration",
         ));
@@ -411,6 +359,7 @@ pub(crate) fn validate_descriptor(bytes: &[u8], expected: &serde_json::Value) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::index_options::QuantizationMode;
     fn space(metric: DistanceType) -> NamedVectorSpace {
         NamedVectorSpace {
             vector_name: "embedding".into(),
@@ -539,115 +488,74 @@ mod tests {
     }
 
     #[test]
-    fn adjacency_codec_checks_degree_duplicates_self_and_signed_range() {
-        let slots = [(0, 9), (17, 22), (20, 0)];
-        let bytes = encode_ids(&slots, 3, Some(2), 20).unwrap();
-        assert_eq!(&bytes[..8], &0u64.to_le_bytes());
-        assert_eq!(&bytes[8..16], &9u64.to_le_bytes());
-        // The pair decoder preserves both frozen identity fields; only the root
-        // slot may carry the zero entry sentinel.
-        assert_eq!(
-            decode_slots(&bytes, 3, Some(2), 20).unwrap(),
-            [(0, 9), (17, 22), (20, 0)]
-        );
-        assert!(decode_slots(&bytes, 2, None, 20).is_err());
-        assert!(decode_slots(&bytes[..47], 3, None, 20).is_err());
-        assert_eq!(decode_ids(&bytes, 3, Some(2), 20).unwrap(), [0, 17, 20]);
-        assert!(decode_ids(&bytes, 2, None, 20).is_err());
-        assert!(decode_ids(&bytes[..47], 3, None, 20).is_err());
-        for bad in [
-            &[(1, 1), (1, 2)][..],
-            &[(3, 5)],
-            &[(MAX_ID + 1, 1)],
-            &[(1, 0)],
-            &[(20, 1)],
-            &[(1, MAX_ID + 1)],
-        ] {
-            assert!(encode_ids(bad, 3, Some(3), 20).is_err());
-        }
-        let mut bad = bytes.clone();
-        bad[8..16].copy_from_slice(&0u64.to_le_bytes());
-        assert!(decode_ids(&bad, 3, None, 20).is_err());
-        bad = bytes.clone();
-        bad[40..48].copy_from_slice(&1u64.to_le_bytes());
-        assert!(decode_ids(&bad, 3, None, 20).is_err());
-        assert!(decode_ids(&bytes, 3, Some(17), 20).is_err());
-        bad = bytes.clone();
-        bad[16..24].copy_from_slice(&0u64.to_le_bytes());
-        assert!(decode_ids(&bad, 3, None, 20).is_err());
-        bad = bytes.clone();
-        bad[..8].copy_from_slice(&21u64.to_le_bytes());
-        assert!(decode_ids(&bad, 3, None, 20).is_err());
-        bad = bytes.clone();
-        bad[8..16].copy_from_slice(&(MAX_ID + 1).to_le_bytes());
-        assert!(decode_ids(&bad, 3, None, 20).is_err());
+    fn maximum_adjacency_term_is_four_bytes_per_slot() {
         let options = DiskAnnOptions {
             degree: 10_000,
             ..DiskAnnOptions::default()
         };
         let physical = options.physical_degree();
         assert_eq!(physical, 13_000);
-        assert_eq!(physical * 16 + physical * 8, physical * 24);
-        assert!(physical * 24 > 64 * 1024); // owner term dominates the fixed transient buffer at max degree
+        // Format 6 adjacency is four bytes per slot, so the owner adjacency term
+        // is a quarter of the Format-5 pair encoding.
+        assert_eq!(physical * 4, 52_000);
+        assert!(physical * 4 > 8 * 1024);
     }
 
     #[test]
-    fn streamed_slot_decode_preserves_order_and_allocates_only_ids() {
-        let slots = [(0u64, 9u64), (17, 22), (20, 0)];
-        let bytes = encode_ids(&slots, 3, Some(2), 20).unwrap();
-        let mut ids = Vec::new();
-        let mut pairs = Vec::new();
-        decode_slots_streamed(&bytes, 3, Some(2), 20, &mut ids, |local, entry| {
-            pairs.push((local, entry));
-            Ok(())
-        })
-        .unwrap();
-        // Slot order is preserved exactly as the traversal core consumes it, and
-        // the pair sink receives the frozen identities in that same order.
-        assert_eq!(ids, [0, 17, 20]);
-        assert_eq!(pairs, slots);
-        // One exact id reservation and no pair buffer: the only streamed bytes
-        // beyond the caller's 16-byte-per-slot blob copy are 8 bytes per slot.
-        assert_eq!(ids.capacity(), slots.len());
-        assert_eq!(
-            bytes.len() + ids.capacity() * size_of::<u64>(),
-            slots.len() * (16 + 8)
-        );
-        // Validation parity with the pair decoder on every rejected shape: a
-        // streamed decode must reject exactly the bytes decode_slots rejects.
-        let mut bad_length = bytes.clone();
-        bad_length.truncate(47);
-        let mut bad_duplicate = bytes.clone();
-        bad_duplicate[16..24].copy_from_slice(&0u64.to_le_bytes());
-        let mut bad_zero_entry = bytes.clone();
-        bad_zero_entry[8..16].copy_from_slice(&0u64.to_le_bytes());
-        let mut bad_root_entry = bytes.clone();
-        bad_root_entry[40..48].copy_from_slice(&1u64.to_le_bytes());
-        let mut bad_range = bytes.clone();
-        bad_range[..8].copy_from_slice(&21u64.to_le_bytes());
-        let mut bad_entry = bytes.clone();
-        bad_entry[8..16].copy_from_slice(&(MAX_ID + 1).to_le_bytes());
-        let mut bad_self = bytes.clone();
-        bad_self[16..24].copy_from_slice(&2u64.to_le_bytes());
-        for bad in [
-            &bad_length,
-            &bad_duplicate,
-            &bad_zero_entry,
-            &bad_root_entry,
-            &bad_range,
-            &bad_entry,
-            &bad_self,
-        ] {
-            assert!(decode_slots(bad, 3, Some(2), 20).is_err());
-            let mut streamed = Vec::new();
-            assert!(
-                decode_slots_streamed(bad, 3, Some(2), 20, &mut streamed, |_, _| Ok(())).is_err()
-            );
+    fn generation_keys_pack_into_the_positive_integer_primary_key_range() {
+        assert_eq!(MAX_GENERATION_ID, 2_147_483_647);
+        assert_eq!(MAX_GENERATION_ID, i32::MAX as u64);
+        assert_eq!(pack_gen_key(1, 0).unwrap(), 4_294_967_296);
+        assert_eq!(pack_gen_key(1, u32::MAX).unwrap(), 8_589_934_591);
+        assert_eq!(pack_gen_key(2, 7).unwrap(), (2i64 << 32) + 7);
+        assert_eq!(pack_gen_key(MAX_GENERATION_ID, u32::MAX).unwrap(), i64::MAX);
+        assert_eq!(gen_key_bounds(1).unwrap(), (4_294_967_296, 8_589_934_591));
+        let (low, high) = gen_key_bounds(MAX_GENERATION_ID).unwrap();
+        assert_eq!(low, (MAX_GENERATION_ID << 32) as i64);
+        assert_eq!(high, i64::MAX);
+        assert!(low < high);
+        // Zero, negative-as-unsigned and anything past the i32 bound fail closed.
+        for bad in [0u64, MAX_GENERATION_ID + 1, u64::MAX] {
+            let error = pack_gen_key(bad, 0).unwrap_err();
+            assert_eq!(error.code, ffi::SQLITE_CORRUPT as i32);
+            assert!(error.message.contains("out of range"));
+            assert!(gen_key_bounds(bad).is_err());
         }
-        // The physical-degree bound rejects an over-long stream for both decoders.
-        assert!(decode_slots(&bytes, 2, Some(2), 20).is_err());
-        let mut over = Vec::new();
-        assert!(decode_slots_streamed(&bytes, 2, Some(2), 20, &mut over, |_, _| Ok(())).is_err());
+        // A packed key is never mistaken for an ordinary rowid or slab id.
+        assert!(pack_gen_key(1, 0).unwrap() >= 4_294_967_296);
+    }
+
+    #[test]
+    fn four_byte_adjacency_round_trips_and_rejects_unsafe_ids() {
+        let ids = [0u32, 17, 20];
+        let bytes = encode_u32_ids(&ids, 3, Some(2), 20).unwrap();
+        assert_eq!(bytes.len(), 12);
+        assert_eq!(&bytes[..4], &0u32.to_le_bytes());
+        assert_eq!(&bytes[4..8], &17u32.to_le_bytes());
+        assert_eq!(&bytes[8..12], &20u32.to_le_bytes());
+        assert_eq!(decode_u32_ids(&bytes, 3, Some(2), 20).unwrap(), ids);
+        // Envelope: whole four-byte slots, never past the physical degree.
+        assert!(decode_u32_ids(&bytes, 2, None, 20).is_err());
+        assert!(decode_u32_ids(&bytes[..11], 3, None, 20).is_err());
+        assert_eq!(
+            decode_u32_ids(&bytes[..0], 3, None, 20).unwrap(),
+            Vec::<u32>::new()
+        );
+        // Duplicate, out-of-range, self/owner and over-degree lists all fail.
+        for bad in [&[1u32, 1][..], &[21], &[2], &[0, 2]] {
+            assert!(encode_u32_ids(bad, 3, Some(2), 20).is_err());
+        }
+        assert!(encode_u32_ids(&[0, 1, 2, 3], 3, None, 20).is_err());
+        // Any single tampered slot fails closed at the decoder too.
+        let mut swapped = bytes.clone();
+        swapped[4..8].copy_from_slice(&21u32.to_le_bytes());
+        assert!(decode_u32_ids(&swapped, 3, None, 20).is_err());
+        swapped = bytes.clone();
+        swapped[0..4].copy_from_slice(&2u32.to_le_bytes());
+        assert!(decode_u32_ids(&swapped, 3, Some(2), 20).is_err());
+        swapped = bytes.clone();
+        swapped[4..8].copy_from_slice(&0u32.to_le_bytes());
+        assert!(decode_u32_ids(&swapped, 3, None, 20).is_err());
     }
 
     #[test]
@@ -668,7 +576,34 @@ mod tests {
         assert!(validate_descriptor(b"not-json", &expected).is_err());
         assert!(validate_descriptor(&vec![b' '; MAX_DESCRIPTOR_BYTES + 1], &expected).is_err());
         assert_eq!(expected["adapter_version"], "0.60");
-        assert_eq!(expected["format_version"], 5);
+        assert_eq!(expected["format_version"], 6);
+        assert_eq!(expected["quantization_layout"], "v2-tagless");
+        assert_eq!(expected["options"]["quantization"], "auto");
+        // The quantization policy is descriptor-authoritative: a table declared
+        // for one policy never accepts a database written for another.
+        let mut sq8 = options.clone();
+        sq8.quantization = QuantizationMode::Sq8;
+        assert_eq!(
+            descriptor(&space(DistanceType::Cosine), &sq8)["options"]["quantization"],
+            "sq8"
+        );
+        assert!(
+            validate_descriptor(&bytes, &descriptor(&space(DistanceType::Cosine), &sq8)).is_err()
+        );
+        for mode in [
+            QuantizationMode::Auto,
+            QuantizationMode::None,
+            QuantizationMode::Sq8,
+            QuantizationMode::Sq4,
+            QuantizationMode::Pq,
+        ] {
+            let mut changed = options.clone();
+            changed.quantization = mode;
+            assert_eq!(
+                descriptor(&space(DistanceType::L2), &changed)["options"]["quantization"],
+                mode.as_str()
+            );
+        }
         assert_eq!(expected["atomic_write_protocol"], "guard-two-row-v1");
         assert_eq!(expected["deletion_policy"], "immutable-versions-v1");
         assert_eq!(expected["maintenance"], "deferred-oneshot-v1");
@@ -685,6 +620,21 @@ mod tests {
         obsolete = expected.clone();
         obsolete["atomic_write_protocol"] = serde_json::json!("guard-v1");
         assert!(validate_descriptor(&serde_json::to_vec(&obsolete).unwrap(), &expected).is_err());
+        // The unreleased v1 tagged-slab descriptor carries no layout key and is
+        // rejected with its own fail-closed diagnostic.
+        let mut tagged = expected.clone();
+        tagged
+            .as_object_mut()
+            .expect("descriptor object")
+            .remove("quantization_layout");
+        let error = validate_descriptor(&serde_json::to_vec(&tagged).unwrap(), &expected)
+            .expect_err("a tagged-slab descriptor must fail closed");
+        assert!(error.message.contains("quantization layout"), "{error}");
+        let mut wrong = expected.clone();
+        wrong["quantization_layout"] = serde_json::json!("v1-tagged");
+        let error = validate_descriptor(&serde_json::to_vec(&wrong).unwrap(), &expected)
+            .expect_err("an unknown quantization layout must fail closed");
+        assert!(error.message.contains("quantization layout"), "{error}");
     }
 
     #[test]

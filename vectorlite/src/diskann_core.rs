@@ -93,11 +93,41 @@ pub(crate) trait GraphStore {
         }
         Ok(())
     }
+    /// Scores up to `ids.len()` stored vectors without lending a vector view.
+    ///
+    /// This is the quantized/scored alternative to `with_vectors_batch`: a store
+    /// that can answer it from its own code slabs returns `Ok(true)` and invokes
+    /// `action(index, id, rowid, distance)` once per requested slot in caller
+    /// order, charging its own owner budget instead of a core vector lease.
+    /// `rowid` is delivered only in `need_rowid` mode, exactly like the batch
+    /// vector path. `Ok(false)` means the store cannot score this batch, so the
+    /// caller runs the unchanged FP32 `with_vectors_batch` path. A distance and
+    /// an FP32 distance must never mix: the caller stages one accepted distance
+    /// per slot and rejects any non-finite result before it can influence the
+    /// search frontier.
+    fn score_vectors_batch(
+        &mut self,
+        _ids: &[u64],
+        _need_rowid: bool,
+        _action: &mut dyn FnMut(usize, u64, Option<u64>, f32) -> StoreResult<()>,
+    ) -> StoreResult<bool> {
+        Ok(false)
+    }
     fn neighbors(&mut self, id: u64) -> StoreResult<Vec<u64>>;
     #[cfg(test)]
     fn set_neighbors(&mut self, id: u64, neighbors: &[u64]) -> StoreResult<()>;
     fn mark_delete(&mut self, rowid: u64) -> StoreResult<()>;
     fn start_points(&mut self) -> StoreResult<Vec<u64>>;
+    /// Scores one frozen start point without lending its vector view.
+    ///
+    /// `Ok(Some(distance))` is the store's own score for `id`; the caller charges
+    /// exactly the one fetch visit `vector()` would charge and caches the value.
+    /// `Ok(None)` keeps the unchanged FP32 start-point read, so a store that does
+    /// not score start points pays nothing for this hook. The caller rejects a
+    /// non-finite distance before it can seed the search frontier.
+    fn start_point_distance(&mut self, _id: u64) -> StoreResult<Option<f32>> {
+        Ok(None)
+    }
     /// Charge-free instrumentation boundary: `Output::post_process` has begun
     /// resolving supplied candidates. The query adapter uses it to count only
     /// post-processing `rowid()` calls as decision reads; it never changes
@@ -892,6 +922,66 @@ impl<'a> Accessor<'a> {
         self.cache.insert(id, distance, cap);
         Ok(distance)
     }
+    /// Asks the store to score one candidate for the `max_width <= 1` path.
+    ///
+    /// `Ok(Some((rowid, distance)))` means the store answered in caller order;
+    /// the caller charges the single fetch visit itself so accounted visits stay
+    /// identical to the FP32 path. `Ok(None)` keeps the unchanged FP32 read, and
+    /// a non-finite or missing score fails closed through the operation latch.
+    fn score_one(&mut self, id: u64, need_rowid: bool) -> ANNResult<Option<(Option<u64>, f32)>> {
+        let mut slot = None;
+        let handled = with_store(&self.context, |store| {
+            store.score_vectors_batch(&[id], need_rowid, &mut |_, _, rowid, distance| {
+                slot = Some((rowid, distance));
+                Ok(())
+            })
+        })
+        .map_err(ann)?;
+        if !handled {
+            return Ok(None);
+        }
+        let (rowid, distance) = slot.ok_or_else(|| {
+            ann(self
+                .context
+                .fail(IndexError::new("DiskANN scalar score callback did not run")))
+        })?;
+        if !distance.is_finite() {
+            return Err(ann(self
+                .context
+                .fail(IndexError::new("DiskANN non-finite query distance"))));
+        }
+        Ok(Some((rowid, distance)))
+    }
+    /// Scores one frozen start point through the store's optional hook.
+    ///
+    /// A store-answered score charges exactly the one fetch visit `distance()`
+    /// charges for a cache miss and fills the cache identically, so start-point
+    /// visit accounting cannot drift. `Ok(None)` keeps the unchanged FP32 read,
+    /// including its own cache consult and visit charge.
+    fn start_distance(&mut self, id: u64) -> ANNResult<f32> {
+        let stamp = with_store(&self.context, |store| Ok(store.mutation_stamp())).map_err(ann)?;
+        self.cache.synchronize(stamp);
+        if let Some(distance) = self.cache.get(id) {
+            self.context.check().map_err(ann)?;
+            return Ok(distance);
+        }
+        let scored =
+            with_store(&self.context, |store| store.start_point_distance(id)).map_err(ann)?;
+        let Some(distance) = scored else {
+            return self.distance(id);
+        };
+        if !distance.is_finite() {
+            return Err(ann(self
+                .context
+                .fail(IndexError::new("DiskANN non-finite query distance"))));
+        }
+        self.context.check().map_err(ann)?;
+        // The single fetch visit `distance()` charges for this cache miss.
+        self.context.visit().map_err(ann)?;
+        let cap = self.cache_cap();
+        self.cache.insert(id, distance, cap);
+        Ok(distance)
+    }
     fn decision(&self, id: u64) -> ANNResult<glue::Decision<u64>> {
         let rowid = with_store(&self.context, |store| store.rowid(id)).map_err(ann)?;
         Ok(self.classify(id, rowid))
@@ -928,7 +1018,29 @@ impl<'a> Accessor<'a> {
                 let neighbor = neighbors[cursor];
                 cursor += 1;
                 if predicate(neighbor) {
+                    // One expansion visit per candidate, exactly like the batch
+                    // path. A cache hit then costs no fetch visit, matching
+                    // `distance()` on a cached id; a store-answered score costs
+                    // exactly the one fetch visit `distance()` charges.
                     self.context.visit().map_err(ann)?;
+                    if let Some(distance) = self.cache.get(neighbor) {
+                        let rowid = if need_rowid {
+                            with_store(&self.context, |store| store.rowid(neighbor)).map_err(ann)?
+                        } else {
+                            None
+                        };
+                        callback(neighbor, rowid, distance);
+                        continue;
+                    }
+                    if let Some((rowid, distance)) = self.score_one(neighbor, need_rowid)? {
+                        self.context.visit().map_err(ann)?;
+                        self.cache.insert(neighbor, distance, cap);
+                        callback(neighbor, rowid, distance);
+                        continue;
+                    }
+                    // The store cannot score this candidate, so `distance()`
+                    // charges its own fetch visit and fills the cache exactly as
+                    // before: no visit is charged twice on this path.
                     let rowid = if need_rowid {
                         with_store(&self.context, |store| store.rowid(neighbor)).map_err(ann)?
                     } else {
@@ -986,27 +1098,54 @@ impl<'a> Accessor<'a> {
             let mut staged: [Option<(Option<u64>, StoreResult<f32>)>; EXPAND_BATCH_MAX] =
                 std::array::from_fn(|_| None);
             if miss_count > 0 {
-                let _lease = self.context.reserve_vector().map_err(ann)?;
-                with_store(&self.context, |store| {
-                    store.with_vectors_batch(
+                // A store with its own scorer answers the whole batch without
+                // lending vectors, so it is charged by its own owner budget and
+                // takes no core vector lease. `Ok(false)` runs the unchanged FP32
+                // batch path below, lease included.
+                let handled = with_store(&self.context, |store| {
+                    store.score_vectors_batch(
                         &miss_ids[..miss_count],
                         need_rowid,
-                        &mut |index, _id, rowid, vector| {
-                            let res = self.context.config.validate_stored_vector(vector).and_then(
-                                |vector| {
-                                    pure_distance(
-                                        self.context.config.distance,
-                                        &self.query.data,
-                                        vector,
-                                    )
+                        &mut |index, _id, rowid, distance| {
+                            // Stage the accepted distance per slot; a non-finite
+                            // score can then never reach the frontier.
+                            staged[index] = Some((
+                                rowid,
+                                if distance.is_finite() {
+                                    Ok(distance)
+                                } else {
+                                    Err(IndexError::new("DiskANN non-finite query distance"))
                                 },
-                            );
-                            staged[index] = Some((rowid, res));
+                            ));
                             Ok(())
                         },
                     )
                 })
                 .map_err(ann)?;
+                if !handled {
+                    let _lease = self.context.reserve_vector().map_err(ann)?;
+                    with_store(&self.context, |store| {
+                        store.with_vectors_batch(
+                            &miss_ids[..miss_count],
+                            need_rowid,
+                            &mut |index, _id, rowid, vector| {
+                                let res =
+                                    self.context.config.validate_stored_vector(vector).and_then(
+                                        |vector| {
+                                            pure_distance(
+                                                self.context.config.distance,
+                                                &self.query.data,
+                                                vector,
+                                            )
+                                        },
+                                    );
+                                staged[index] = Some((rowid, res));
+                                Ok(())
+                            },
+                        )
+                    })
+                    .map_err(ann)?;
+                }
             }
             self.context.check().map_err(ann)?;
 
@@ -1080,7 +1219,7 @@ impl SearchAccessor for Accessor<'_> {
         ready((|| {
             for id in self.starts.clone() {
                 self.context.visit().map_err(ann)?;
-                callback(id, self.distance(id)?);
+                callback(id, self.start_distance(id)?);
             }
             Ok(())
         })())
@@ -1110,7 +1249,7 @@ impl FilteredAccessor for Accessor<'_> {
         ready((|| {
             for id in self.starts.clone() {
                 self.context.visit().map_err(ann)?;
-                callback(self.decision(id)?, self.distance(id)?);
+                callback(self.decision(id)?, self.start_distance(id)?);
             }
             Ok(())
         })())
@@ -1552,18 +1691,23 @@ fn delete(store: &mut dyn GraphStore, config: &GraphConfig, rowid: u64) -> Store
         with_store(context, |store| store.mark_delete(rowid))
     })
 }
-pub(crate) fn search(
+/// Shared `InlineFilterSearch` traversal used by `search` and
+/// `search_candidates`.
+///
+/// Returns the accepted candidates in the pinned search order (at most the
+/// effective list `l`), leaving `output` to decide whether they are resolved to
+/// public rowids or handed back as `local_id`s. `search` keeps its exact
+/// `.take(k)` + `rowid()` loop; `search_candidates` returns the raw candidates so
+/// a quantized caller can merge and rerank them without a top-`k` rowid loop.
+fn traverse<T>(
     store: &mut dyn GraphStore,
     config: &GraphConfig,
     query: &[f32],
     k: usize,
     search_l: Option<usize>,
     filter: Option<&HashSet<u64>>,
-) -> StoreResult<Vec<SearchResult>> {
-    config.validate_vector(query)?;
-    if k == 0 {
-        return Ok(Vec::new());
-    }
+    output: impl FnOnce(&OperationContext, Vec<Neighbor<u64>>) -> StoreResult<T>,
+) -> StoreResult<T> {
     let l = search_l.unwrap_or(config.search_l).max(k);
     if l > config.limits.max_visits {
         return Err(limit("DiskANN search exceeds visit limit"));
@@ -1593,16 +1737,64 @@ pub(crate) fn search(
             &mut neighbors,
         ))?
         .map_err(index_error)?;
-        let mut results = Vec::new();
-        results
-            .try_reserve_exact(k.min(neighbors.len()))
-            .map_err(|_| context.fail(allocation_error()))?;
-        for neighbor in neighbors.into_iter().take(k) {
-            let rowid = with_store(context, |store| store.rowid(*neighbor.id()))?
-                .ok_or_else(|| IndexError::new("DiskANN result lost its live rowid"))?;
-            results.push(SearchResult::new(*neighbor.distance(), rowid));
-        }
-        Ok(results)
+        output(context, neighbors)
+    })
+}
+pub(crate) fn search(
+    store: &mut dyn GraphStore,
+    config: &GraphConfig,
+    query: &[f32],
+    k: usize,
+    search_l: Option<usize>,
+    filter: Option<&HashSet<u64>>,
+) -> StoreResult<Vec<SearchResult>> {
+    config.validate_vector(query)?;
+    if k == 0 {
+        return Ok(Vec::new());
+    }
+    traverse(
+        store,
+        config,
+        query,
+        k,
+        search_l,
+        filter,
+        |context, neighbors| {
+            let mut results = Vec::new();
+            results
+                .try_reserve_exact(k.min(neighbors.len()))
+                .map_err(|_| context.fail(allocation_error()))?;
+            for neighbor in neighbors.into_iter().take(k) {
+                let rowid = with_store(context, |store| store.rowid(*neighbor.id()))?
+                    .ok_or_else(|| IndexError::new("DiskANN result lost its live rowid"))?;
+                results.push(SearchResult::new(*neighbor.distance(), rowid));
+            }
+            Ok(results)
+        },
+    )
+}
+/// Runs the same traversal as `search` but returns the accepted candidates
+/// themselves (native `local_id`s, at most the effective list `l`).
+///
+/// No public rowid is resolved here: a quantized caller merges these candidates
+/// into its bounded top-`R` collector and reranks the survivors against exact
+/// canonical vectors, so the Format-5 top-`k` rowid loop would be wasted work.
+/// Resolution, filtering and ordering stay identical to `search` because the
+/// traversal, strategy and `Output` post-processor are the same values.
+pub(crate) fn search_candidates(
+    store: &mut dyn GraphStore,
+    config: &GraphConfig,
+    query: &[f32],
+    k: usize,
+    search_l: Option<usize>,
+    filter: Option<&HashSet<u64>>,
+) -> StoreResult<Vec<Neighbor<u64>>> {
+    config.validate_vector(query)?;
+    if k == 0 {
+        return Ok(Vec::new());
+    }
+    traverse(store, config, query, k, search_l, filter, |_, neighbors| {
+        Ok(neighbors)
     })
 }
 #[cfg(test)]

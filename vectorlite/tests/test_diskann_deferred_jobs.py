@@ -40,6 +40,11 @@ def connect(path=":memory:", readonly=False):
     return db
 
 
+# The fixtures below declare degree=4, and the extension caps one adjacency blob
+# at physical_degree = int(degree * 1.3) = 5 packed 4-byte ids.
+DB_DEGREE_BOUND = 5
+
+
 def create(db, metric="l2", schema="main", name="v", options=None):
     options = options or "degree=4,build_list_size=8"
     db.execute(f'CREATE VIRTUAL TABLE "{schema}"."{name}" USING vectorlite(embedding float32[2] {metric},diskann({options}))')
@@ -239,31 +244,32 @@ def test_real_native_candidate_import_atomic_publish_and_root(population):
         finish(db, j, result, publish=False)
         g = dict(db.execute("SELECT * FROM v_diskann_generations WHERE generation_id=?", (j["generation_id"],)).fetchone())
         assert g["state"] == 0 and g["eligible_count"] == population
-        # Format-5 seven-column node rows and 16-byte neighbour slots.
+        # Format-6 eight-column node rows and 4-byte u32 neighbour ids.
         nodes = db.execute(
-            "SELECT generation_id,native_local_id,entry_id,public_rowid,state,neighbors,vector "
+            "SELECT generation_id,native_local_id,entry_id,public_rowid,state,neighbors,vector,node_key "
             "FROM v_diskann_graph_nodes WHERE generation_id=? ORDER BY native_local_id",
             (j["generation_id"],),
         ).fetchall()
         assert len(nodes) == (population + 1 if population else 0)
         assert g["root_local_id"] == (population if population else None)
         assert all(node[0] == j["generation_id"] for node in nodes)
-        assert all(len(node[5]) % 16 == 0 for node in nodes)
+        # Compact Format-6 adjacency: whole u32 ids only.
+        assert all(len(node[5]) % 4 == 0 for node in nodes)
+        # D1 packing: node_key == (generation_id << 32) | native_local_id.
+        assert all(node[7] == (j["generation_id"] << 32) | node[1] for node in nodes)
         if population:
             assert nodes[0][1] == 0 and nodes[0][4] == 0
             assert nodes[0][2] is not None and nodes[0][3] is not None
             assert tuple(nodes[-1])[1:5] == (population, None, None, 2)
             assert len(nodes[-1][6]) == 8
-            # entry=0 only for the frozen root; every other slot carries a
-            # nonzero entry identity.
-            entries_by_local = {node[1]: node[2] for node in nodes if node[4] == 0}
             for node in nodes:
-                slots = struct.unpack(f"<{len(node[5]) // 8}Q", node[5])
-                for index in range(0, len(slots), 2):
-                    target, entry = slots[index], slots[index + 1]
-                    assert (entry == 0) == (target == g["root_local_id"]), (node[1], target, entry)
-                    if entry:
-                        assert entry == entries_by_local[target]
+                ids = struct.unpack(f"<{len(node[5]) // 4}I", node[5])
+                assert len(ids) <= DB_DEGREE_BOUND, (node[1], ids)
+                # Every neighbour id is a node of this generation (root included
+                # as the frozen id N), never the owner itself, never duplicated.
+                assert node[1] not in ids, (node[1], ids)
+                assert len(set(ids)) == len(ids), (node[1], ids)
+                assert all(target < (population + 1 if population else 0) for target in ids), (node[1], ids)
         db.execute("BEGIN")
         control(db, "index_publish", job_id=j["job_id"], candidate_token=result["candidate_token"])
         assert db.in_transaction
@@ -515,14 +521,23 @@ def test_progressive_validation_compares_ordered_native_adjacency():
             db.execute("INSERT INTO v(rowid,embedding) VALUES(?,?)", (i, blob((i, 1))))
         j = snapshot(db, prepare(db))
         result = candidate(db, j)
-        control(db, "index_import_step", job_id=j["job_id"], candidate_token=result["candidate_token"], max_records=256, max_bytes=65536)
+        # Format 6 imports node units and quantization code units as separate
+        # bounded chunks, so drive the phase to completion first.
+        for _ in range(10000):
+            if job(db)["phase"] != 2:
+                break
+            control(db, "index_import_step", job_id=j["job_id"], candidate_token=result["candidate_token"], max_records=256, max_bytes=65536)
+        else:
+            pytest.fail("import did not complete")
         assert job(db)["phase"] == 3 and job(db)["validation_cursor"] == 0
         original = db.execute("SELECT neighbors FROM v_diskann_graph_nodes WHERE native_local_id=0").fetchone()[0]
-        assert len(original) >= 32, "fixture must exercise native adjacency ordering"
-        # Reverse the 16-byte (id, entry) slot order while keeping every slot's
-        # internal encoding valid: same ids, degree and range, different native
-        # order, so only the ordered comparison can reject it.
-        slots = [original[offset : offset + 16] for offset in range(0, len(original), 16)]
+        # Format-6 adjacency is packed 4-byte u32 native ids; at least two ids
+        # are needed so the reversal below is a genuine ordering change.
+        assert len(original) >= 8, "fixture must exercise native adjacency ordering"
+        # Reverse the 4-byte id order while keeping every id valid and in range:
+        # same ids, degree and range, different native order, so only the ordered
+        # comparison can reject it.
+        slots = [original[offset : offset + 4] for offset in range(0, len(original), 4)]
         changed = b"".join(reversed(slots))
         assert changed != original
         # Same valid degree/range/IDs but different native order: fault injection.
@@ -603,5 +618,111 @@ def test_readonly_reopen_status_and_explicit_fresh_takeover(tmp_path):
             control(db, "index_cleanup_step", max_records=1, max_bytes=65536)
         assert db.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
         assert db.execute("SELECT count(*) FROM v_diskann_generations WHERE state=2").fetchone()[0] == 0
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize("mode,kind", [("auto", 1), ("sq4", 3)])
+def test_candidate_cursor_bounds_cover_sq4_code_units(mode, kind):
+    """T3/D5: the SQ4 plan's code units are bounded exactly like SQ8's.
+
+    With six 2D rows the SQ4 stride is one byte (one nibble per dimension), so the
+    plan is still header + one parameter chunk + one code slab. The candidate
+    cursor must walk all of them and land exactly on total_units, and the stored
+    header must carry the SQ4 effective kind with a reserved-zero code checksum.
+    """
+    db = connect()
+    try:
+        create(db, options=f"degree=4,build_list_size=8,quantization={mode}")
+        for index in range(6):
+            db.execute("INSERT INTO v(rowid,embedding) VALUES(?,?)", (index, blob((index, 1))))
+        j = snapshot(db, prepare(db))
+        result = candidate(db, j)
+        assert result["effective_quantizer"] == kind, result
+        assert result["node_count"] == 7, result
+        assert result["code_row_count"] == 3, result
+        finish(db, j, result, publish=False)
+        row = job(db, job_id=j["job_id"])
+        assert row["import_cursor"] == result["total_units"]
+        assert row["validation_cursor"] == result["total_units"]
+        assert (
+            db.execute("SELECT count(*) FROM v_diskann_generation_codes").fetchone()[0]
+            == result["code_row_count"]
+        )
+        payload = db.execute(
+            "SELECT payload FROM v_diskann_generation_codes WHERE slab_id=0"
+        ).fetchone()[0]
+        header = struct.unpack("<4sBBBBIIIIIIHHIQQ", payload[:56])
+        assert header[1] == 2, header  # header_version
+        assert header[2] == kind, header  # effective_kind
+        # code_stride, vectors_per_slab: 1 byte per vector, 3840 vectors per slab.
+        assert header[7] == (1 if kind == 3 else 2), header
+        assert header[8] == (3840 if kind == 3 else 1920), header
+        assert header[15] == 0, header  # reserved codes_hash64
+    finally:
+        db.close()
+
+
+def test_candidate_cursor_bounds_cover_node_and_code_units():
+    """T3: total_units = node_count + code_row_count bounds both cursors.
+
+    The bounded import walks node units first and then quantization code units, so
+    the completion cursors land exactly on total_units and a forged cursor one past
+    the plan's max_units is rejected as stale before any shadow row is written.
+    """
+    db = connect()
+    try:
+        create(db)
+        for index in range(6):
+            db.execute("INSERT INTO v(rowid,embedding) VALUES(?,?)", (index, blob((index, 1))))
+        j = snapshot(db, prepare(db))
+        result = candidate(db, j)
+        assert result["node_count"] == 7, result
+        assert result["code_row_count"] == 3, result
+        assert result["total_units"] == result["node_count"] + result["code_row_count"]
+        # Node units drain before any code row exists.
+        control(
+            db,
+            "index_import_step",
+            job_id=j["job_id"],
+            candidate_token=result["candidate_token"],
+            max_records=4,
+            max_bytes=65536,
+        )
+        assert job(db, job_id=j["job_id"])["import_cursor"] == 4
+        assert db.execute("SELECT count(*) FROM v_diskann_generation_codes").fetchone()[0] == 0
+        finish(db, j, result, publish=False)
+        row = job(db, job_id=j["job_id"])
+        assert row["import_cursor"] == result["total_units"]
+        assert row["validation_cursor"] == result["total_units"]
+        assert (
+            db.execute("SELECT count(*) FROM v_diskann_generation_codes").fetchone()[0]
+            == result["code_row_count"]
+        )
+        assert (
+            db.execute("SELECT count(*) FROM v_diskann_graph_nodes").fetchone()[0]
+            == result["node_count"]
+        )
+        # A forged cursor past the plan's max_units is stale, never a valid resume.
+        control(db, "index_restart", job_id=j["job_id"], fence=j["fence"], force=True)
+        restarted = job(db)
+        assert restarted["phase"] == 0
+        db.execute("PRAGMA ignore_check_constraints=ON")
+        db.execute(
+            "UPDATE v_diskann_jobs SET import_cursor=? WHERE job_id=?",
+            (result["total_units"] + 5, restarted["job_id"]),
+        )
+        with pytest.raises(sqlite3.DatabaseError) as error:
+            control(
+                db,
+                "index_snapshot_step",
+                job_id=restarted["job_id"],
+                fence=restarted["fence"],
+                max_records=4,
+                max_bytes=65536,
+            )
+        # The forged cursor is a direct shadow edit, so the durable job identity
+        # check fails closed with SQLITE_CORRUPT before any progress is written.
+        assert error.value.sqlite_errorcode == sqlite3.SQLITE_CORRUPT, error.value
     finally:
         db.close()

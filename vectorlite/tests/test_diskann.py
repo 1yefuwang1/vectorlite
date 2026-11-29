@@ -30,7 +30,8 @@ def extension_path():
 
 
 SUFFIXES = tuple("_diskann_" + suffix for suffix in (
-    "meta", "entries", "current", "generations", "graph_nodes", "generation_retired", "jobs", "snapshot_map", "txn",
+    "meta", "entries", "current", "generations", "graph_nodes", "generation_codes",
+    "generation_retired", "jobs", "snapshot_map", "txn",
 ))
 BUILD_BUDGET = 128 * 1024 * 1024
 
@@ -179,7 +180,7 @@ def _maintenance(connection, name="v", schema="main", records=256):
 
 
 def _snapshot(connection, name="v", schema="main"):
-    # Capture all nine Format 5 shadows, including compound generation/job keys.
+    # Capture all ten Format 6 shadows, including compound generation/job keys.
     return tuple(
         tuple(connection.execute(
             f"SELECT * FROM {_table(name + suffix, schema)} ORDER BY 1,2"
@@ -200,27 +201,19 @@ def _live_id(connection, rowid):
     ).fetchone()[0]
 
 
-def _slot_payload(connection, generation_id, ids):
-    """Format-5 16-byte (native_local_id, entry_id) neighbour slots.
+def _slot_payload(_connection, _generation_id, ids):
+    """Format-6 compact adjacency: packed little-endian u32 native_local_ids.
 
-    entry_id is zero only for the frozen root (native id total_count); every
-    other slot carries that node's own entry identity.
+    Format 6 dropped the 16-byte (native_local_id, entry_id) pair: the node row's
+    UNIQUE(generation_id, entry_id) and the authenticated retired join carry all
+    identity now. A neighbour blob is exactly 4 * len(ids) bytes.
     """
-    rows = dict(connection.execute(
-        "SELECT native_local_id,entry_id FROM v_diskann_graph_nodes "
-        "WHERE generation_id=? AND state=0",
-        (generation_id,),
-    ).fetchall())
-    root = connection.execute(
-        "SELECT root_local_id FROM v_diskann_generations WHERE generation_id=?",
-        (generation_id,),
-    ).fetchone()[0]
-    payload = bytearray()
-    for native_id in ids:
-        payload += struct.pack(
-            "<QQ", native_id, 0 if native_id == root else rows[native_id]
-        )
-    return bytes(payload)
+    return struct.pack(f"<{len(ids)}I", *ids)
+
+
+def _generation_key(generation_id, local_id):
+    """Format-6 collision-free 64-bit key: (generation_id << 32) | local_id."""
+    return (generation_id << 32) | local_id
 
 
 def _observe_allocations(connection):
@@ -1529,7 +1522,15 @@ def test_diskann_maintenance_savepoint_release_and_outer_rollback(conn, stage):
         opts = {**_jf(job), "candidate_token": candidate["candidate_token"]}
         operation = "index_" + ("validate_step" if stage == "validate" else "import_step" if stage == "import" else "publish")
         if stage == "validate":
-            _control(conn, "index_import_step", opts)
+            # Format 6 imports node units and then quantization code units in
+            # separate bounded chunks, so drive the whole phase before probing
+            # the validation transition.
+            for _ in range(10000):
+                if _status(conn)["current_job"]["phase"] != 2:
+                    break
+                _control(conn, "index_import_step", {**opts, "max_records": 256, "max_bytes": 65536})
+            else:
+                pytest.fail("import did not complete")
         elif stage == "publish":
             _finish(conn, job, candidate, publish=False)
     before = _snapshot(conn)
@@ -1742,16 +1743,16 @@ os._exit(73)
         reopened.close()
 
 
-def test_diskann_format5_round_trip_reopen_query_and_literal(extension_path, tmp_path):
-    """T1 defect class: a Format-5 database reopens and queries successfully.
+def test_diskann_format6_round_trip_reopen_query_and_literal(extension_path, tmp_path):
+    """T1 defect class: a Format-6 database reopens and queries successfully.
 
-    The stored meta literal is exactly 5 and the status JSON reports format 5.
+    The stored meta literal is exactly 6 and the status JSON reports format 6.
     A close/reopen of the same file must answer the same KNN query, prove a clean
     integrity check, and reject a literal that no longer matches the compiled
-    Format-5 layouts instead of silently misreading it. A literal-mismatch
+    Format-6 layouts instead of silently misreading it. A literal-mismatch
     regression therefore fails this test rather than passing through.
     """
-    path = tmp_path / "format5-round-trip.db"
+    path = tmp_path / "format6-round-trip.db"
     connection = _open(extension_path, path)
     try:
         _create(connection)
@@ -1762,8 +1763,8 @@ def test_diskann_format5_round_trip_reopen_query_and_literal(extension_path, tmp
         connection.close()
     reopened = _open(extension_path, path, readonly=True)
     try:
-        assert reopened.execute("SELECT format_version FROM v_diskann_meta").fetchone() == (5,)
-        assert _status(reopened)["format"] == 5
+        assert reopened.execute("SELECT format_version FROM v_diskann_meta").fetchone() == (6,)
+        assert _status(reopened)["format"] == 6
         assert _knn(reopened, query=[4.0, 2.0], k=1) == [(42, 0.0)]
         assert reopened.execute("PRAGMA integrity_check").fetchone() == ("ok",)
     finally:
@@ -1771,7 +1772,7 @@ def test_diskann_format5_round_trip_reopen_query_and_literal(extension_path, tmp
     raw = sqlite3.connect(path, isolation_level=None)
     try:
         raw.execute("PRAGMA ignore_check_constraints=ON")
-        raw.execute("UPDATE v_diskann_meta SET format_version=4")
+        raw.execute("UPDATE v_diskann_meta SET format_version=5")
     finally:
         raw.close()
     mismatched = _open(extension_path, path)
@@ -1780,6 +1781,40 @@ def test_diskann_format5_round_trip_reopen_query_and_literal(extension_path, tmp
             _get(mismatched, 42)
     finally:
         mismatched.close()
+
+
+@pytest.mark.parametrize("legacy", [1, 4, 5])
+def test_diskann_legacy_format_connects_fail_closed_before_mutation(extension_path, tmp_path, legacy):
+    """C1/C3: Format 1..5 stores are rejected on connect with SQLITE_CORRUPT.
+
+    Format 5 never shipped and no migration exists, so a stale store must fail
+    closed before any shadow row is written: the reopen raises the verifier's
+    corruption error, the connection reports SQLITE_CORRUPT, and total_changes
+    stays at zero (no repair/backfill mutation is attempted).
+    """
+    path = tmp_path / f"legacy-format-{legacy}.db"
+    connection = _open(extension_path, path)
+    try:
+        _create(connection)
+        _seed(connection)
+        _insert(connection, 42, [4, 2])
+        _maintenance(connection)
+    finally:
+        connection.close()
+    raw = sqlite3.connect(path, isolation_level=None)
+    try:
+        raw.execute("PRAGMA ignore_check_constraints=ON")
+        raw.execute("UPDATE v_diskann_meta SET format_version=?", (legacy,))
+    finally:
+        raw.close()
+    legacy_reader = _open(extension_path, path)
+    try:
+        with pytest.raises(sqlite3.DatabaseError) as error:
+            _get(legacy_reader, 42)
+        assert error.value.sqlite_errorcode == sqlite3.SQLITE_CORRUPT
+        assert legacy_reader.total_changes == 0
+    finally:
+        legacy_reader.close()
 
 
 @pytest.mark.parametrize("cache_bytes", [4096, 24576])
@@ -1800,7 +1835,7 @@ def test_diskann_canonical_workspace_rejects_before_shadow_ddl(extension_path, c
         assert not ({"v"} | {"v" + s for s in SUFFIXES}) & _schema_names(connection)
         # D6 pins the canonical floor at 26,824 bytes for table "v" (dim=2), so
         # cache_bytes=24576 still rejects and cache_bytes=27000 still accepts;
-        # the ninth layout is excluded from the canonical floor name fold.
+        # the tenth layout is excluded from the canonical floor name fold.
         _create(connection, options="diskann(degree=4,build_list_size=8,cache_bytes=27000,max_visits=128)")
         _insert(connection, 1, [1, 0])
         assert _get(connection, 1) == (1.0, 0.0)
@@ -1903,11 +1938,20 @@ def test_diskann_validation_rejects_imported_order_corruption_without_progress(c
     _insert(conn, 42, [4, 2])
     job, candidate = _candidate(conn)
     opts = {**_jf(job), "candidate_token": candidate["candidate_token"]}
-    _control(conn, "index_import_step", opts)
+    # Format 6 imports node units and quantization code units as separate bounded
+    # chunks, so drive the phase to completion before probing validation.
+    for _ in range(10000):
+        if _status(conn)["current_job"]["phase"] != 2:
+            break
+        _control(conn, "index_import_step", {**opts, "max_records": 256, "max_bytes": 65536})
+    else:
+        pytest.fail("import did not complete")
     generation = job["generation_id"]
     rows = conn.execute("SELECT native_local_id,neighbors FROM v_diskann_graph_nodes WHERE generation_id=? ORDER BY native_local_id", (generation,)).fetchall()
-    local, original = next((local, neighbors) for local, neighbors in rows if len(neighbors) >= 32)
-    slots = [original[offset : offset + 16] for offset in range(0, len(original), 16)]
+    # Format-6 adjacency is packed 4-byte u32 native_local_ids; at least two
+    # neighbour ids are required so the reversal below is a real permutation.
+    local, original = next((local, neighbors) for local, neighbors in rows if len(neighbors) >= 8)
+    slots = [original[offset : offset + 4] for offset in range(0, len(original), 4)]
     changed = b"".join(reversed(slots))
     assert changed != original
     conn.execute("UPDATE v_diskann_graph_nodes SET neighbors=? WHERE generation_id=? AND native_local_id=?", (changed, generation, local))

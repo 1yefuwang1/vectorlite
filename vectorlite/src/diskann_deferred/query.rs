@@ -1,21 +1,37 @@
-//! Operation-local, read-only search of one published Format5 generation.
+//! Operation-local, read-only search of one published Format6 generation.
 //! The metadata cursor anchors every read and all accepted projected bytes.
 //! Native ID zero is ordinary data; the only frozen start point is explicit N.
+//!
+//! Format 6 addresses every published node by one packed `node_key` INTEGER
+//! PRIMARY KEY, so the graph shapes are single `rowid=?` seeks and adjacency is
+//! a four-byte `native_local_id` list. A quantized generation additionally
+//! navigates on page-local code slabs (`diskann_generation_codes`) admitted from
+//! the separate post-reader surplus slice, then reranks its bounded top-R
+//! candidates against canonical FP32 vectors; `quantization=none`, a declined
+//! slice and the three-table fallback all keep the exact FP32 traversal.
+use std::collections::HashSet;
 use std::mem::size_of;
 
 use crate::core::{SearchFilter, SearchResult};
+use crate::diskann_build::BuildMetric;
 use crate::diskann_core::{
     self, GraphConfig, GraphStore, NodeState, ResourceLimits, StoredVector, VectorBatchAction,
 };
+use crate::diskann_quant::{
+    param_hash64, setup_peak_bytes, CodeHeader, EffectiveQuantizer, QuantCorrupt, QuantScorer,
+    QUANT_SETUP_STMT_OVERHEAD, SLAB_MAX_BYTES,
+};
 use crate::diskann_store::codec::{
-    blob_projection, bounded_blob, checked_id, checked_product, corrupt, decode_slots_streamed,
-    nonnegative, normalize_input, reserve, too_big, with_decoded_vector,
+    blob_projection, bounded_blob, checked_id, checked_product, corrupt, decode_u32_ids,
+    decode_vector_into, gen_key_bounds, nonnegative, normalize_input, pack_gen_key, reserve,
+    too_big, with_decoded_vector,
 };
 use crate::diskann_store::{DiskAnnTable, Generation, QueryRows, StorageNames};
 use crate::ffi;
 use crate::index_error::IndexError;
+use crate::index_options::QuantizationMode;
 use crate::ops;
-use crate::sqlite::{qualified_name, Statement, Step};
+use crate::sqlite::{qualified_name, BlobHandle, Statement, Step};
 use crate::vector_space::DistanceType;
 
 type Result<T> = std::result::Result<T, IndexError>;
@@ -45,11 +61,15 @@ const READER_SHAPES: usize = 5;
 const CARRY_SLOT_BYTES: usize = size_of::<(u64, Option<u64>)>();
 /// Fixed container slack charged with the ring (Vec header plus cursor state).
 const CARRY_CONTAINER_BYTES: usize = size_of::<CarryRing>();
-/// Bytes charged per recorded adjacency identity pair: the native local id and
-/// the entry id the slot froze at import.
-const SLOT_PAIR_BYTES: usize = size_of::<(u64, u64)>();
-/// Fixed container slack charged with the pair cache (Vec header).
-const SLOT_PAIR_CONTAINER_BYTES: usize = size_of::<Vec<(u64, u64)>>();
+/// Temporary SQL allowance charged for the one-shot slab/parameter scan
+/// statements and the bounded streaming slab reader.
+const SLAB_READER_OVERHEAD: usize = 16 * 1024;
+/// Total-code-byte threshold above which the lazy MemoizedBlob reader is
+/// preferred over the bulk InMemory load (D10 step 1/2).
+const MEMOIZED_BULK_THRESHOLD: usize = 1_500_000;
+/// Retained bytes of one uncached streaming slab reader: the current slab's
+/// scratch plus its live BLOB handle or SQL statement VM.
+const STREAMING_RETAINED_BYTES: usize = SLAB_MAX_BYTES + SLAB_READER_OVERHEAD;
 
 // --- debug-only adapter instrumentation ---
 //
@@ -73,10 +93,10 @@ mod instrumentation {
     /// for the next query, exercising the D6 tight-budget path exactly; consumed
     /// at operation start.
     static FORCE_CARRY_OFF: AtomicBool = AtomicBool::new(false);
-    /// One-shot request used by Debug-only contract tests to force the pair cache
-    /// off for the next query, exercising the tight-budget miss path exactly;
-    /// consumed at operation start.
-    static FORCE_PAIR_CACHE_OFF: AtomicBool = AtomicBool::new(false);
+    /// One-shot request used by Debug-only contract tests to deny the streaming
+    /// slab reader's incremental-BLOB open, exercising the bounded SQL slab path
+    /// exactly; consumed at operation start.
+    static FORCE_BLOB_OPEN_FAIL: AtomicBool = AtomicBool::new(false);
     /// Reader shapes whose next admission prepare attempt must be forced to fail,
     /// one bit per ReaderShape::ALL index.
     static FAIL_READER_PREPARE: AtomicU64 = AtomicU64::new(0);
@@ -87,8 +107,8 @@ mod instrumentation {
     static FALLBACK_3TABLE: AtomicU64 = AtomicU64::new(0);
     /// NodeExpand single-table reader/scalar executions.
     static NODE_EXPAND: AtomicU64 = AtomicU64::new(0);
-    /// NodeScore single-table reader/scalar executions.
-    static NODE_SCORE: AtomicU64 = AtomicU64::new(0);
+    /// RerankPoint single-table reader/scalar executions.
+    static RERANK_POINT: AtomicU64 = AtomicU64::new(0);
     /// NodeIdentity single-table reader/scalar executions.
     static NODE_IDENTITY: AtomicU64 = AtomicU64::new(0);
     /// Fixed non-traversal statement executions (C3 setup reads).
@@ -114,16 +134,26 @@ mod instrumentation {
     static CARRY_MISSES: AtomicU64 = AtomicU64::new(0);
     static CARRY_ADMISSIONS: AtomicU64 = AtomicU64::new(0);
     static CARRY_BYTES: AtomicU64 = AtomicU64::new(0);
-    /// Pair-cache counters: scored ids resolved from the admitted expansion
-    /// cache, scored ids that fell back to one NodeIdentity read, and operations
-    /// that ran with the cache disabled (declined or forced off).
-    static PAIR_HITS: AtomicU64 = AtomicU64::new(0);
-    static PAIR_MISSES: AtomicU64 = AtomicU64::new(0);
-    static PAIR_DISABLED_OPERATIONS: AtomicU64 = AtomicU64::new(0);
+    /// Whole-generation bulk code loads: one lazy per-slab checksum verification
+    /// in CodeStore::InMemory.
+    static CODE_BULK_LOADS: AtomicU64 = AtomicU64::new(0);
+    /// Streaming slab reads served by the incremental-BLOB handle.
+    static CODE_SLAB_BLOB_READS: AtomicU64 = AtomicU64::new(0);
+    /// Streaming slab reads served by the bounded SQL statement.
+    static CODE_SLAB_SQL_READS: AtomicU64 = AtomicU64::new(0);
+    /// Exact FP32 rerank reads over the collected top-R candidates.
+    static RERANK_READS: AtomicU64 = AtomicU64::new(0);
+    /// Slot-1 preparations of the two-table NodeScore form (quantization=none).
+    static POINT_SLOT_NODE_SCORE: AtomicU64 = AtomicU64::new(0);
+    /// Slot-1 preparations of the three-table RerankPoint form (quantized).
+    static POINT_SLOT_RERANK_POINT: AtomicU64 = AtomicU64::new(0);
     /// Cumulative owner visits across completed queries.
     static OWNER_VISITS: AtomicU64 = AtomicU64::new(0);
     /// Owner visits of the most recently completed query.
     static LAST_QUERY_VISITS: AtomicU64 = AtomicU64::new(0);
+    /// SQLite MEMUSED samples taken by this operation: admission plus every
+    /// reprepare-gated re-measure. A non-reprepared reader is never re-sampled.
+    static MEMUSED_SAMPLES: AtomicU64 = AtomicU64::new(0);
 
     pub(super) fn set_search_l(l: usize) {
         LAST_SEARCH_L.store(u64::try_from(l).unwrap_or(u64::MAX), Ordering::Relaxed);
@@ -140,8 +170,25 @@ mod instrumentation {
     pub(super) fn take_force_carry_off() -> bool {
         FORCE_CARRY_OFF.swap(false, Ordering::Relaxed)
     }
-    pub(super) fn take_force_pair_cache_off() -> bool {
-        FORCE_PAIR_CACHE_OFF.swap(false, Ordering::Relaxed)
+    pub(super) fn take_force_blob_open_fail() -> bool {
+        FORCE_BLOB_OPEN_FAIL.swap(false, Ordering::Relaxed)
+    }
+    pub(super) fn note_code_bulk_load() {
+        CODE_BULK_LOADS.fetch_add(1, Ordering::Relaxed);
+    }
+    pub(super) fn note_code_slab_blob_read() {
+        CODE_SLAB_BLOB_READS.fetch_add(1, Ordering::Relaxed);
+    }
+    pub(super) fn note_code_slab_sql_read() {
+        CODE_SLAB_SQL_READS.fetch_add(1, Ordering::Relaxed);
+    }
+    /// Records which Slot-1 form this operation prepared.
+    pub(super) fn note_point_slot(with_current: bool) {
+        if with_current {
+            POINT_SLOT_RERANK_POINT.fetch_add(1, Ordering::Relaxed);
+        } else {
+            POINT_SLOT_NODE_SCORE.fetch_add(1, Ordering::Relaxed);
+        }
     }
     pub(super) fn note_carry_admission(bytes: usize) {
         CARRY_ADMISSIONS.fetch_add(1, Ordering::Relaxed);
@@ -170,7 +217,7 @@ mod instrumentation {
             super::Verb::Identity3Table => &IDENTITY_3TABLE,
             super::Verb::Fallback3Table => &FALLBACK_3TABLE,
             super::Verb::NodeExpand => &NODE_EXPAND,
-            super::Verb::NodeScore => &NODE_SCORE,
+            super::Verb::RerankPoint => &RERANK_POINT,
             super::Verb::NodeIdentity => &NODE_IDENTITY,
             super::Verb::Setup => &SETUP_READS,
             super::Verb::RetiredAdmission => &RETIRED_ADMISSIONS,
@@ -181,9 +228,7 @@ mod instrumentation {
             super::Verb::Projection => &PROJECTION_READS,
             super::Verb::CarryHit => &CARRY_HITS,
             super::Verb::CarryMiss => &CARRY_MISSES,
-            super::Verb::PairHit => &PAIR_HITS,
-            super::Verb::PairMiss => &PAIR_MISSES,
-            super::Verb::PairDisabled => &PAIR_DISABLED_OPERATIONS,
+            super::Verb::Rerank => &RERANK_READS,
         };
         counter.fetch_add(1, Ordering::Relaxed);
     }
@@ -194,6 +239,14 @@ mod instrumentation {
         let visits = u64::try_from(visits).unwrap_or(u64::MAX);
         OWNER_VISITS.fetch_add(visits, Ordering::Relaxed);
         LAST_QUERY_VISITS.store(visits, Ordering::Relaxed);
+    }
+    /// Counts one MEMUSED sample of a live retained reader.
+    pub(super) fn note_memused_sample() {
+        MEMUSED_SAMPLES.fetch_add(1, Ordering::Relaxed);
+    }
+    /// Resets the MEMUSED sample counter with the other query counters.
+    pub(super) fn reset_memused_samples() {
+        MEMUSED_SAMPLES.store(0, Ordering::Relaxed);
     }
 
     /// Reports the effective search list used by the most recent query.
@@ -238,12 +291,72 @@ mod instrumentation {
     pub extern "C" fn vectorlite_test_node_expand_executions() -> u64 {
         NODE_EXPAND.load(Ordering::Relaxed)
     }
-    /// Reports single-table NodeScore executions.
+    /// Reports single-table RerankPoint executions.
     ///
     /// Debug builds only; release artifacts export no instrumentation.
     #[no_mangle]
-    pub extern "C" fn vectorlite_test_node_score_executions() -> u64 {
-        NODE_SCORE.load(Ordering::Relaxed)
+    pub extern "C" fn vectorlite_test_rerank_point_executions() -> u64 {
+        RERANK_POINT.load(Ordering::Relaxed)
+    }
+    /// Reports whole-generation bulk code loads (one lazy slab verification each).
+    ///
+    /// Debug builds only; release artifacts export no instrumentation.
+    #[no_mangle]
+    pub extern "C" fn vectorlite_test_code_bulk_loads() -> u64 {
+        CODE_BULK_LOADS.load(Ordering::Relaxed)
+    }
+    /// Reports streaming code slabs read through the incremental-BLOB handle.
+    ///
+    /// Debug builds only; release artifacts export no instrumentation.
+    #[no_mangle]
+    pub extern "C" fn vectorlite_test_code_slab_blob_reads() -> u64 {
+        CODE_SLAB_BLOB_READS.load(Ordering::Relaxed)
+    }
+    /// Reports streaming code slabs read through the bounded SQL statement.
+    ///
+    /// Debug builds only; release artifacts export no instrumentation.
+    #[no_mangle]
+    pub extern "C" fn vectorlite_test_code_slab_sql_reads() -> u64 {
+        CODE_SLAB_SQL_READS.load(Ordering::Relaxed)
+    }
+    /// Reports exact FP32 rerank reads over the collected top-R candidates.
+    ///
+    /// The value is bounded by the admitted `R` cap, so a quantized route reads
+    /// at most `R` canonical entries rows however deep the traversal went.
+    /// Debug builds only; release artifacts export no instrumentation.
+    #[no_mangle]
+    pub extern "C" fn vectorlite_test_rerank_reads() -> u64 {
+        RERANK_READS.load(Ordering::Relaxed)
+    }
+    /// Reports two-table NodeScore Slot-1 preparations.
+    ///
+    /// A `quantization=none` operation must prepare exactly this form and never
+    /// the three-table one. Debug builds only; release artifacts export no
+    /// instrumentation.
+    #[no_mangle]
+    pub extern "C" fn vectorlite_test_point_slot_node_score() -> u64 {
+        POINT_SLOT_NODE_SCORE.load(Ordering::Relaxed)
+    }
+    /// Reports three-table RerankPoint Slot-1 preparations.
+    ///
+    /// Every quantized operation must prepare exactly this form (it carries the
+    /// current entry id its rerank validates). Debug builds only; release
+    /// artifacts export no instrumentation.
+    #[no_mangle]
+    pub extern "C" fn vectorlite_test_point_slot_rerank_point() -> u64 {
+        POINT_SLOT_RERANK_POINT.load(Ordering::Relaxed)
+    }
+    /// Resets the quantized-route code and rerank counters with the others.
+    ///
+    /// Debug builds only, matching every other process-wide query counter, so a
+    /// native host can measure exactly one operation.
+    pub(super) fn reset_quant_counters() {
+        CODE_BULK_LOADS.store(0, Ordering::Relaxed);
+        CODE_SLAB_BLOB_READS.store(0, Ordering::Relaxed);
+        CODE_SLAB_SQL_READS.store(0, Ordering::Relaxed);
+        RERANK_READS.store(0, Ordering::Relaxed);
+        POINT_SLOT_NODE_SCORE.store(0, Ordering::Relaxed);
+        POINT_SLOT_RERANK_POINT.store(0, Ordering::Relaxed);
     }
     /// Reports single-table NodeIdentity executions.
     ///
@@ -340,30 +453,6 @@ mod instrumentation {
     pub extern "C" fn vectorlite_test_carry_bytes() -> u64 {
         CARRY_BYTES.load(Ordering::Relaxed)
     }
-    /// Reports scored ids resolved from the admitted expansion pair cache.
-    ///
-    /// Debug builds only; release artifacts export no instrumentation.
-    #[no_mangle]
-    pub extern "C" fn vectorlite_test_pair_cache_hits() -> u64 {
-        PAIR_HITS.load(Ordering::Relaxed)
-    }
-    /// Reports scored ids that fell back to one NodeIdentity read because the
-    /// pair cache had no entry for them (or was disabled for the operation).
-    ///
-    /// Debug builds only; release artifacts export no instrumentation.
-    #[no_mangle]
-    pub extern "C" fn vectorlite_test_pair_cache_misses() -> u64 {
-        PAIR_MISSES.load(Ordering::Relaxed)
-    }
-    /// Reports operations that ran with the pair cache disabled: the D6
-    /// allowance declined its fixed shape at a tight budget, or the Debug hook
-    /// forced it off. Scoring then used the one-read-per-id fallback.
-    ///
-    /// Debug builds only; release artifacts export no instrumentation.
-    #[no_mangle]
-    pub extern "C" fn vectorlite_test_pair_cache_disabled_operations() -> u64 {
-        PAIR_DISABLED_OPERATIONS.load(Ordering::Relaxed)
-    }
     /// Reports cumulative owner visits across completed queries.
     ///
     /// Debug builds only; release artifacts export no instrumentation.
@@ -401,22 +490,32 @@ mod instrumentation {
     pub extern "C" fn vectorlite_test_force_carry_off() {
         FORCE_CARRY_OFF.store(true, Ordering::Relaxed);
     }
-    /// Forces the pair cache off for the next knn operation.
+    /// Denies the streaming code-slab incremental-BLOB open for the next knn
+    /// operation, so it takes the bounded SQL slab reader instead.
     ///
     /// The hook is one-shot, consumed at operation start, and Debug builds only.
-    /// It exercises exactly the D6 tight-budget path (pair cache not admitted, so
-    /// every scored id falls back to one NodeIdentity read) without changing the
-    /// operation's budget, results, or visit charges. Release artifacts export no
-    /// instrumentation.
+    /// It changes neither the operation's budget, its results, nor its visit
+    /// charges: the two streaming readers return identical bytes and distances.
+    /// Release artifacts export no instrumentation.
     #[no_mangle]
-    pub extern "C" fn vectorlite_test_force_pair_cache_off() {
-        FORCE_PAIR_CACHE_OFF.store(true, Ordering::Relaxed);
+    pub extern "C" fn vectorlite_test_force_blob_open_fail() {
+        FORCE_BLOB_OPEN_FAIL.store(true, Ordering::Relaxed);
+    }
+    /// Reports SQLite MEMUSED samples taken since the last counter reset.
+    ///
+    /// One sample per admitted reader plus one per reprepare-gated re-measure:
+    /// a reader whose REPREPARE counter did not move is never re-sampled, so
+    /// `1 <= memused_samples <= prepares` holds for one operation.
+    /// Debug builds only; release artifacts export no instrumentation.
+    #[no_mangle]
+    pub extern "C" fn vectorlite_test_memused_samples() -> u64 {
+        MEMUSED_SAMPLES.load(Ordering::Relaxed)
     }
     /// Forces the next admission prepare attempt of each selected reader shape to
     /// fail, so a query silently falls back to scalar readers.
     ///
     /// mask selects shapes by ReaderShape::ALL bit index: bit 0 NodeExpand, bit 1
-    /// NodeScore, bit 2 NodeIdentity, bit 3 ExactUnfiltered, bit 4 ExactPoint.
+    /// RerankPoint, bit 2 NodeIdentity, bit 3 ExactUnfiltered, bit 4 ExactPoint.
     /// Each selected shape fails exactly one attempt and then behaves normally.
     /// The failure is a real sqlite3_prepare_v2 dispatch with invalid SQL, so
     /// vectorlite_test_prepare_attempts counts it while the successful-prepare
@@ -472,15 +571,27 @@ fn take_force_carry_off() -> bool {
         false
     }
 }
-fn take_force_pair_cache_off() -> bool {
+fn take_force_blob_open_fail() -> bool {
     #[cfg(debug_assertions)]
     {
-        instrumentation::take_force_pair_cache_off()
+        instrumentation::take_force_blob_open_fail()
     }
     #[cfg(not(debug_assertions))]
     {
         false
     }
+}
+fn note_code_bulk_load() {
+    #[cfg(debug_assertions)]
+    instrumentation::note_code_bulk_load();
+}
+fn note_code_slab_blob_read() {
+    #[cfg(debug_assertions)]
+    instrumentation::note_code_slab_blob_read();
+}
+fn note_code_slab_sql_read() {
+    #[cfg(debug_assertions)]
+    instrumentation::note_code_slab_sql_read();
 }
 fn note_carry_admission(bytes: usize) {
     #[cfg(debug_assertions)]
@@ -495,7 +606,7 @@ enum Verb {
     Identity3Table,
     Fallback3Table,
     NodeExpand,
-    NodeScore,
+    RerankPoint,
     NodeIdentity,
     Setup,
     RetiredAdmission,
@@ -509,10 +620,8 @@ enum Verb {
     Projection,
     CarryHit,
     CarryMiss,
-    PairHit,
-    PairMiss,
-    /// Noted once per operation that ran with the pair cache disabled.
-    PairDisabled,
+    /// Noted once per exact FP32 rerank read of a collected top-R candidate.
+    Rerank,
 }
 
 /// Records one Debug-only counter event; a no-op in release builds.
@@ -533,6 +642,40 @@ fn record_owner_visits(visits: usize) {
     instrumentation::record_owner_visits(visits);
     #[cfg(not(debug_assertions))]
     let _ = visits;
+}
+fn note_memused_sample() {
+    #[cfg(debug_assertions)]
+    instrumentation::note_memused_sample();
+}
+/// Records which Slot-1 form this operation prepared; a no-op in release builds.
+fn note_point_slot(with_current: bool) {
+    #[cfg(debug_assertions)]
+    instrumentation::note_point_slot(with_current);
+    #[cfg(not(debug_assertions))]
+    let _ = with_current;
+}
+/// Resets the Debug-only MEMUSED sample counter.
+///
+/// The FFI counter reset owns every process-wide query counter, so it calls this
+/// so a native host can measure exactly one operation's samples. That reset is
+/// Debug-only itself, so this helper is compiled out of release builds instead
+/// of existing there as an uncalled no-op.
+#[cfg(debug_assertions)]
+pub(crate) fn reset_query_counters() {
+    instrumentation::reset_memused_samples();
+    instrumentation::reset_quant_counters();
+}
+
+/// The single query-side SQLite MEMUSED sample.
+///
+/// Every query sample goes through here so `vectorlite_test_memused_samples`
+/// counts exactly the times SQLite is asked for a reader's heap footprint. A
+/// retained reader is measured at admission and then only when its REPREPARE
+/// counter moved, which is what makes transparent reprepares visible without
+/// re-measuring every read.
+fn measure_statement(statement: &Statement<'_>) -> Option<usize> {
+    note_memused_sample();
+    statement.memory_used()
 }
 
 /// Instrumentation phase of one graph-route operation. It attributes rowid()
@@ -660,10 +803,12 @@ impl ReaderAllowance {
 enum ReaderShape {
     /// Single-table published node: identity columns plus neighbors, no vector.
     NodeExpand,
-    /// Single-table canonical entries point read by frozen slot entry id: the
-    /// identity columns of the entries row plus its vector, no adjacency. The
-    /// frozen root's node-row payload has no retained shape of its own.
-    NodeScore,
+    /// One node-key seek plus the canonical entries row and the `current` row it
+    /// serves: the published identity, the entries interval columns, the current
+    /// entry id and the canonical vector. It serves both the quantized top-R exact
+    /// rerank and `quantization=none` exact FP32 scoring. The frozen root's
+    /// node-row payload has no retained shape of its own.
+    RerankPoint,
     /// Single-table published node: identity columns only.
     NodeIdentity,
     /// Indexed two-table eligible stream without a point filter.
@@ -675,7 +820,7 @@ enum ReaderShape {
 impl ReaderShape {
     const ALL: [Self; READER_SHAPES] = [
         Self::NodeExpand,
-        Self::NodeScore,
+        Self::RerankPoint,
         Self::NodeIdentity,
         Self::ExactUnfiltered,
         Self::ExactPoint,
@@ -693,7 +838,9 @@ impl ReaderShape {
     fn sql(self, table: &DiskAnnTable) -> Option<String> {
         match self {
             Self::NodeExpand => node_expand_sql(table),
-            Self::NodeScore => Some(node_score_sql(table)),
+            // Slot 1 is one shape with two table-declaration-dependent forms:
+            // NodeScore for quantization=none, RerankPoint otherwise.
+            Self::RerankPoint => Some(point_sql(table)),
             Self::NodeIdentity => Some(node_identity_sql(table)),
             Self::ExactUnfiltered => Some(exact_sql(table, false, true)),
             Self::ExactPoint => Some(exact_sql(table, true, true)),
@@ -731,7 +878,7 @@ impl ReaderPlan {
 fn graph_reader_plan(filter: &SearchFilter<'_>, project: bool) -> ReaderPlan {
     let mut plan = ReaderPlan::new();
     plan.push(ReaderShape::NodeExpand);
-    plan.push(ReaderShape::NodeScore);
+    plan.push(ReaderShape::RerankPoint);
     plan.push(ReaderShape::NodeIdentity);
     match filter {
         SearchFilter::None => plan.push(ReaderShape::ExactUnfiltered),
@@ -780,6 +927,16 @@ fn demotion_needed(high_water: usize, admitted_total: usize) -> bool {
     high_water > admitted_total.saturating_add(REPREPARE_HEADROOM)
 }
 
+/// Whether a retained reader must be re-measured before this read.
+///
+/// SQLite rebuilds a prepared program transparently after DDL and leaves the
+/// admission-time MEMUSED stale. Its REPREPARE counter is the only signal that
+/// the compiled program moved, so an unmoved counter never re-samples and a
+/// moved one re-measures exactly once per movement.
+fn should_remeasure(last: i32, current: i32) -> bool {
+    last != current
+}
+
 /// Per-operation reused readers. Every retained statement is finalized before
 /// knn returns; a shape falls back to HEAD's scalar prepare/finalize path once
 /// it is not retained (never admitted, or demoted).
@@ -787,6 +944,10 @@ struct Readers {
     statements: [Option<Statement<'static>>; READER_SHAPES],
     /// Latest MEMUSED for each retained shape (None when not retained).
     measurements: [Option<usize>; READER_SHAPES],
+    /// REPREPARE counter sampled with the retained measurement. `i32::MIN` is
+    /// the never-measured sentinel, so even a first read from counter zero
+    /// re-measures once and every finalized slot starts over.
+    reprepares: [i32; READER_SHAPES],
     /// Sum of the admission measurements for the retained shapes.
     retained_total: usize,
     /// Non-demotable admitted bytes (the retired-set shape). The load statement
@@ -804,6 +965,7 @@ impl Readers {
         Self {
             statements: std::array::from_fn(|_| None),
             measurements: [None; READER_SHAPES],
+            reprepares: [i32::MIN; READER_SHAPES],
             retained_total: 0,
             pinned_total: 0,
             high_water: 0,
@@ -826,6 +988,9 @@ impl Readers {
     }
     fn retain(&mut self, shape: ReaderShape, statement: Statement<'static>, bytes: usize) {
         let index = shape.index();
+        // The REPREPARE counter sampled with the measurement is the only signal
+        // that SQLite may have rebuilt this program behind our back.
+        self.reprepares[index] = statement.reprepares();
         self.statements[index] = Some(statement);
         self.measurements[index] = Some(bytes);
         self.retained_total = self.retained_total.saturating_add(bytes);
@@ -844,32 +1009,62 @@ impl Readers {
     fn pinned_total(&self) -> usize {
         self.pinned_total
     }
+    /// Summed retained measurements in shape order.
+    ///
+    /// A retained shape is exactly one with a recorded measurement: `retain`
+    /// records both and `finalize` clears both. `note_read` lifts the statement
+    /// out of its slot while it samples, but keeps the measurement, so the shape
+    /// stays in the demotion arithmetic until the sample decides its fate.
     fn aggregate(&self) -> usize {
         ReaderShape::ALL
             .iter()
-            .map(|shape| {
-                let index = shape.index();
-                if self.statements[index].is_some() {
-                    self.measurements[index].unwrap_or(0)
-                } else {
-                    0
-                }
-            })
+            .map(|shape| self.measurements[shape.index()].unwrap_or(0))
             .sum()
     }
     /// Samples the reader that just completed and demotes largest-first once the
     /// retained aggregate outgrows the admission envelope. Called only after the
     /// read drained to Done, so finalization never happens on a live row.
+    ///
+    /// The statement is lifted out of its slot for the sample so the `measure`
+    /// closure can borrow it while the reader bookkeeping is mutated; it goes back
+    /// unless the sample (or a demotion it triggers) finalized the shape.
     fn note_read(&mut self, shape: ReaderShape) {
         let index = shape.index();
-        let Some(bytes) = self.statements[index]
-            .as_ref()
-            .and_then(Statement::memory_used)
-        else {
+        let Some(statement) = self.statements[index].take() else {
             return;
         };
-        self.measurements[index] = Some(bytes);
-        self.high_water = self.high_water.max(self.aggregate());
+        let current = statement.reprepares();
+        self.apply_read_sample(shape, current, || measure_statement(&statement));
+        if self.measurements[index].is_some() {
+            self.statements[index] = Some(statement);
+        } else {
+            let _ = statement.finish();
+        }
+    }
+    /// Applies one post-read MEMUSED sample, then today's demotion policy.
+    ///
+    /// A reader whose REPREPARE counter is unchanged keeps its admission-time
+    /// measurement and is never re-sampled. When the counter moved, the sample is
+    /// retaken: a fresh measurement replaces the retained one and raises the high
+    /// water mark for the demotion gate, while an unavailable measurement
+    /// finalizes the shape and returns it to the scalar prepare/finalize path.
+    fn apply_read_sample(
+        &mut self,
+        shape: ReaderShape,
+        current_reprepares: i32,
+        measure: impl FnOnce() -> Option<usize>,
+    ) {
+        let index = shape.index();
+        if should_remeasure(self.reprepares[index], current_reprepares) {
+            match measure() {
+                Some(bytes) => {
+                    self.measurements[index] = Some(bytes);
+                    self.reprepares[index] = current_reprepares;
+                    self.high_water = self.high_water.max(self.aggregate());
+                }
+                None => self.finalize(shape),
+            }
+        }
         if self.force_demote {
             self.force_demote = false;
             self.demote_all();
@@ -883,8 +1078,12 @@ impl Readers {
     /// replaces a primary error with a cleanup error.
     fn finalize(&mut self, shape: ReaderShape) {
         let index = shape.index();
+        // Clearing the measurement first marks the shape unretained even when
+        // `note_read` holds its statement: the slot is empty either way, and the
+        // sampler finishes that statement itself.
+        self.measurements[index] = None;
+        self.reprepares[index] = i32::MIN;
         if let Some(statement) = self.statements[index].take() {
-            self.measurements[index] = None;
             let _ = statement.finish();
         }
     }
@@ -892,6 +1091,7 @@ impl Readers {
         for shape in ReaderShape::ALL {
             self.finalize(shape);
         }
+        self.reprepares.fill(i32::MIN);
         self.high_water = 0;
     }
     fn demote_to_admitted(&mut self) {
@@ -908,8 +1108,9 @@ impl Readers {
         let mut cleanup = Ok(());
         for shape in ReaderShape::ALL {
             let index = shape.index();
+            self.measurements[index] = None;
+            self.reprepares[index] = i32::MIN;
             if let Some(statement) = self.statements[index].take() {
-                self.measurements[index] = None;
                 if let Err(error) = statement.finish() {
                     if cleanup.is_ok() {
                         cleanup = Err(error);
@@ -999,68 +1200,6 @@ fn carry_populates(in_post_process: bool) -> bool {
     in_post_process
 }
 
-/// Frozen slot identities from the most recent expansion.
-///
-/// The pinned upstream search scores one expanded node's neighbours before it
-/// expands the next node, so the pairs NodeExpand decoded are exactly the ids the
-/// adapter is asked to score next. The cache is operation-scoped, INTEGER-only,
-/// holds at most `physical_degree` pairs (the bound the streamed decoder
-/// validates against), and never replaces a read: an absent pair costs one
-/// NodeIdentity read for the entry id, so correctness never depends on the
-/// estimate or on admission. It is filled directly from the streaming adjacency
-/// decode; no intermediate pair buffer exists.
-#[derive(Debug)]
-struct SlotPairs {
-    pairs: Vec<(u64, u64)>,
-    capacity: usize,
-}
-impl SlotPairs {
-    fn with_capacity(capacity: usize) -> Result<Self> {
-        let mut pairs = Vec::new();
-        reserve(&mut pairs, capacity)?;
-        Ok(Self { pairs, capacity })
-    }
-    /// Starts one expansion's slot stream, discarding the previous expansion's
-    /// identities before the first streamed pair arrives.
-    fn begin(&mut self) {
-        self.pairs.clear();
-    }
-    /// Records one streamed pair. Bounded by the physical degree, so at most one
-    /// expansion's slots are ever retained even if a corrupt blob slipped through.
-    fn push(&mut self, local: u64, entry: u64) {
-        if self.pairs.len() < self.capacity {
-            self.pairs.push((local, entry));
-        }
-    }
-    /// The frozen entry id for one native local id, when this expansion owns it.
-    fn entry_of(&self, id: u64) -> Option<u64> {
-        self.pairs
-            .iter()
-            .find(|(local, _)| *local == id)
-            .map(|(_, entry)| *entry)
-    }
-    /// Retained pair count, for the admission/decline unit tests.
-    #[cfg(test)]
-    fn len(&self) -> usize {
-        self.pairs.len()
-    }
-}
-
-/// Charged bytes of the pair cache: one fixed 16-byte pair per adjacency slot
-/// plus the fixed container slack.
-///
-/// The cache is charged explicitly here, never folded into the D6 owner proof
-/// (which covers only the streamed decode: 16-byte blob + 8-byte id per slot).
-/// It is offered through the same reader cursor as the retired shape, node
-/// readers and carry, last and with a non-closing decline. The bound is the
-/// physical degree the decoder validates against, so the cache can never hold
-/// more than one expansion's slots.
-fn slot_pair_bytes(physical_degree: usize) -> usize {
-    physical_degree
-        .saturating_mul(SLOT_PAIR_BYTES)
-        .saturating_add(SLOT_PAIR_CONTAINER_BYTES)
-}
-
 #[derive(Debug)]
 struct Budget {
     visits: usize,
@@ -1105,11 +1244,11 @@ impl Budget {
                 })
             })
             .ok_or_else(|| too_big("DiskANN query result overflow"))?;
-        // The adjacency term is exactly the streamed expansion decode's
-        // simultaneous footprint: a 16-byte slot blob copy plus the 8-byte decoded
-        // native id, 24 B per physical-degree slot. The pair cache is NOT part of
-        // this owner proof; it is a separate shape charged through the reader
-        // cursor and simply disabled when a tight budget cannot cover it.
+        // The adjacency term is the unchanged Format-5 24 B per physical-degree
+        // slot: Format 6 stores a four-byte slot, so the copied slot blob (4 B),
+        // the decoded u32 native id (4 B) and the u64 traversal id (8 B) are 16 B,
+        // still inside the reservation. Quantizer codes are never charged here:
+        // they come from the separate post-reader surplus slice (D10 §2).
         let owner = checked_product(table.vector_bytes(), 5, "query vector buffers")?
             .checked_add(checked_product(
                 table.options().physical_degree(),
@@ -1174,24 +1313,106 @@ const NODE_IDENTITY_COLUMNS: &str = "entry_id,public_rowid,state";
 
 /// NodeIdentity: identity columns only, the smallest prefix read.
 fn node_identity_sql(table: &DiskAnnTable) -> String {
+    node_identity_sql_for(table.names())
+}
+
+/// Shape-preserving builder for `node_identity_sql`, shared with the unit test.
+fn node_identity_sql_for(names: &StorageNames) -> String {
     format!(
-        "SELECT {NODE_IDENTITY_COLUMNS} FROM {} WHERE generation_id=?1 AND native_local_id=?2",
-        table.names().graph_nodes
+        "SELECT {NODE_IDENTITY_COLUMNS} FROM {} WHERE node_key=?1",
+        names.graph_nodes
     )
 }
 
-/// NodeScore: the canonical entries row for one frozen slot identity.
+/// Column positions of the one point reader slot (Slot 1).
 ///
-/// A live candidate's vector is read from `diskann_entries` by the entry id its
-/// adjacency slot carries, so the single-table node row stays payload-free. The
-/// row also carries the creation/retirement interval columns, which the scored-row
-/// classification validates on every read (D10 row 4): interval bounds first, then
-/// exact agreement between `retired_revision` and the retire-maintained set.
+/// Slot 1 is table-declaration-dependent but never a new reader shape
+/// (READER_SHAPES = 5): a `quantization=none` table prepares the nine-column
+/// two-table NodeScore shape (no current join), and every other table prepares
+/// the ten-column three-table RerankPoint shape.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PointColumns {
+    /// Column carrying `c.entry_id`, present only on the three-table shape.
+    current: Option<usize>,
+    /// Column carrying the canonical vector byte length.
+    length: usize,
+    /// Column carrying the canonical vector payload.
+    payload: usize,
+}
+
+/// NodeScore (quantization=none): nine columns, two tables, no current join.
+const NODE_SCORE_COLUMNS: PointColumns = PointColumns {
+    current: None,
+    length: 7,
+    payload: 8,
+};
+
+/// RerankPoint (quantized): ten columns, three tables, current entry at 7.
+const RERANK_POINT_COLUMNS: PointColumns = PointColumns {
+    current: Some(7),
+    length: 8,
+    payload: 9,
+};
+
+/// The point-column layout this table's Slot 1 prepares.
+fn point_columns(table: &DiskAnnTable) -> PointColumns {
+    if table.options().quantization == QuantizationMode::None {
+        NODE_SCORE_COLUMNS
+    } else {
+        RERANK_POINT_COLUMNS
+    }
+}
+
+/// The point-reader SQL this table's Slot 1 prepares.
+fn point_sql(table: &DiskAnnTable) -> String {
+    if table.options().quantization == QuantizationMode::None {
+        node_score_sql(table)
+    } else {
+        rerank_point_sql(table)
+    }
+}
+
+/// NodeScore: one node-key seek plus the canonical entries row and its vector.
+///
+/// This is Slot 1 for `quantization=none`: eligibility is the retire-maintained
+/// set exactly as Format 5, so scoring never needs the `current` join at all. It
+/// keeps the same seven identity/interval columns as RerankPoint and appends the
+/// vector length and payload at columns 7 and 8.
 fn node_score_sql(table: &DiskAnnTable) -> String {
-    let vector = blob_projection("vector", table.vector_bytes(), true);
+    node_score_sql_for(table.names(), table.vector_bytes())
+}
+
+/// Shape-preserving builder for `node_score_sql`, shared with the unit test.
+fn node_score_sql_for(names: &StorageNames, vector_bytes: usize) -> String {
+    let vector = blob_projection("e.vector", vector_bytes, true);
     format!(
-        "SELECT entry_id,public_rowid,created_revision,retired_revision,{vector} FROM {} WHERE entry_id=?1",
-        table.names().entries
+        "SELECT n.entry_id,n.public_rowid,n.state,e.entry_id,e.public_rowid,e.created_revision,e.retired_revision,{vector} FROM {} n LEFT JOIN {} e ON e.entry_id=n.entry_id WHERE n.node_key=?1",
+        names.graph_nodes, names.entries
+    )
+}
+
+/// RerankPoint: one node-key seek plus the canonical entries row and the
+/// `current` row that public rowid serves.
+///
+/// Format 6 keeps the node row payload-free, so a scored candidate's vector is
+/// read from `diskann_entries` by the entry id the published node froze at
+/// import. The row also carries the creation/retirement interval columns (D10 row
+/// 4: interval bounds first, then exact agreement between `retired_revision` and
+/// the retire-maintained set) and the `current` entry id for this public rowid.
+/// A quantized route requires `c.entry_id == n.entry_id` on every reranked
+/// candidate, and a retained RerankPoint is reused with `require_current = false`
+/// when a quantized table declines quantization or stores a kind-0 fallback
+/// header, which keeps exactly Format-5's projection-time semantics.
+fn rerank_point_sql(table: &DiskAnnTable) -> String {
+    rerank_point_sql_for(table.names(), table.vector_bytes())
+}
+
+/// Shape-preserving builder for `rerank_point_sql`, shared with the unit test.
+fn rerank_point_sql_for(names: &StorageNames, vector_bytes: usize) -> String {
+    let vector = blob_projection("e.vector", vector_bytes, true);
+    format!(
+        "SELECT n.entry_id,n.public_rowid,n.state,e.entry_id,e.public_rowid,e.created_revision,e.retired_revision,c.entry_id,{vector} FROM {} n LEFT JOIN {} e ON e.entry_id=n.entry_id LEFT JOIN {} c ON c.public_rowid=n.public_rowid WHERE n.node_key=?1",
+        names.graph_nodes, names.entries, names.current
     )
 }
 
@@ -1200,21 +1421,33 @@ fn node_score_sql(table: &DiskAnnTable) -> String {
 /// Only the explicit start point still carries a payload on its node row; every
 /// other native id is scored from the canonical entries table.
 fn root_score_sql(table: &DiskAnnTable) -> String {
-    let vector = blob_projection("vector", table.vector_bytes(), true);
+    root_score_sql_for(table.names(), table.vector_bytes())
+}
+
+/// Shape-preserving builder for `root_score_sql`, shared with the unit test.
+fn root_score_sql_for(names: &StorageNames, vector_bytes: usize) -> String {
+    let vector = blob_projection("vector", vector_bytes, true);
     format!(
-        "SELECT {NODE_IDENTITY_COLUMNS},{vector} FROM {} WHERE generation_id=?1 AND native_local_id=?2",
-        table.names().graph_nodes
+        "SELECT {NODE_IDENTITY_COLUMNS},{vector} FROM {} WHERE node_key=?1",
+        names.graph_nodes
     )
 }
 
 /// NodeExpand: identity columns and the adjacency, never the vector payload.
+///
+/// Format 6 neighbours are four-byte `native_local_id` slots, so the whole-row
+/// adjacency bound is `physical_degree * 4` bytes.
 fn node_expand_sql(table: &DiskAnnTable) -> Option<String> {
-    let adjacency =
-        checked_product(table.options().physical_degree(), 16, "query adjacency").ok()?;
+    node_expand_sql_for(table.names(), table.options().physical_degree())
+}
+
+/// Shape-preserving builder for `node_expand_sql`, shared with the unit test.
+fn node_expand_sql_for(names: &StorageNames, physical_degree: usize) -> Option<String> {
+    let adjacency = checked_product(physical_degree, 4, "query adjacency").ok()?;
     let neighbors = blob_projection("neighbors", adjacency, false);
     Some(format!(
-        "SELECT {NODE_IDENTITY_COLUMNS},{neighbors} FROM {} WHERE generation_id=?1 AND native_local_id=?2",
-        table.names().graph_nodes
+        "SELECT {NODE_IDENTITY_COLUMNS},{neighbors} FROM {} WHERE node_key=?1",
+        names.graph_nodes
     ))
 }
 
@@ -1248,7 +1481,7 @@ fn fallback_sql_for(names: &StorageNames, vector_bytes: usize, vector: bool) -> 
         String::new()
     };
     format!(
-        "SELECT n.entry_id,n.state,n.public_rowid,e.public_rowid,e.created_revision,e.retired_revision,c.entry_id,(n.vector IS NULL){payload} FROM {} n LEFT JOIN {} e ON e.entry_id=n.entry_id LEFT JOIN {} c ON c.public_rowid=e.public_rowid WHERE n.generation_id=?1 AND n.native_local_id=?2",
+        "SELECT n.entry_id,n.state,n.public_rowid,e.public_rowid,e.created_revision,e.retired_revision,c.entry_id,(n.vector IS NULL){payload} FROM {} n LEFT JOIN {} e ON e.entry_id=n.entry_id LEFT JOIN {} c ON c.public_rowid=e.public_rowid WHERE n.node_key=?1",
         names.graph_nodes, names.entries, names.current
     )
 }
@@ -1276,27 +1509,48 @@ fn exact_sql_for(names: &StorageNames, vector_bytes: usize, point: bool, vector:
     } else {
         String::new()
     };
+    // The unfiltered stream binds the whole packed generation range
+    // (`gen_key_bounds`): one INTEGER PRIMARY KEY range seek with zero
+    // `TEMP B-TREE FOR ORDER BY`, and a forged `state=0` row above
+    // `total_count` still reaches `exact_identity`, which rejects it.
+    let selection = if point {
+        "n.generation_id=?1 AND n.state=0 AND c.public_rowid=?2"
+    } else {
+        "n.node_key BETWEEN ?1 AND ?2 AND n.state=0 ORDER BY n.node_key"
+    };
     format!(
-        "SELECT n.native_local_id,n.entry_id,n.public_rowid,e.created_revision,e.retired_revision,c.public_rowid{payload} FROM {} n JOIN {} c ON c.entry_id=n.entry_id LEFT JOIN {} e ON e.entry_id=n.entry_id WHERE n.generation_id=?1 AND n.state=0{} ORDER BY n.native_local_id",
-        names.graph_nodes,
-        names.current,
-        names.entries,
-        if point { " AND c.public_rowid=?2" } else { "" }
+        "SELECT n.native_local_id,n.entry_id,n.public_rowid,e.created_revision,e.retired_revision,c.public_rowid{payload} FROM {} n JOIN {} c ON c.entry_id=n.entry_id LEFT JOIN {} e ON e.entry_id=n.entry_id WHERE {selection}",
+        names.graph_nodes, names.current, names.entries
     )
 }
 
-/// Moves a retained reader through one reuse cycle: reset, clear bindings, bind.
+/// Moves a retained reader through one reuse cycle: reset only.
+///
+/// Every retained query shape binds all of its parameters unconditionally before
+/// it steps (`NodeExpand`/`RerankPoint`/`NodeIdentity` bind the packed `?1`;
+/// `ExactUnfiltered` binds the packed `?1`/`?2` range; `ExactPoint` binds the
+/// generation id and rowid), so a stale
+/// value can never survive into a read. SQLite keeps bindings across `reset()`,
+/// so clearing them would re-copy ten strings per read and buy nothing; the
+/// write-loop carrier (`LoopStatement::begin`/`resume_writer`) keeps its own
+/// `clear_bindings` because its bindings are conditional.
 fn reset_reader(statement: &mut Statement<'static>) -> Result<()> {
-    statement.reset()?;
-    statement.clear_bindings()
+    statement.reset()
 }
 
+/// Binds one published node by its packed `node_key`.
+///
+/// Format 6 addresses a node with one `INTEGER PRIMARY KEY` seek, so the point
+/// shapes bind exactly one parameter. `total_count` also bounds the frozen root
+/// (`root_local_id = total_count`), and the schema CHECK keeps
+/// `native_local_id` inside `u32`, so the cast is the same one import used.
 fn bind_node(generation: &Generation, statement: &mut Statement<'static>, id: u64) -> Result<()> {
     if generation.total_count == 0 || id > generation.total_count {
         return Err(corrupt("DiskANN query local ID exceeds generation"));
     }
-    statement.bind_i64(1, checked_id(generation.generation_id)?)?;
-    statement.bind_i64(2, checked_id(id)?)
+    let local =
+        u32::try_from(id).map_err(|_| corrupt("DiskANN query local ID exceeds generation"))?;
+    statement.bind_i64(1, pack_gen_key(generation.generation_id, local)?)
 }
 
 fn optional_id(statement: &Statement<'_>, column: usize, name: &str) -> Result<Option<u64>> {
@@ -1359,15 +1613,14 @@ fn node_vector_of(
     Ok(())
 }
 
-/// Streamed adjacency decode for a NodeExpand row.
+/// Four-byte adjacency decode for a NodeExpand row.
 ///
 /// The row also carries identity columns, so the node role is validated first: a
 /// missing/dangling or role-shifted node is corruption, never EOF. Every valid
 /// target is emitted unchanged and in slot order; retired bridges and the frozen
-/// root are never filtered. The streamed decoder hands each validated pair
-/// straight to the operation's bounded pair cache when it was admitted, so the
-/// only transient buffers are the copied slot blob (16 B per slot) and the
-/// traversal ids (8 B per slot): exactly the D6 owner adjacency term.
+/// root are never filtered. The only transient buffers are the copied slot blob
+/// (4 B per slot), the decoded u32 ids (4 B per slot) and the traversal ids (8 B
+/// per slot), which stays inside the unchanged 24 B-per-slot owner term.
 fn node_expand_of(
     table: &DiskAnnTable,
     generation: &Generation,
@@ -1375,34 +1628,24 @@ fn node_expand_of(
     statement: &Statement<'_>,
     id: u64,
     ids: &mut Vec<u64>,
-    pairs: &mut Option<SlotPairs>,
 ) -> Result<()> {
     // The row also carries identity columns; validate the node role so a
     // missing/dangling or role-shifted node is corruption, never EOF.
     node_identity_of(generation, retired, statement, id)?;
-    let adjacency = checked_product(table.options().physical_degree(), 16, "query adjacency")?;
+    let physical = table.options().physical_degree();
+    let adjacency = checked_product(physical, 4, "query adjacency")?;
     let bytes = bounded_blob(statement, 3, 4, adjacency, false, "neighbors")?;
-    if let Some(pairs) = pairs.as_mut() {
-        pairs.begin();
-    }
-    decode_slots_streamed(
-        &bytes,
-        table.options().physical_degree(),
-        Some(id),
-        generation.total_count,
-        ids,
-        |local, entry| {
-            if let Some(pairs) = pairs.as_mut() {
-                pairs.push(local, entry);
-            }
-            Ok(())
-        },
-    )?;
-    if ids.iter().any(|&local| local > generation.total_count) {
-        return Err(corrupt(
-            "DiskANN adjacency exceeds generation local ID range",
-        ));
-    }
+    let local =
+        u32::try_from(id).map_err(|_| corrupt("DiskANN query local ID exceeds generation"))?;
+    let root = u32::try_from(generation.total_count)
+        .map_err(|_| corrupt("DiskANN generation root exceeds the local ID range"))?;
+    // Four-byte `native_local_id` slots: the decoder validates the degree bound,
+    // the whole-slot envelope, the frozen-root sentinel, self edges and duplicates
+    // in one pass, exactly like the Format-5 pair stream.
+    let neighbors = decode_u32_ids(&bytes, physical, Some(local), root)?;
+    ids.clear();
+    reserve(ids, neighbors.len())?;
+    ids.extend(neighbors.into_iter().map(u64::from));
     Ok(())
 }
 
@@ -1618,11 +1861,6 @@ fn root_score_scalar(
     )
 }
 
-/// Binds one canonical entry id on an entries-point statement.
-fn bind_entry(statement: &mut Statement<'static>, entry: u64) -> Result<()> {
-    statement.bind_i64(1, checked_id(entry)?)
-}
-
 /// Fast-route scored-row classification: interval bounds first, then exact
 /// agreement between `entries.retired_revision` and the retire-maintained set.
 ///
@@ -1654,21 +1892,54 @@ fn fast_retirement_state(
     }
 }
 
-/// Reads and classifies one scored canonical entries row.
-fn entry_score_of(
+/// Validates one positioned RerankPoint row and delivers its class, public
+/// rowid, frozen entries identity and canonical FP32 vector to `action`.
+///
+/// One node-key seek supplies the published identity, one entries primary-key
+/// seek supplies the interval columns and the canonical vector, and one
+/// `current` primary-key seek supplies the entry that serves this public rowid.
+/// `require_current` is true only inside the quantized post-traversal exact
+/// rerank, whose contract validates every top-R runner-up before truncation to
+/// `k`; `quantization=none` keeps Format-5 projection-time semantics and ignores
+/// that column while scoring.
+#[allow(clippy::too_many_arguments)]
+fn rerank_point_of(
+    table: &DiskAnnTable,
     generation: &Generation,
     retired: &Retired,
     revision: u64,
-    statement: &Statement<'_>,
-    entry: u64,
-) -> Result<(NodeState, u64)> {
-    let row_entry = nonnegative(statement, 0, "query entry ID")?;
-    let rowid = nonnegative(statement, 1, "query original rowid")?;
-    let created = nonnegative(statement, 2, "query creation revision")?;
-    let retired_revision = optional_id(statement, 3, "query retirement revision")?;
-    if row_entry != entry {
-        return Err(corrupt("DiskANN query entry identity mismatch"));
+    statement: &mut Statement<'_>,
+    id: u64,
+    columns: PointColumns,
+    require_current: bool,
+    decode: &mut Vec<f32>,
+    action: &mut dyn FnMut(NodeState, u64, u64, StoredVector<'_>) -> Result<()>,
+) -> Result<()> {
+    let raw_state = nonnegative(statement, 2, "query node state")?;
+    let entry = optional_id(statement, 0, "query node entry ID")?;
+    let rowid = optional_id(statement, 1, "query node rowid")?;
+    // The frozen root has no canonical entries row, so it never takes this shape.
+    if Some(id) == generation.root_local_id
+        || raw_state != 0
+        || id >= generation.total_count
+        || entry.is_none_or(|value| value == 0)
+        || rowid.is_none()
+    {
+        return Err(corrupt("DiskANN query node role/version invalid"));
     }
+    let entry = entry.ok_or_else(|| corrupt("DiskANN query node entry ID missing"))?;
+    let rowid = rowid.ok_or_else(|| corrupt("DiskANN query node rowid missing"))?;
+    // The entries row is a validation-only join for identity: it must serve the
+    // same entry and the same public rowid the published node froze.
+    if optional_id(statement, 3, "query entry ID")? != Some(entry)
+        || optional_id(statement, 4, "query original rowid")? != Some(rowid)
+    {
+        return Err(corrupt("DiskANN query entry identity/rowid mismatch"));
+    }
+    let created = nonnegative(statement, 5, "query creation revision")?;
+    let retired_revision = optional_id(statement, 6, "query retirement revision")?;
+    // Intervals first, then exact agreement with the retire-maintained set, so a
+    // retired navigation bridge stays readable but is never returned.
     let state = fast_retirement_state(
         created,
         retired_revision,
@@ -1676,99 +1947,107 @@ fn entry_score_of(
         generation.source_revision,
         revision,
     )?;
-    Ok((state, rowid))
-}
-
-/// Validates the positioned entries row, decodes its vector and delivers the
-/// resolved class, public rowid and payload to `action`.
-///
-/// The anchored retirement context (set + metadata revision) travels with the
-/// reader exactly as HEAD threaded its metadata revision; keeping it explicit
-/// avoids hiding route state in the graph object at this layer.
-#[allow(clippy::too_many_arguments)]
-fn entry_row_deliver(
-    table: &DiskAnnTable,
-    generation: &Generation,
-    retired: &Retired,
-    revision: u64,
-    statement: &mut Statement<'_>,
-    entry: u64,
-    decode: &mut Vec<f32>,
-    action: &mut dyn FnMut(NodeState, u64, StoredVector<'_>) -> Result<()>,
-) -> Result<()> {
-    let (state, rowid) = entry_score_of(generation, retired, revision, statement, entry)?;
-    check_blob(statement, 4, 5, table.vector_bytes())?;
+    if require_current {
+        // Only the three-table RerankPoint shape carries the current entry id;
+        // requiring it on the two-table NodeScore shape is a contract violation.
+        let Some(current) = columns.current else {
+            return Err(corrupt(
+                "DiskANN quantized rerank requires the current mapping column",
+            ));
+        };
+        if optional_id(statement, current, "query current entry ID")? != Some(entry) {
+            return Err(corrupt(
+                "DiskANN current/graph entry disagreement on a reranked candidate",
+            ));
+        }
+    }
+    check_blob(
+        statement,
+        columns.length,
+        columns.payload,
+        table.vector_bytes(),
+    )?;
     let dimension = table.space().dim;
-    statement.with_column_blob(5, |bytes| {
+    statement.with_column_blob(columns.payload, |bytes| {
         with_decoded_vector(bytes, dimension, decode, &mut |vector| {
-            action(state, rowid, vector)
+            action(state, rowid, entry, vector)
         })
     })?;
     Ok(())
 }
 
-/// One scalar scoring read of the canonical entries row. Used only when the
-/// retained entries reader for the shape is absent.
-fn entry_score_scalar(
+/// One scalar RerankPoint read. Used only when the retained reader is absent.
+#[allow(clippy::too_many_arguments)]
+fn rerank_point_scalar(
     table: &DiskAnnTable,
     generation: &Generation,
     retired: &Retired,
     revision: u64,
-    entry: u64,
+    id: u64,
+    columns: PointColumns,
+    require_current: bool,
     decode: &mut Vec<f32>,
-    action: &mut dyn FnMut(NodeState, u64, StoredVector<'_>) -> Result<()>,
+    action: &mut dyn FnMut(NodeState, u64, u64, StoredVector<'_>) -> Result<()>,
 ) -> Result<()> {
-    let sql = node_score_sql(table);
-    let mut statement = table.connection().prepare(&sql)?;
-    let outcome = (|| {
-        bind_entry(&mut statement, entry)?;
-        if statement.step()? != Step::Row {
-            return Err(corrupt("DiskANN referenced graph entry is missing"));
-        }
-        entry_row_deliver(
-            table,
-            generation,
-            retired,
-            revision,
-            &mut statement,
-            entry,
-            decode,
-            action,
-        )?;
-        if statement.step()? != Step::Done {
-            return Err(corrupt("DiskANN query graph entry not unique"));
-        }
-        Ok(())
-    })();
-    finish(statement, outcome)
+    let sql = point_sql(table);
+    scalar_node_row(
+        table,
+        &sql,
+        generation,
+        id,
+        "DiskANN referenced query node/entry is missing",
+        "DiskANN query node identity not unique",
+        move |statement| {
+            rerank_point_of(
+                table,
+                generation,
+                retired,
+                revision,
+                statement,
+                id,
+                columns,
+                require_current,
+                decode,
+                action,
+            )
+        },
+    )
 }
 
-/// One retained NodeScore-reader execution over the canonical entries row.
-/// Charges nothing: the caller owns the visit accounting.
-///
-/// The anchored retirement context (set + metadata revision) travels with the
-/// reader exactly as HEAD threaded its metadata revision.
+/// One retained RerankPoint-reader execution. Charges nothing: the caller owns
+/// the visit accounting.
 #[allow(clippy::too_many_arguments)]
-fn entry_score_read(
+fn rerank_point_read(
     table: &DiskAnnTable,
     generation: &Generation,
     retired: &Retired,
     revision: u64,
     statement: &mut Statement<'static>,
-    entry: u64,
+    id: u64,
+    columns: PointColumns,
+    require_current: bool,
     decode: &mut Vec<f32>,
-    action: &mut dyn FnMut(NodeState, u64, StoredVector<'_>) -> Result<()>,
+    action: &mut dyn FnMut(NodeState, u64, u64, StoredVector<'_>) -> Result<()>,
 ) -> Result<()> {
     reset_reader(statement)?;
-    bind_entry(statement, entry)?;
+    bind_node(generation, statement, id)?;
     if statement.step()? != Step::Row {
-        return Err(corrupt("DiskANN referenced graph entry is missing"));
+        return Err(corrupt("DiskANN referenced query node/entry is missing"));
     }
-    entry_row_deliver(
-        table, generation, retired, revision, statement, entry, decode, action,
+    rerank_point_of(
+        table,
+        generation,
+        retired,
+        revision,
+        statement,
+        id,
+        columns,
+        require_current,
+        decode,
+        action,
     )?;
     if statement.step()? != Step::Done {
-        return Err(corrupt("DiskANN query graph entry not unique"));
+        return Err(corrupt("DiskANN query node identity not unique"));
     }
     Ok(())
 }
@@ -1779,7 +2058,6 @@ fn node_expand_scalar(
     retired: &Retired,
     id: u64,
     ids: &mut Vec<u64>,
-    pairs: &mut Option<SlotPairs>,
 ) -> Result<()> {
     let Some(sql) = node_expand_sql(table) else {
         return Err(too_big("DiskANN query adjacency size overflow"));
@@ -1791,7 +2069,7 @@ fn node_expand_scalar(
         id,
         "DiskANN referenced graph node is missing",
         "DiskANN graph node is not unique",
-        |statement| node_expand_of(table, generation, retired, statement, id, ids, pairs),
+        |statement| node_expand_of(table, generation, retired, statement, id, ids),
     )
 }
 
@@ -1804,14 +2082,13 @@ fn node_expand_read(
     statement: &mut Statement<'static>,
     id: u64,
     ids: &mut Vec<u64>,
-    pairs: &mut Option<SlotPairs>,
 ) -> Result<()> {
     reset_reader(statement)?;
     bind_node(generation, statement, id)?;
     if statement.step()? != Step::Row {
         return Err(corrupt("DiskANN referenced graph node is missing"));
     }
-    node_expand_of(table, generation, retired, statement, id, ids, pairs)?;
+    node_expand_of(table, generation, retired, statement, id, ids)?;
     if statement.step()? != Step::Done {
         return Err(corrupt("DiskANN graph node is not unique"));
     }
@@ -1929,8 +2206,13 @@ type QueryOutcome = (Vec<SearchResult>, Option<Vec<Vec<u8>>>);
 enum Retired {
     /// The invariant count was zero: every state-0 node is live, no reads.
     Empty,
-    /// Sorted entry IDs admitted through the reader allowance; bytes are pinned.
-    Admitted { ids: Vec<u64>, bytes: usize },
+    /// Sorted entry IDs and the sorted native local ids they occupy, admitted
+    /// through the reader allowance; bytes are pinned.
+    Admitted {
+        ids: Vec<u64>,
+        native_ids: Vec<u32>,
+        bytes: usize,
+    },
     /// The set could not be admitted: the whole query uses the three-table path.
     Unavailable,
 }
@@ -1942,12 +2224,25 @@ impl Retired {
             Self::Unavailable => false,
         }
     }
+    /// Whether this native local id is a retired navigation bridge.
+    ///
+    /// A quantized traversal decides liveness in RAM from this set, so the
+    /// unfiltered route needs no per-candidate SQL read at all. The ids are
+    /// sorted and duplicate-free (both proven by `load_retired`), so one binary
+    /// search answers membership exactly.
+    fn contains_native(&self, native: u32) -> bool {
+        match self {
+            Self::Empty => false,
+            Self::Admitted { native_ids, .. } => native_ids.binary_search(&native).is_ok(),
+            Self::Unavailable => false,
+        }
+    }
     fn is_unavailable(&self) -> bool {
         matches!(self, Self::Unavailable)
     }
 }
 
-struct PublishedGraph<'a> {
+struct PublishedGraph<'a, 'f> {
     table: &'a DiskAnnTable,
     generation: Generation,
     /// Anchored metadata revision of this operation. A scored row's retirement
@@ -1962,9 +2257,19 @@ struct PublishedGraph<'a> {
     fallback: bool,
     /// Resolved-rowid carry; None when the D6 allowance could not cover it.
     carry: Option<CarryRing>,
-    /// Frozen adjacency identities from the most recent expansion; None when the
-    /// fixed pair-cache shape was not admitted (every lookup then reads once).
-    pairs: Option<SlotPairs>,
+    /// Active quantized traversal: the code-slab scorer plus the bounded top-R
+    /// collector. None on every exact FP32 route (`quantization=none`, a declined
+    /// quantizer slice, or the three-table fallback).
+    quant: Option<QuantTraversal<'a>>,
+    /// The SQL filter set the quantized traversal serves. With a set, both the
+    /// scored batch and `rowid()` resolve the real public rowid so core's
+    /// `filter.contains` decision stays exact; without one, liveness is decided in
+    /// RAM from the retire-maintained set and the native local id is a sufficient
+    /// acceptance hint.
+    filter: Option<&'f HashSet<u64>>,
+    /// `(public_rowid, entry_id)` of every accepted quantized rerank row, so the
+    /// accepted-row projection can prove the projected entry id is the scored one.
+    scored_entries: Vec<(u64, u64)>,
     /// Real (release-active) post-processing boundary. Only decision reads taken
     /// while this is set populate the carry.
     in_post_process: bool,
@@ -1972,7 +2277,7 @@ struct PublishedGraph<'a> {
     phase: Phase,
 }
 
-impl PublishedGraph<'_> {
+impl<'a, 'f> PublishedGraph<'a, 'f> {
     /// Prepares and measures only the route's needed readers against the shared
     /// admission cursor, in priority order.
     ///
@@ -1995,7 +2300,10 @@ impl PublishedGraph<'_> {
             let Ok(statement) = self.prepare_reader(shape, &sql) else {
                 continue;
             };
-            if let Some(bytes) = cursor.offer(statement.memory_used()) {
+            if shape == ReaderShape::RerankPoint {
+                note_point_slot(point_columns(self.table).current.is_some());
+            }
+            if let Some(bytes) = cursor.offer(measure_statement(&statement)) {
                 self.readers.retain(shape, statement, bytes);
             }
         }
@@ -2023,30 +2331,6 @@ impl PublishedGraph<'_> {
         note_carry_admission(admitted);
         self.readers.pin(admitted);
         self.carry = Some(CarryRing::with_capacity(capacity)?);
-        Ok(())
-    }
-    /// Offers the fixed pair-cache shape after the carry (D6 value order:
-    /// retired shape, node readers, carry, then pairs), with the same
-    /// non-closing decline so it can never end admission of an existing shape.
-    ///
-    /// The cache is charged explicitly and pinned non-demotably: one 16-byte pair
-    /// per physical-degree slot plus the fixed container slack
-    /// (`slot_pair_bytes`). When the cursor declines it (tight budgets) or the
-    /// Debug hook forces it off, the cache is disabled for this operation and
-    /// scoring falls back to one NodeIdentity read per scored id at the unchanged
-    /// visit charge (see `entry_of`); results, order and owner totals are
-    /// unaffected by that choice.
-    fn admit_pairs(&mut self, forced_off: bool, cursor: &mut ReaderAllowance) -> Result<()> {
-        let physical = self.table.options().physical_degree();
-        if !forced_off {
-            if let Some(admitted) = cursor.offer_non_closing(Some(slot_pair_bytes(physical))) {
-                let cache = SlotPairs::with_capacity(physical)?;
-                self.readers.pin(admitted);
-                self.pairs = Some(cache);
-                return Ok(());
-            }
-        }
-        note(Verb::PairDisabled);
         Ok(())
     }
     /// Prepares one reader shape, honoring the Debug-only forced-failure hook.
@@ -2138,31 +2422,14 @@ impl PublishedGraph<'_> {
         self.identity_roles(id)
             .map(|(state, rowid, _)| (state, rowid))
     }
-    /// Resolves one native local id to the entry id its adjacency slot froze.
-    ///
-    /// The streaming expansion decode fills the bounded pair cache directly, so
-    /// the scoring that follows a normal expansion is a hit. An id with no cached
-    /// pair (the start point, a cache-hit path, or a tight-budget operation whose
-    /// pair cache was declined or forced off) costs one NodeIdentity read to
-    /// obtain the entry id, still inside the same single charged score visit: the
-    /// scored candidate's rowid and vector charges are already the D5 map's
-    /// charges, and this identity read replaces HEAD's per-target identity
-    /// validation without adding a visit. Owner-visit totals are therefore
-    /// identical with the pair cache admitted or disabled.
-    fn entry_of(&mut self, id: u64) -> Result<u64> {
-        if let Some(entry) = self.pairs.as_ref().and_then(|pairs| pairs.entry_of(id)) {
-            if entry != 0 {
-                note(Verb::PairHit);
-                return Ok(entry);
-            }
-        }
-        note(Verb::PairMiss);
-        let (_state, _rowid, entry) = self.identity_roles(id)?;
-        entry.ok_or_else(|| corrupt("DiskANN query node entry ID missing"))
-    }
     /// Scored-candidate vector read: the frozen root still reads its node row,
-    /// every live candidate reads the canonical entries row by slot entry id, and
-    /// the D3 fallback keeps HEAD's three-table projection.
+    /// every live candidate reads its RerankPoint row (published identity,
+    /// canonical entries interval/vector and the `current` entry id), and the D3
+    /// fallback keeps HEAD's three-table projection.
+    ///
+    /// Scoring ignores the `current` column: Format 5 validated current
+    /// membership at projection time on this route, and a quantized generation
+    /// that fell back to FP32 traversal keeps exactly that behaviour.
     fn score_vector(
         &mut self,
         id: u64,
@@ -2180,7 +2447,6 @@ impl PublishedGraph<'_> {
                 action,
             );
         }
-        note(Verb::NodeScore);
         note(Verb::Scored);
         if Some(id) == self.generation.root_local_id {
             return root_score_scalar(
@@ -2192,31 +2458,41 @@ impl PublishedGraph<'_> {
                 action,
             );
         }
-        let entry = self.entry_of(id)?;
-        let mut deliver = |_state: NodeState, _rowid: u64, vector: StoredVector<'_>| action(vector);
-        let Some(mut statement) = self.readers.take(ReaderShape::NodeScore) else {
-            return entry_score_scalar(
+        note(Verb::RerankPoint);
+        // A retained RerankPoint is reused here with require_current = false, so a
+        // quantized generation that declined its slice or stores a kind-0 fallback
+        // header keeps exactly Format-5's projection-time semantics; a
+        // quantization=none table holds the two-table NodeScore form instead.
+        let columns = point_columns(self.table);
+        let mut deliver =
+            |_state: NodeState, _rowid: u64, _entry: u64, vector: StoredVector<'_>| action(vector);
+        let Some(mut statement) = self.readers.take(ReaderShape::RerankPoint) else {
+            return rerank_point_scalar(
                 self.table,
                 &self.generation,
                 &self.retired,
                 self.revision,
-                entry,
+                id,
+                columns,
+                false,
                 &mut self.decode,
                 &mut deliver,
             );
         };
         note_reader_execution();
-        let outcome = entry_score_read(
+        let outcome = rerank_point_read(
             self.table,
             &self.generation,
             &self.retired,
             self.revision,
             &mut statement,
-            entry,
+            id,
+            columns,
+            false,
             &mut self.decode,
             &mut deliver,
         );
-        self.finish_reader(ReaderShape::NodeScore, statement, outcome)
+        self.finish_reader(ReaderShape::RerankPoint, statement, outcome)
     }
     /// One chunk of HEAD's default with_vectors_batch loop: a rowid read and a
     /// vector read, each charging one visit before its validation.
@@ -2231,11 +2507,11 @@ impl PublishedGraph<'_> {
         self.with_vector(id, &mut |vector| action(index, id, rowid, vector))
     }
 
-    /// Batch slot: one canonical entries-point read per scored candidate replaces
-    /// HEAD's identity plus vector pair. The rowid charge and the eligibility
-    /// decide still precede the vector charge and payload validation, so visit
-    /// totals match HEAD; a missing retained reader keeps HEAD's two-statement
-    /// scalar path unchanged.
+    /// Batch slot: one RerankPoint read per scored candidate replaces HEAD's
+    /// identity plus vector pair. The rowid charge and the eligibility decide
+    /// still precede the vector charge and payload validation, so visit totals
+    /// match HEAD; a missing retained reader keeps HEAD's two-statement scalar
+    /// path unchanged.
     fn batch_slot(
         &mut self,
         index: usize,
@@ -2245,42 +2521,44 @@ impl PublishedGraph<'_> {
     ) -> Result<()> {
         // The fallback route and the frozen root (which has no entries row) keep
         // HEAD's two-statement scalar path: a charged rowid read plus a charged
-        // vector read, so visit totals never depend on the entries reader.
+        // vector read, so visit totals never depend on the rerank reader.
         if self.fallback || Some(id) == self.generation.root_local_id {
             return self.scalar_batch_slot(index, id, need_rowid, action);
         }
-        let Some(mut statement) = self.readers.take(ReaderShape::NodeScore) else {
+        let Some(mut statement) = self.readers.take(ReaderShape::RerankPoint) else {
             return self.scalar_batch_slot(index, id, need_rowid, action);
         };
         note_reader_execution();
-        note(Verb::NodeScore);
+        note(Verb::RerankPoint);
         note(Verb::Scored);
         let outcome = (|| {
-            let entry = self.entry_of(id)?;
             if need_rowid {
                 self.budget.visit()?;
             }
             self.budget.visit()?;
-            let mut deliver = |state: NodeState, rowid: u64, vector: StoredVector<'_>| {
-                let resolved = if state == NodeState::Live {
-                    Some(rowid)
-                } else {
-                    None
+            let mut deliver =
+                |state: NodeState, rowid: u64, _entry: u64, vector: StoredVector<'_>| {
+                    let resolved = if state == NodeState::Live {
+                        Some(rowid)
+                    } else {
+                        None
+                    };
+                    deliver_batch_vector(action, index, id, need_rowid, resolved, vector)
                 };
-                deliver_batch_vector(action, index, id, need_rowid, resolved, vector)
-            };
-            entry_score_read(
+            rerank_point_read(
                 self.table,
                 &self.generation,
                 &self.retired,
                 self.revision,
                 &mut statement,
-                entry,
+                id,
+                point_columns(self.table),
+                false,
                 &mut self.decode,
                 &mut deliver,
             )
         })();
-        self.finish_reader(ReaderShape::NodeScore, statement, outcome)
+        self.finish_reader(ReaderShape::RerankPoint, statement, outcome)
     }
 
     fn exact(
@@ -2341,9 +2619,20 @@ impl PublishedGraph<'_> {
         results: &mut Vec<SearchResult>,
     ) -> Result<()> {
         reset_reader(statement)?;
-        statement.bind_i64(1, checked_id(self.generation.generation_id)?)?;
-        if let Some(rowid) = rowid {
-            statement.bind_i64(2, checked_id(rowid)?)?;
+        match rowid {
+            // Point stream: generation_id plus the exact public rowid probe.
+            Some(rowid) => {
+                statement.bind_i64(1, checked_id(self.generation.generation_id)?)?;
+                statement.bind_i64(2, checked_id(rowid)?)?;
+            }
+            // Unfiltered stream: the whole packed generation key range, so the
+            // plan is one INTEGER PRIMARY KEY range seek with no ORDER BY sorter
+            // and a forged row above `total_count` still reaches `exact_identity`.
+            None => {
+                let (low, high) = gen_key_bounds(self.generation.generation_id)?;
+                statement.bind_i64(1, low)?;
+                statement.bind_i64(2, high)?;
+            }
         }
         // Charge point misses too: a huge IN set cannot evade the visit bound.
         if rowid.is_some() {
@@ -2384,7 +2673,10 @@ impl PublishedGraph<'_> {
         Ok(())
     }
     /// Accepted-row projection: one point-reader execution per projected row.
-    fn project(&mut self, rowid: u64) -> Result<Vec<u8>> {
+    ///
+    /// `expected_entry` is the entry id the quantized rerank scored for this
+    /// public rowid; None on the routes that resolve results by rowid alone.
+    fn project(&mut self, rowid: u64, expected_entry: Option<u64>) -> Result<Vec<u8>> {
         self.budget.visit()?;
         note(Verb::Projection);
         let Some(mut statement) = self.readers.take(ReaderShape::ExactPoint) else {
@@ -2392,11 +2684,11 @@ impl PublishedGraph<'_> {
                 .table
                 .connection()
                 .prepare(&exact_sql(self.table, true, true))?;
-            let outcome = self.project_stream(&mut statement, rowid);
+            let outcome = self.project_stream(&mut statement, rowid, expected_entry);
             return finish(statement, outcome);
         };
         note_reader_execution();
-        let outcome = self.project_stream(&mut statement, rowid);
+        let outcome = self.project_stream(&mut statement, rowid, expected_entry);
         self.finish_reader(ReaderShape::ExactPoint, statement, outcome)
     }
     /// Shared accepted-row point read for both the retained reader and HEAD's
@@ -2405,6 +2697,7 @@ impl PublishedGraph<'_> {
         &mut self,
         statement: &mut Statement<'static>,
         rowid: u64,
+        expected_entry: Option<u64>,
     ) -> Result<Vec<u8>> {
         reset_reader(statement)?;
         statement.bind_i64(1, checked_id(self.generation.generation_id)?)?;
@@ -2413,6 +2706,13 @@ impl PublishedGraph<'_> {
             return Err(corrupt("DiskANN accepted immutable projection missing"));
         }
         exact_identity(&self.generation, statement)?;
+        if let Some(expected) = expected_entry {
+            if nonnegative(statement, 1, "eligible entry ID")? != expected {
+                return Err(corrupt(
+                    "DiskANN projected entry ID differs from the reranked entry ID",
+                ));
+            }
+        }
         let bytes = bounded_blob(
             statement,
             6,
@@ -2432,8 +2732,1207 @@ impl PublishedGraph<'_> {
         }
         Ok(bytes)
     }
+    /// Releases the streaming code reader and drops the bulk code buffer.
+    ///
+    /// Called explicitly on both the success and failure paths of the quantized
+    /// traversal, before any rerank read, so no BLOB handle, SQL slab statement or
+    /// slab payload outlives the traversal.
+    fn release_code_store(&mut self) -> Result<()> {
+        match self.quant.as_mut() {
+            Some(quant) => quant.store.close(),
+            None => Ok(()),
+        }
+    }
+    /// Admits and builds the post-reader quantizer slice (D10 §2).
+    ///
+    /// Returns the admitted traversal plus the max_vector_bytes GraphConfig must
+    /// receive, or None when this generation must traverse with exact FP32
+    /// vectors: quantization=none, a valid one-row kind-0 fallback header, a
+    /// setup peak above the surplus, or a code store that a tight budget cannot
+    /// cover. No admission decision here can fail a query that fits unquantized.
+    fn setup_quantizer(
+        &mut self,
+        query: &[f32],
+        root_payload: Option<&[u8]>,
+        count: usize,
+        effective_l: usize,
+        core_floor: usize,
+        force_blob_open_fail: bool,
+    ) -> Result<Option<(QuantTraversal<'a>, usize)>> {
+        if self.table.options().quantization == QuantizationMode::None
+            || self.generation.total_count == 0
+        {
+            return Ok(None);
+        }
+        let header = read_code_header(self.table, &self.generation)?;
+        // The one-seek trailing-slab probe runs for every quantized header,
+        // including the kind-0 overflow fallback, so a deleted or extra slab row
+        // always fails closed.
+        check_trailing_slabs(self.table, &self.generation, &header)?;
+        if header.effective_kind == EffectiveQuantizer::None {
+            return Ok(None);
+        }
+        let metric = build_metric(self.table.space().distance_type)?;
+        let dimension = self.table.space().dim;
+        let post_reader_core = self.budget.core_bytes(self.readers.admitted_total());
+        let quant_surplus = post_reader_core.saturating_sub(core_floor);
+        let eligible = usize::try_from(self.generation.eligible_count)
+            .map_err(|_| too_big("DiskANN eligible population overflow"))?;
+        // Right-sized R per quantizer (v4/v5), always capped at the eligible set.
+        let r_cap = rerank_capacity(header.effective_kind, count, effective_l, eligible)?;
+        if r_cap == 0 {
+            return Ok(None);
+        }
+        let top_r_bytes = checked_product(
+            r_cap
+                .checked_add(1)
+                .ok_or_else(|| too_big("DiskANN rerank buffer overflow"))?,
+            2 * size_of::<(f32, u32)>(),
+            "rerank buffer",
+        )?;
+        let setup_peak =
+            setup_peak_bytes(&header, r_cap).map_err(|error| too_big(error.to_string()))?;
+        if setup_peak > quant_surplus {
+            return Ok(None);
+        }
+        let lut_bytes = match header.effective_kind {
+            EffectiveQuantizer::Sq8 | EffectiveQuantizer::Sq4 => {
+                usize::try_from(header.code_stride)
+                    .map_err(|_| too_big("DiskANN SQ code stride overflow"))?
+                    .checked_add(64)
+                    .ok_or_else(|| too_big("DiskANN SQ lookup buffer overflow"))?
+            }
+            // Matches pq_setup_peak_bytes: the retained M * K LUT plus the same
+            // 64-byte slack the scalar peaks reserve.
+            EffectiveQuantizer::Pq => checked_product(
+                checked_product(
+                    usize::from(header.pq_chunks_m),
+                    usize::from(header.pq_centers_k),
+                    "pq lut",
+                )?,
+                4,
+                "pq lut",
+            )?
+            .checked_add(64)
+            .ok_or_else(|| too_big("DiskANN PQ lookup buffer overflow"))?,
+            EffectiveQuantizer::None => return Ok(None),
+        };
+        let param_bytes = read_param_bytes(self.table, &self.generation, &header)?;
+        if param_hash64(&param_bytes) != header.params_hash64 {
+            return Err(corrupt("DiskANN quantized parameter checksum mismatch"));
+        }
+        let payload =
+            root_payload.ok_or_else(|| corrupt("DiskANN frozen root has no inline vector"))?;
+        let mut root_vector: Vec<f32> = Vec::new();
+        decode_vector_into(payload, dimension, &mut root_vector)?;
+        let scorer = QuantScorer::from_params(&header, &param_bytes, query, metric, &root_vector)
+            .map_err(quant_corrupt)?;
+        // The frozen root is scored through the same quantizer while its vector is
+        // still live, so a start point or an edge back to the root never mixes
+        // exact and quantized units.
+        let root_distance = scorer
+            .score_fp32_root(&root_vector)
+            .map_err(quant_corrupt)?;
+        // Only the LUT (and the cached root distance) survive: the raw parameter
+        // chunks, the decoded shift/pivot tables and the root vector are dropped
+        // here, before traversal.
+        drop(param_bytes);
+        drop(root_vector);
+        let code_surplus = quant_surplus
+            .saturating_sub(lut_bytes)
+            .saturating_sub(top_r_bytes);
+        let layout = CodeSlabs {
+            stride: usize::try_from(header.code_stride)
+                .map_err(|_| too_big("DiskANN code stride overflow"))?,
+            per_slab: usize::try_from(header.vectors_per_slab)
+                .map_err(|_| too_big("DiskANN vectors-per-slab overflow"))?,
+            population: usize::try_from(header.population)
+                .map_err(|_| too_big("DiskANN code population overflow"))?,
+            code_slabs: header.code_slabs,
+        };
+        let total_code_bytes = checked_product(layout.population, layout.stride, "code slabs")?;
+        let slab_count = usize::try_from(header.code_slabs)
+            .map_err(|_| too_big("DiskANN code slab count overflow"))?;
+        // The streaming-vs-bulk decision is made BEFORE the Debug hook is
+        // consulted, so force_blob_open_fail always reaches SqlStreaming instead of
+        // silently falling back into the InMemory bulk store.
+        let prefer_memoized = total_code_bytes > MEMOIZED_BULK_THRESHOLD;
+        let streaming_reachable =
+            SLAB_MAX_BYTES.saturating_add(SLAB_READER_OVERHEAD) <= code_surplus;
+        let store = if prefer_memoized {
+            let memo_bytes = total_code_bytes
+                .checked_add(slab_count)
+                .and_then(|bytes| bytes.checked_add(SLAB_READER_OVERHEAD))
+                .ok_or_else(|| too_big("DiskANN memoized code slab workspace overflow"))?;
+            // A generation whose memoized workspace does not fit is not served by
+            // the bulk store, but it is not declined either: the same reachability
+            // test the bulk branch uses decides whether the uncached streaming
+            // reader can still cover one slab. Only a generation that cannot cover
+            // even that falls back to the exact FP32 traversal.
+            let memoized = if memo_bytes <= code_surplus {
+                open_memoized_codes(
+                    self.table,
+                    &self.generation,
+                    &header,
+                    layout,
+                    memo_bytes,
+                    force_blob_open_fail,
+                )?
+            } else {
+                None
+            };
+            match memoized {
+                Some(store) => store,
+                // An unavailable/denied incremental-BLOB handle falls through to
+                // the uncached streaming path, never into the bulk store.
+                None if streaming_reachable => open_streaming_codes(
+                    self.table,
+                    &self.generation,
+                    &header,
+                    layout,
+                    STREAMING_RETAINED_BYTES,
+                    force_blob_open_fail,
+                )?,
+                None => return Ok(None),
+            }
+        } else if total_code_bytes.saturating_add(QUANT_SETUP_STMT_OVERHEAD) <= code_surplus {
+            load_bulk_codes(
+                self.table,
+                &self.generation,
+                &header,
+                layout,
+                total_code_bytes,
+            )?
+        } else if streaming_reachable {
+            open_streaming_codes(
+                self.table,
+                &self.generation,
+                &header,
+                layout,
+                STREAMING_RETAINED_BYTES,
+                force_blob_open_fail,
+            )?
+        } else {
+            return Ok(None);
+        };
+        let quant_retained = lut_bytes
+            .checked_add(top_r_bytes)
+            .and_then(|bytes| bytes.checked_add(store.retained))
+            .ok_or_else(|| too_big("DiskANN quantized workspace overflow"))?;
+        let max_vector_bytes = post_reader_core.saturating_sub(quant_retained);
+        let mut top_r: Vec<(f32, u32)> = Vec::new();
+        reserve(&mut top_r, r_cap.saturating_add(1))?;
+        let traversal = QuantTraversal {
+            scorer,
+            store,
+            root_distance,
+            top_r,
+            r_cap,
+            distances: Vec::new(),
+            order: Vec::new(),
+            slab_of: Vec::new(),
+        };
+        Ok(Some((traversal, max_vector_bytes)))
+    }
+    /// Exact FP32 rerank of the collected top-R candidates (D10 §3).
+    ///
+    /// The traversal distances only select the candidate set. Every collected
+    /// local id is re-read through RerankPoint (one charged owner visit and one
+    /// `rerank` note each), validated against the published identity, the
+    /// canonical interval, the retire-maintained set and, inside a quantized
+    /// rerank, the `current` mapping, and scored with the same Highway FP32 kernel
+    /// the exact route uses. A shortfall falls back to the exact route rather than
+    /// returning fewer rows than requested.
+    fn rerank(
+        &mut self,
+        found: &[diskann::neighbor::Neighbor<u64>],
+        count: usize,
+        query: &[f32],
+        filter: &SearchFilter<'_>,
+    ) -> Result<Vec<SearchResult>> {
+        let metric = self.table.space().distance_type;
+        let dimension = self.table.space().dim;
+        let Some(quant) = self.quant.as_mut() else {
+            return Ok(Vec::new());
+        };
+        let r_cap = quant.r_cap;
+        // The traversal's own candidates are read in place: the collector copies
+        // at most r_cap entries, so nothing is allocated per candidate here.
+        for neighbor in found {
+            insert_top_r(
+                &mut quant.top_r,
+                r_cap,
+                *neighbor.distance(),
+                *neighbor.id() as u32,
+            );
+        }
+        let candidates = std::mem::take(&mut quant.top_r);
+        let mut reranked: Vec<(f32, u64, u64)> = Vec::new();
+        reserve(&mut reranked, candidates.len())?;
+        for (_, local) in candidates {
+            self.budget.visit()?;
+            note(Verb::Rerank);
+            let mut row = None;
+            let mut deliver =
+                |state: NodeState, rowid: u64, entry: u64, vector: StoredVector<'_>| {
+                    if state != NodeState::Live {
+                        return Ok(());
+                    }
+                    let vector = vector
+                        .validate(dimension)
+                        .map_err(|_| corrupt("DiskANN rerank vector invalid"))?;
+                    row = Some((score(metric, query, vector)?, rowid, entry));
+                    Ok(())
+                };
+            let id = u64::from(local);
+            match self.readers.take(ReaderShape::RerankPoint) {
+                Some(mut statement) => {
+                    note_reader_execution();
+                    // A quantized rerank always validates the current mapping
+                    // (three-table RerankPoint) on every top-R candidate before
+                    // truncation to k.
+                    let outcome = rerank_point_read(
+                        self.table,
+                        &self.generation,
+                        &self.retired,
+                        self.revision,
+                        &mut statement,
+                        id,
+                        RERANK_POINT_COLUMNS,
+                        true,
+                        &mut self.decode,
+                        &mut deliver,
+                    );
+                    self.finish_reader(ReaderShape::RerankPoint, statement, outcome)?;
+                }
+                None => rerank_point_scalar(
+                    self.table,
+                    &self.generation,
+                    &self.retired,
+                    self.revision,
+                    id,
+                    RERANK_POINT_COLUMNS,
+                    true,
+                    &mut self.decode,
+                    &mut deliver,
+                )?,
+            }
+            if let Some(row) = row {
+                reranked.push(row);
+            }
+        }
+        reranked.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        reranked.truncate(count);
+        if reranked.len() < count {
+            self.scored_entries.clear();
+            return self.exact(query, count, filter);
+        }
+        self.scored_entries.clear();
+        let mut results = Vec::new();
+        reserve(&mut results, reranked.len())?;
+        for (distance, rowid, entry) in reranked {
+            self.scored_entries.push((rowid, entry));
+            results.push(SearchResult::new(distance, rowid));
+        }
+        Ok(results)
+    }
+    /// The entry id the quantized rerank scored for one returned public rowid.
+    fn scored_entry(&self, rowid: u64) -> Option<u64> {
+        self.scored_entries
+            .iter()
+            .find(|(scored, _)| *scored == rowid)
+            .map(|(_, entry)| *entry)
+    }
 }
 
+// --- Format-6 quantized navigation (D10 §2/§3) ------------------------------
+
+/// Per-generation code-slab geometry, identical to the builder packing.
+#[derive(Clone, Copy, Debug)]
+struct CodeSlabs {
+    stride: usize,
+    per_slab: usize,
+    population: usize,
+    code_slabs: u32,
+}
+impl CodeSlabs {
+    /// The local id range one slab stores, or None for an out-of-range index.
+    fn local_range(&self, slab: u32) -> Option<(usize, usize)> {
+        if slab >= self.code_slabs {
+            return None;
+        }
+        let first = (slab as usize).checked_mul(self.per_slab)?;
+        if first >= self.population {
+            return None;
+        }
+        Some((first, (first + self.per_slab).min(self.population)))
+    }
+    /// The exact stored payload length of one slab: raw packed codes only.
+    ///
+    /// The v2-tagless layout stores exactly slab_vec_count * code_stride bytes with
+    /// no per-slab checksum tag, so this length is the only query-time structural
+    /// invariant the slab carries.
+    fn stored_len(&self, slab: u32) -> Option<usize> {
+        let (first, end) = self.local_range(slab)?;
+        (end - first).checked_mul(self.stride)
+    }
+    /// The code slab holding one local id.
+    fn slab_of(&self, local: u64) -> Option<u32> {
+        let local = usize::try_from(local).ok()?;
+        if local >= self.population {
+            return None;
+        }
+        u32::try_from(local / self.per_slab).ok()
+    }
+}
+
+/// Where the admitted navigation codes live for one operation.
+///
+/// Every variant is strictly operation-scoped and is released (handle closed,
+/// statement finalized, buffers dropped) before the exact rerank reads a single
+/// canonical row.
+enum CodeSource {
+    /// Every slab resident: one sequential bulk scan copies all raw packed codes
+    /// into one owned buffer, after verifying typeof(payload)='blob' and the exact
+    /// expected byte length of every slab.
+    InMemory,
+    /// One invalidatable incremental-BLOB handle plus a per-slab loaded bitmap: a
+    /// slab is read on its first touch and never again, so revisiting a slab
+    /// nonconsecutively costs zero extra reads.
+    MemoizedBlob { handle: Option<BlobHandle<'static>> },
+    /// One invalidatable incremental-BLOB handle repointed per slab, keeping only
+    /// the current slab bytes resident.
+    BlobStreaming(Option<BlobHandle<'static>>),
+    /// One bounded SQL point statement over slab_key, keeping only the current
+    /// slab bytes resident.
+    SqlStreaming(Option<Statement<'static>>),
+}
+
+/// One operation's admitted quantized traversal state (D10 §2/§3).
+struct QuantTraversal<'a> {
+    scorer: QuantScorer,
+    store: CodeStore<'a>,
+    /// The frozen root scored through the same quantizer, so exact and quantized
+    /// units can never mix at a start point or on an edge back to the root.
+    root_distance: f32,
+    /// Bounded deterministic top-R collector, keyed by (distance, local id).
+    top_r: Vec<(f32, u32)>,
+    r_cap: usize,
+    /// Per-caller-slot distances of the batch currently being scored.
+    distances: Vec<f32>,
+    /// Reused batch scratch: caller slots sorted by slab, and each slot's slab.
+    order: Vec<usize>,
+    slab_of: Vec<u32>,
+}
+
+impl QuantTraversal<'_> {
+    /// Scores one caller batch from the admitted slab codes (D10 §3).
+    ///
+    /// Streaming reads are grouped by slab so neighbours in the same slab share
+    /// one reopen/read, and the results land in the caller's exact slot order, so
+    /// InMemory, MemoizedBlob, BlobStreaming and SqlStreaming produce identical
+    /// distances and an identical top-R candidate set.
+    fn score_batch(&mut self, ids: &[u64], root_id: u64) -> Result<()> {
+        let len = ids.len();
+        self.distances.clear();
+        reserve(&mut self.distances, len)?;
+        self.distances.resize(len, 0.0);
+        self.order.clear();
+        reserve(&mut self.order, len)?;
+        self.order.extend(0..len);
+        self.slab_of.clear();
+        reserve(&mut self.slab_of, len)?;
+        for (index, &id) in ids.iter().enumerate() {
+            if id == root_id {
+                // The frozen root is scored from its setup-time code distance
+                // and never touches the code store.
+                self.slab_of.push(u32::MAX);
+                self.distances[index] = self.root_distance;
+                continue;
+            }
+            let slab = self.store.layout.slab_of(id).ok_or_else(|| {
+                corrupt("DiskANN scored candidate is outside the code population")
+            })?;
+            self.slab_of.push(slab);
+        }
+        {
+            let slab_of = &self.slab_of;
+            self.order
+                .sort_unstable_by_key(|&index| (slab_of[index], index));
+        }
+        let stride = self.store.layout.stride;
+        let per_slab = self.store.layout.per_slab;
+        let mut at = 0usize;
+        while at < len {
+            let slab = self.slab_of[self.order[at]];
+            if slab == u32::MAX {
+                at += 1;
+                continue;
+            }
+            let mut end = at + 1;
+            while end < len && self.slab_of[self.order[end]] == slab {
+                end += 1;
+            }
+            {
+                let codes = self.store.read_slab(slab)?;
+                let base = slab as usize * per_slab;
+                for &index in &self.order[at..end] {
+                    let local = ids[index] as usize;
+                    let offset = (local - base) * stride;
+                    self.distances[index] = self
+                        .scorer
+                        .score_code(&codes[offset..offset + stride])
+                        .map_err(quant_corrupt)?;
+                }
+            }
+            at = end;
+        }
+        Ok(())
+    }
+}
+
+/// The MemoizedBlob per-slab loaded state machine.
+///
+/// It is deliberately independent of SQLite so its exact contract is unit
+/// testable: a slab is read on its first touch, marked loaded only after the
+/// caller's exact-length read succeeded, and then never read again, even when the
+/// traversal revisits it nonconsecutively.
+#[derive(Debug, Default)]
+struct SlabMemo {
+    loaded: Vec<bool>,
+}
+
+impl SlabMemo {
+    /// The empty state used by every non-memoized code source.
+    fn empty() -> Self {
+        Self { loaded: Vec::new() }
+    }
+
+    /// Builds one entry per code slab with a fallible allocation.
+    fn new(slabs: usize) -> Result<Self> {
+        let mut loaded = Vec::new();
+        reserve(&mut loaded, slabs)?;
+        loaded.resize(slabs, false);
+        Ok(Self { loaded })
+    }
+
+    /// Whether the slab at this index must still be read from storage.
+    fn needs_read(&self, index: usize) -> Result<bool> {
+        match self.loaded.get(index) {
+            Some(&flag) => Ok(!flag),
+            None => Err(corrupt("DiskANN quantized code slab index is out of range")),
+        }
+    }
+
+    /// Marks one slab loaded after its exact-length read succeeded.
+    fn mark_loaded(&mut self, index: usize) -> Result<()> {
+        match self.loaded.get_mut(index) {
+            Some(flag) => {
+                *flag = true;
+                Ok(())
+            }
+            None => Err(corrupt("DiskANN quantized code slab index is out of range")),
+        }
+    }
+}
+
+/// Operation-local navigation-code reader over one generation's code slabs.
+///
+/// The store is built after reader admission, released explicitly before the
+/// exact rerank, and dropped before knn returns. Slab bytes are authenticated by
+/// exact expected length on every path (the only per-slab structural invariant of
+/// the tagless layout), by typeof(payload)='blob' on the InMemory and SqlStreaming
+/// paths, by finite cosine compensation at scoring time, and by the full SHA-256
+/// topology digest plus staged byte-for-byte validation before publication.
+struct CodeStore<'a> {
+    /// Host table the streaming diagnosis statement is prepared on.
+    table: &'a DiskAnnTable,
+    source: CodeSource,
+    layout: CodeSlabs,
+    generation: u64,
+    /// Slab id of this generation's first code slab (param_chunks + 1).
+    first_code_slab: u32,
+    /// Whole-generation packed codes (InMemory) or the current slab's bytes.
+    codes: Vec<u8>,
+    /// Per-slab loaded state for MemoizedBlob; empty on every other path.
+    memo: SlabMemo,
+    /// Slab the uncached streaming readers are currently positioned on.
+    current: Option<u32>,
+    /// Admitted retained bytes for this store.
+    retained: usize,
+}
+
+impl CodeStore<'_> {
+    /// Closes the streaming reader and drops every resident code byte.
+    fn close(&mut self) -> Result<()> {
+        let outcome = match &mut self.source {
+            CodeSource::InMemory => Ok(()),
+            CodeSource::MemoizedBlob { handle } => match handle.take() {
+                Some(handle) => handle.close(),
+                None => Ok(()),
+            },
+            CodeSource::BlobStreaming(slot) => match slot.take() {
+                Some(handle) => handle.close(),
+                None => Ok(()),
+            },
+            CodeSource::SqlStreaming(slot) => match slot.take() {
+                Some(statement) => statement.finish(),
+                None => Ok(()),
+            },
+        };
+        self.current = None;
+        self.codes = Vec::new();
+        self.memo = SlabMemo::empty();
+        outcome
+    }
+
+    /// The packed codes of one slab, authenticated before they are scored.
+    fn read_slab(&mut self, slab: u32) -> Result<&[u8]> {
+        let (first, stop_vector) = self
+            .layout
+            .local_range(slab)
+            .ok_or_else(|| corrupt("DiskANN quantized code slab index is out of range"))?;
+        let stride = self.layout.stride;
+        let stored = self
+            .layout
+            .stored_len(slab)
+            .ok_or_else(|| corrupt("DiskANN quantized code slab length overflow"))?;
+        let start = first
+            .checked_mul(stride)
+            .ok_or_else(|| corrupt("DiskANN quantized code slab offset overflow"))?;
+        let end = stop_vector
+            .checked_mul(stride)
+            .ok_or_else(|| corrupt("DiskANN quantized code slab offset overflow"))?;
+        let index = usize::try_from(slab)
+            .map_err(|_| corrupt("DiskANN quantized code slab index is out of range"))?;
+        let table = self.table;
+        let generation = self.generation;
+        let first_code_slab = self.first_code_slab;
+        let sub = |offset: u32| -> Result<u32> {
+            first_code_slab
+                .checked_add(offset)
+                .ok_or_else(|| corrupt("DiskANN quantized code slab key overflow"))
+        };
+        let CodeStore {
+            source,
+            codes,
+            memo,
+            current,
+            ..
+        } = self;
+        match source {
+            CodeSource::InMemory => Ok(&codes[start..end]),
+            CodeSource::MemoizedBlob { handle } => {
+                if memo.needs_read(index)? {
+                    let key = pack_gen_key(generation, sub(slab)?)?;
+                    read_memoized_slab(handle, table, key, &mut codes[start..end])?;
+                    // Set only after the exact-length read succeeded, so a failed
+                    // read can never mark a slab resident.
+                    memo.mark_loaded(index)?;
+                    note_code_slab_blob_read();
+                }
+                Ok(&codes[start..end])
+            }
+            CodeSource::BlobStreaming(slot) => {
+                if *current != Some(slab) {
+                    let key = pack_gen_key(generation, sub(slab)?)?;
+                    blob_slab_read(slot, codes, table, key, stored)?;
+                    *current = Some(slab);
+                }
+                Ok(&codes[..stored])
+            }
+            CodeSource::SqlStreaming(slot) => {
+                if *current != Some(slab) {
+                    let key = pack_gen_key(generation, sub(slab)?)?;
+                    sql_slab_read(slot, codes, key, stored)?;
+                    *current = Some(slab);
+                }
+                Ok(&codes[..stored])
+            }
+        }
+    }
+}
+
+/// One memoized incremental-BLOB slab read straight into its final code range.
+fn read_memoized_slab(
+    slot: &mut Option<BlobHandle<'static>>,
+    table: &DiskAnnTable,
+    key: i64,
+    dst: &mut [u8],
+) -> Result<()> {
+    let Some(handle) = slot.as_mut() else {
+        return Err(corrupt("DiskANN quantized code slab reader is closed"));
+    };
+    if let Err(error) = handle.reopen(key) {
+        // The failed reopen already invalidated the handle: close it here so a
+        // poisoned BLOB can never be reused and the open/close counters balance.
+        if let Some(handle) = slot.take() {
+            let _ = handle.close();
+        }
+        return Err(reopen_failure(table, error, key, dst.len()));
+    }
+    let handle = slot.as_mut().expect("checked above");
+    if handle.bytes()? != dst.len() {
+        return Err(corrupt("DiskANN quantized code slab length mismatch"));
+    }
+    handle.read(0, dst)
+}
+
+/// Root cause of a `reopen` failure, preserving ordinary host errors verbatim.
+///
+/// A failed `sqlite3_blob_reopen` is ambiguous: the host may be interrupting,
+/// out of memory or blocked on a lock, or the slab row may have been deleted or
+/// rewritten underneath us. Only the two ambiguous statuses run one bounded
+/// diagnostic SQL probe; when that probe completes and confirms the row is absent
+/// or malformed the failure is reported as corruption, and otherwise the original
+/// status wins.
+///
+/// A probe that itself fails (prepare, bind or step) never rewrites the host
+/// status: the original `reopen` error is propagated verbatim.
+fn reopen_failure(
+    table: &DiskAnnTable,
+    error: IndexError,
+    key: i64,
+    expected: usize,
+) -> IndexError {
+    let base = error.code & 0xFF;
+    let ambiguous = base == ffi::SQLITE_ABORT as i32 || base == ffi::SQLITE_ERROR as i32;
+    if ambiguous && matches!(slab_is_present(table, key, expected), Ok(false)) {
+        return corrupt("DiskANN quantized code slab is missing or malformed");
+    }
+    error
+}
+
+/// Whether one `slab_key` still serves a blob of exactly `expected` bytes.
+///
+/// This is the diagnosis, never the read path. A probe failure is reported as an
+/// error so the caller can preserve its original reopen status instead of
+/// collapsing a diagnostic failure into SQLITE_CORRUPT.
+fn slab_is_present(table: &DiskAnnTable, key: i64, expected: usize) -> Result<bool> {
+    let sql = format!(
+        "SELECT typeof(payload),CASE WHEN typeof(payload)='blob' THEN length(payload) ELSE -1 END FROM {} WHERE slab_key=?1",
+        table.names().generation_codes
+    );
+    let mut statement = table.connection().prepare(&sql)?;
+    let outcome = (|| -> Result<bool> {
+        statement.bind_i64(1, key)?;
+        if statement.step()? != Step::Row {
+            return Ok(false);
+        }
+        let kind = statement.column_text(0)?;
+        let length = statement.column_i64(1)?;
+        Ok(kind == "blob" && length == expected as i64)
+    })();
+    finish(statement, outcome)
+}
+
+/// The table metric as the quantizer wire enum.
+fn build_metric(distance: DistanceType) -> Result<BuildMetric> {
+    match distance {
+        DistanceType::L2 => Ok(BuildMetric::L2Squared),
+        DistanceType::Cosine => Ok(BuildMetric::CosineNormalized),
+        DistanceType::InnerProduct => Err(corrupt("DiskANN does not support inner product")),
+    }
+}
+
+/// Maps one stored-code inconsistency onto the SQL corruption status.
+fn quant_corrupt(error: QuantCorrupt) -> IndexError {
+    corrupt(error.message())
+}
+
+/// The right-sized top-R capacity for one quantizer (D10 §3).
+///
+/// SQ8 keeps (2*k).max(20) candidates, SQ4 (3*k).max(24) and PQ (4*k).max(l),
+/// always capped at the eligible population. This is what cuts RerankPoint SQL
+/// executions at L=100 from 100 down to 20 (SQ8) or 30 (SQ4) while preserving the
+/// full recall of the exact FP32 rerank.
+fn rerank_capacity(
+    kind: EffectiveQuantizer,
+    count: usize,
+    effective_l: usize,
+    eligible: usize,
+) -> Result<usize> {
+    let requested = match kind {
+        EffectiveQuantizer::Sq8 => count
+            .checked_mul(2)
+            .ok_or_else(|| too_big("DiskANN rerank capacity overflow"))?
+            .max(20),
+        EffectiveQuantizer::Sq4 => count
+            .checked_mul(3)
+            .ok_or_else(|| too_big("DiskANN rerank capacity overflow"))?
+            .max(24),
+        EffectiveQuantizer::Pq => count
+            .checked_mul(4)
+            .ok_or_else(|| too_big("DiskANN rerank capacity overflow"))?
+            .max(effective_l),
+        // No quantizer means no quantized traversal at all.
+        EffectiveQuantizer::None => return Ok(0),
+    };
+    Ok(requested.min(eligible))
+}
+
+/// The RAM acceptance hint of one native local id in unfiltered quantized mode.
+///
+/// Liveness is exactly `id < total_count && !retired.contains_native(id)`: the
+/// frozen root (`id == total_count`) is navigation structure and a retired bridge
+/// stays navigable, so neither is ever a live result candidate. This needs no SQL
+/// at all, which is what makes an unfiltered quantized traversal read zero
+/// per-candidate rows.
+fn live_hint(generation: &Generation, retired: &Retired, id: u64) -> Option<u64> {
+    let Ok(local) = u32::try_from(id) else {
+        return None;
+    };
+    (id < generation.total_count && !retired.contains_native(local)).then_some(id)
+}
+
+/// Inserts one candidate into the bounded deterministic top-R collector.
+///
+/// The order is strictly `(distance.total_cmp, local_id.cmp)`, so the collected
+/// set never depends on delivery order or on which code path produced it. An id
+/// already collected is skipped (its score is deterministic), and the collector
+/// never grows past `r_cap`.
+fn insert_top_r(top_r: &mut Vec<(f32, u32)>, r_cap: usize, distance: f32, local: u32) {
+    if r_cap == 0 {
+        return;
+    }
+    // O(1) worst-bound early reject BEFORE the linear duplicate scan. Once the
+    // collector is full, any candidate that would sort at or after the current
+    // worst entry can never displace it, and any existing entry for this local id
+    // has a score <= the worst entry, so the linear scan below could not change
+    // the outcome either. This removes ~95% of the scans and memmoves while being
+    // mathematically identical to the full path.
+    if top_r.len() == r_cap
+        && distance
+            .total_cmp(&top_r[r_cap - 1].0)
+            .then(local.cmp(&top_r[r_cap - 1].1))
+            != std::cmp::Ordering::Less
+    {
+        return;
+    }
+    if let Some(position) = top_r.iter().position(|&(_, collected)| collected == local) {
+        // A repeated local id keeps its best (deterministic) score; a NaN or
+        // equal score is never accepted over the collected one.
+        if distance.total_cmp(&top_r[position].0) != std::cmp::Ordering::Less {
+            return;
+        }
+        top_r.remove(position);
+    }
+    let position = top_r
+        .binary_search_by(|(other, id)| other.total_cmp(&distance).then(id.cmp(&local)))
+        .unwrap_or_else(|position| position);
+    if position >= r_cap {
+        return;
+    }
+    if top_r.len() == r_cap {
+        top_r.pop();
+    }
+    top_r.insert(position, (distance, local));
+}
+
+/// Reads and authenticates the one 64-byte generation header (`slab_id = 0`).
+///
+/// A quantized generation always stores its header when it stores anything, so a
+/// missing row is corruption, never "this generation is unquantized". The header
+/// checksum is verified by `CodeHeader::decode`, and its dimension, metric and
+/// population must describe exactly this table and this published generation.
+fn read_code_header(table: &DiskAnnTable, generation: &Generation) -> Result<CodeHeader> {
+    let projection = blob_projection("payload", SLAB_MAX_BYTES, false);
+    let mut statement = table.connection().prepare(&format!(
+        "SELECT {projection} FROM {} WHERE slab_key=?1",
+        table.names().generation_codes
+    ))?;
+    let outcome = (|| {
+        statement.bind_i64(1, pack_gen_key(generation.generation_id, 0)?)?;
+        if statement.step()? != Step::Row {
+            return Err(corrupt("DiskANN quantized code header is missing"));
+        }
+        let bytes = bounded_blob(&statement, 0, 1, SLAB_MAX_BYTES, false, "code header")?;
+        if statement.step()? != Step::Done {
+            return Err(corrupt("DiskANN quantized code header is not unique"));
+        }
+        Ok(bytes)
+    })();
+    let bytes = finish(statement, outcome)?;
+    let header = CodeHeader::decode(&bytes).map_err(quant_corrupt)?;
+    if usize::try_from(header.dim).ok() != Some(table.space().dim) {
+        return Err(corrupt(
+            "DiskANN code header dimension does not match the table",
+        ));
+    }
+    if header.metric != build_metric(table.space().distance_type)? {
+        return Err(corrupt(
+            "DiskANN code header metric does not match the table",
+        ));
+    }
+    if u64::from(header.population) != generation.total_count {
+        return Err(corrupt(
+            "DiskANN code header population does not match the generation",
+        ));
+    }
+    Ok(header)
+}
+
+/// The one-seek trailing-slab probe for every quantized header (D10 §2).
+///
+/// `after_last` is the first slab id the header does not declare, computed in
+/// `u64` and narrowed with `u32::try_from` so it can never wrap. For the kind-0
+/// overflow fallback the first undeclared slab is `1`: the header verified every
+/// zeroed field before this runs, so a stray parameter or code row still fails
+/// closed. When the first undeclared slab is not representable as a `u32` the
+/// generation cannot address another slab and there is nothing to probe.
+fn check_trailing_slabs(
+    table: &DiskAnnTable,
+    generation: &Generation,
+    header: &CodeHeader,
+) -> Result<()> {
+    let after_last = if header.effective_kind == EffectiveQuantizer::None {
+        1u64
+    } else {
+        1u64 + u64::from(header.param_chunks) + u64::from(header.code_slabs)
+    };
+    let Ok(after_sub) = u32::try_from(after_last) else {
+        return Ok(());
+    };
+    let low = pack_gen_key(generation.generation_id, after_sub)?;
+    let (_, high) = gen_key_bounds(generation.generation_id)?;
+    let mut statement = table.connection().prepare(&format!(
+        "SELECT 1 FROM {} WHERE slab_key BETWEEN ?1 AND ?2 LIMIT 1",
+        table.names().generation_codes
+    ))?;
+    let outcome = (|| {
+        statement.bind_i64(1, low)?;
+        statement.bind_i64(2, high)?;
+        if statement.step()? == Step::Row {
+            return Err(corrupt(
+                "DiskANN quantized code slabs exceed the declared header geometry",
+            ));
+        }
+        Ok(())
+    })();
+    finish(statement, outcome)
+}
+
+/// Concatenates and authenticates this generation's parameter chunks.
+///
+/// `param_chunks` consecutive slabs starting at `slab_id = 1`, every one of them
+/// exactly `SLAB_MAX_BYTES` except the remainder in the last, joined in slab
+/// order and checked against the header's single 64-bit parameter checksum.
+fn read_param_bytes(
+    table: &DiskAnnTable,
+    generation: &Generation,
+    header: &CodeHeader,
+) -> Result<Vec<u8>> {
+    let chunks = header.param_chunks;
+    let total = usize::try_from(header.param_total_bytes)
+        .map_err(|_| too_big("DiskANN parameter length overflow"))?;
+    let mut bytes: Vec<u8> = Vec::new();
+    reserve(&mut bytes, total)?;
+    if chunks == 0 {
+        return Err(corrupt("DiskANN quantized header declares no parameters"));
+    }
+    let projection = blob_projection("payload", SLAB_MAX_BYTES, false);
+    let mut statement = table.connection().prepare(&format!(
+        "SELECT {projection} FROM {} WHERE slab_key BETWEEN ?1 AND ?2 ORDER BY slab_key",
+        table.names().generation_codes
+    ))?;
+    let outcome = (|| {
+        statement.bind_i64(1, pack_gen_key(generation.generation_id, 1)?)?;
+        statement.bind_i64(2, pack_gen_key(generation.generation_id, chunks)?)?;
+        let mut seen = 0u32;
+        while statement.step()? == Step::Row {
+            if seen >= chunks {
+                return Err(corrupt("DiskANN parameter slab count exceeds the header"));
+            }
+            let payload = bounded_blob(&statement, 0, 1, SLAB_MAX_BYTES, false, "code parameters")?;
+            let first = seen as usize * SLAB_MAX_BYTES;
+            let expected = total.saturating_sub(first).min(SLAB_MAX_BYTES);
+            if payload.len() != expected {
+                return Err(corrupt("DiskANN parameter slab length mismatch"));
+            }
+            bytes.extend_from_slice(&payload);
+            seen += 1;
+        }
+        if seen != chunks || bytes.len() != total {
+            return Err(corrupt("DiskANN parameter slab count mismatch"));
+        }
+        Ok(())
+    })();
+    finish(statement, outcome)?;
+    Ok(bytes)
+}
+
+/// Bulk-loads every code slab into one owned buffer (CodeStore::InMemory).
+///
+/// This is the in-operation fast path for a generation whose whole code payload
+/// fits the D10 bulk threshold: one sequential indexed scan verifies
+/// typeof(payload)='blob' and the exact expected byte length of every slab and
+/// copies the raw packed codes into one pre-reserved buffer. The tagless layout
+/// carries no per-slab checksum, so this path performs zero slab hashing.
+fn load_bulk_codes<'a>(
+    table: &'a DiskAnnTable,
+    generation: &Generation,
+    header: &CodeHeader,
+    layout: CodeSlabs,
+    retained: usize,
+) -> Result<CodeStore<'a>> {
+    let slabs = header.code_slabs;
+    if slabs == 0 {
+        return Err(corrupt("DiskANN code header declares no code slabs"));
+    }
+    let total = layout
+        .population
+        .checked_mul(layout.stride)
+        .ok_or_else(|| too_big("DiskANN code slab workspace overflow"))?;
+    let mut codes: Vec<u8> = Vec::new();
+    reserve(&mut codes, total)?;
+    codes.resize(total, 0);
+    let first_slab = 1u32
+        .checked_add(header.param_chunks)
+        .ok_or_else(|| corrupt("DiskANN code slab key overflow"))?;
+    let last_slab = first_slab
+        .checked_add(slabs - 1)
+        .ok_or_else(|| corrupt("DiskANN code slab key overflow"))?;
+    let projection = blob_projection("payload", SLAB_MAX_BYTES, false);
+    let mut statement = table.connection().prepare(&format!(
+        "SELECT {projection} FROM {} WHERE slab_key BETWEEN ?1 AND ?2 ORDER BY slab_key",
+        table.names().generation_codes
+    ))?;
+    let outcome = (|| -> Result<()> {
+        statement.bind_i64(1, pack_gen_key(generation.generation_id, first_slab)?)?;
+        statement.bind_i64(2, pack_gen_key(generation.generation_id, last_slab)?)?;
+        let mut seen = 0u32;
+        let mut at = 0usize;
+        while statement.step()? == Step::Row {
+            let stored = layout
+                .stored_len(seen)
+                .ok_or_else(|| corrupt("DiskANN code slab geometry overflow"))?;
+            let payload = bounded_blob(&statement, 0, 1, SLAB_MAX_BYTES, false, "code slab")?;
+            if payload.len() != stored {
+                return Err(corrupt("DiskANN quantized code slab length mismatch"));
+            }
+            let end = at
+                .checked_add(stored)
+                .ok_or_else(|| corrupt("DiskANN code slab workspace overflow"))?;
+            if end > codes.len() {
+                return Err(corrupt("DiskANN quantized code slab geometry mismatch"));
+            }
+            codes[at..end].copy_from_slice(&payload);
+            at = end;
+            seen += 1;
+        }
+        if seen != slabs || at != total {
+            return Err(corrupt("DiskANN quantized code slab count mismatch"));
+        }
+        Ok(())
+    })();
+    finish(statement, outcome)?;
+    note_code_bulk_load();
+    debug_assert_eq!(codes.len(), total);
+    Ok(CodeStore {
+        table,
+        source: CodeSource::InMemory,
+        layout,
+        generation: generation.generation_id,
+        first_code_slab: first_slab,
+        codes,
+        memo: SlabMemo::empty(),
+        current: None,
+        retained,
+    })
+}
+
+/// Opens the memoized lazy-slab reader (CodeStore::MemoizedBlob).
+///
+/// Returns Ok(None) when the host offers no incremental-BLOB capability, when the
+/// initial open is denied, or when the Debug hook denies it: the caller then falls
+/// through to the uncached SqlStreaming/BlobStreaming path, never to InMemory. Both
+/// buffers use fallible allocation; an allocation failure closes the handle before
+/// returning SQLITE_NOMEM so no BLOB can leak.
+fn open_memoized_codes<'a>(
+    table: &'a DiskAnnTable,
+    generation: &Generation,
+    header: &CodeHeader,
+    layout: CodeSlabs,
+    retained: usize,
+    force_blob_open_fail: bool,
+) -> Result<Option<CodeStore<'a>>> {
+    if force_blob_open_fail {
+        return Ok(None);
+    }
+    let first_slab = 1u32
+        .checked_add(header.param_chunks)
+        .ok_or_else(|| corrupt("DiskANN code slab key overflow"))?;
+    let key = pack_gen_key(generation.generation_id, first_slab)?;
+    let Some(handle) = table.connection().open_blob_ro(
+        &table.names().schema,
+        &table.names().base("diskann_generation_codes"),
+        "payload",
+        key,
+    )?
+    else {
+        return Ok(None);
+    };
+    let total = layout
+        .population
+        .checked_mul(layout.stride)
+        .ok_or_else(|| too_big("DiskANN code slab workspace overflow"))?;
+    let slab_count = usize::try_from(header.code_slabs)
+        .map_err(|_| too_big("DiskANN code slab count overflow"))?;
+    let mut codes: Vec<u8> = Vec::new();
+    if let Err(error) = reserve(&mut codes, total) {
+        let _ = handle.close();
+        return Err(error);
+    }
+    codes.resize(total, 0);
+    let memo = match SlabMemo::new(slab_count) {
+        Ok(memo) => memo,
+        Err(error) => {
+            let _ = handle.close();
+            return Err(error);
+        }
+    };
+    Ok(Some(CodeStore {
+        table,
+        source: CodeSource::MemoizedBlob {
+            handle: Some(handle),
+        },
+        layout,
+        generation: generation.generation_id,
+        first_code_slab: first_slab,
+        codes,
+        memo,
+        current: None,
+        retained,
+    }))
+}
+
+/// Opens the uncached streaming slab reader (D10 step 3).
+///
+/// The incremental-BLOB handle is used when the host offers one (and the Debug
+/// hook has not denied it), otherwise the bounded SQL point statement. Both read
+/// exactly the same bytes and keep only the current slab resident.
+fn open_streaming_codes<'a>(
+    table: &'a DiskAnnTable,
+    generation: &Generation,
+    header: &CodeHeader,
+    layout: CodeSlabs,
+    retained: usize,
+    force_blob_open_fail: bool,
+) -> Result<CodeStore<'a>> {
+    let first_slab = 1u32
+        .checked_add(header.param_chunks)
+        .ok_or_else(|| corrupt("DiskANN code slab key overflow"))?;
+    let mut codes: Vec<u8> = Vec::new();
+    reserve(&mut codes, SLAB_MAX_BYTES)?;
+    if !force_blob_open_fail {
+        let first_key = pack_gen_key(generation.generation_id, first_slab)?;
+        let handle = table.connection().open_blob_ro(
+            &table.names().schema,
+            &table.names().base("diskann_generation_codes"),
+            "payload",
+            first_key,
+        )?;
+        if let Some(handle) = handle {
+            return Ok(CodeStore {
+                table,
+                source: CodeSource::BlobStreaming(Some(handle)),
+                layout,
+                generation: generation.generation_id,
+                first_code_slab: first_slab,
+                codes,
+                memo: SlabMemo::empty(),
+                current: None,
+                retained,
+            });
+        }
+    }
+    let projection = blob_projection("payload", SLAB_MAX_BYTES, false);
+    let statement = table.connection().prepare(&format!(
+        "SELECT {projection} FROM {} WHERE slab_key=?1",
+        table.names().generation_codes
+    ))?;
+    Ok(CodeStore {
+        table,
+        source: CodeSource::SqlStreaming(Some(statement)),
+        layout,
+        generation: generation.generation_id,
+        first_code_slab: first_slab,
+        codes,
+        memo: SlabMemo::empty(),
+        current: None,
+        retained,
+    })
+}
+
+/// Reopens the admitted incremental-BLOB handle onto one slab and reads it.
+fn blob_slab_read(
+    slot: &mut Option<BlobHandle<'static>>,
+    codes: &mut Vec<u8>,
+    table: &DiskAnnTable,
+    key: i64,
+    stored: usize,
+) -> Result<()> {
+    if slot.is_none() {
+        return Err(corrupt("DiskANN quantized code slab reader is closed"));
+    }
+    let reopened = {
+        let handle = slot.as_mut().expect("checked above");
+        handle.reopen(key)
+    };
+    if let Err(error) = reopened {
+        // The failed reopen already invalidated the handle: close it here so a
+        // poisoned BLOB can never be reused and the open/close counters balance.
+        if let Some(handle) = slot.take() {
+            let _ = handle.close();
+        }
+        return Err(reopen_failure(table, error, key, stored));
+    }
+    let handle = slot.as_mut().expect("checked above");
+    if handle.bytes()? != stored {
+        return Err(corrupt("DiskANN quantized code slab length mismatch"));
+    }
+    codes.clear();
+    reserve(codes, stored)?;
+    codes.resize(stored, 0);
+    handle.read(0, &mut codes[..stored])?;
+    note_code_slab_blob_read();
+    Ok(())
+}
+
+/// Reads one slab through the bounded SQL slab statement.
+fn sql_slab_read(
+    slot: &mut Option<Statement<'static>>,
+    codes: &mut Vec<u8>,
+    key: i64,
+    stored: usize,
+) -> Result<()> {
+    let Some(statement) = slot.as_mut() else {
+        return Err(corrupt("DiskANN quantized code slab statement is closed"));
+    };
+    reset_reader(statement)?;
+    statement.bind_i64(1, key)?;
+    if statement.step()? != Step::Row {
+        return Err(corrupt("DiskANN quantized code slab is missing"));
+    }
+    if nonnegative(statement, 0, "code slab length")? != stored as u64 {
+        return Err(corrupt("DiskANN quantized code slab length mismatch"));
+    }
+    codes.clear();
+    reserve(codes, stored)?;
+    codes.resize(stored, 0);
+    statement.with_column_blob(1, |bytes| {
+        if bytes.len() != stored {
+            return Err(corrupt("DiskANN quantized code slab byte length changed"));
+        }
+        codes[..stored].copy_from_slice(bytes);
+        Ok(())
+    })?;
+    if statement.step()? != Step::Done {
+        return Err(corrupt("DiskANN quantized code slab is not unique"));
+    }
+    note_code_slab_sql_read();
+    Ok(())
+}
 // --- operation-start eligibility, fallback, and mutation detector ----------
 
 /// One indexed count of this generation's retired entries. Equality against
@@ -2466,18 +3965,24 @@ fn retired_count(table: &DiskAnnTable, generation: &Generation) -> Result<u64> {
     Ok(count)
 }
 
+/// Charged bytes per admitted retired row: the owned `u64` entry id plus the
+/// owned `u32` native local id that addresses its published node.
+const RETIRED_ROW_BYTES: usize = size_of::<u64>() + size_of::<u32>();
+
 /// Enforces the admitted retired-set population and ordering before one loaded
 /// row is appended.
 ///
-/// Admission charged exactly `expected * 8` bytes for the owned id Vec, so the Vec
-/// may never grow past `expected`: a reentrant writer that makes the load
+/// Admission charged exactly `expected * 12` bytes (both owned columns), so the
+/// Vecs may never grow past `expected`: a reentrant writer that makes the load
 /// statement return an extra row for this generation fails closed here instead of
 /// materializing bytes outside the admitted shape. The bound is checked before the
 /// ordering rules so no rejected row can be appended either way.
-fn push_retired_entry(
+fn push_retired_row(
     ids: &mut Vec<u64>,
+    native_ids: &mut Vec<u32>,
     expected: usize,
     entry: u64,
+    native: u32,
     previous: &mut u64,
 ) -> Result<()> {
     if ids.len() >= expected {
@@ -2490,6 +3995,7 @@ fn push_retired_entry(
     }
     *previous = entry;
     ids.push(entry);
+    native_ids.push(native);
     Ok(())
 }
 
@@ -2498,9 +4004,16 @@ fn push_retired_entry(
 /// Zero means no membership storage and no further eligibility reads. A set that
 /// cannot be admitted makes the whole query take the three-table path, so no
 /// eligibility rule weakens at any budget. The load/validation charges zero
-/// visits; its measured statement bytes plus count * 8 are pinned non-demotably.
-/// The per-row bound in `push_retired_entry` keeps the owned Vec inside that
-/// admitted byte count even if a reentrant callback grows the set mid-load.
+/// visits; its measured statement bytes plus `count * 12` are pinned
+/// non-demotably. The per-row bound in `push_retired_row` keeps the owned Vecs
+/// inside that admitted byte count even if a reentrant callback grows the set
+/// mid-load.
+///
+/// Every row is authenticated against the published graph through
+/// `UNIQUE(generation_id, entry_id)`: the retired row's `native_local_id` must be
+/// the one and only live node that entry occupies, and it must be a real local id
+/// inside the frozen population. A swapped or forged retirement mapping therefore
+/// fails closed here instead of silently repointing liveness.
 fn load_retired(
     table: &DiskAnnTable,
     generation: &Generation,
@@ -2512,17 +4025,14 @@ fn load_retired(
         return Ok(Retired::Empty);
     }
     let mut statement = table.connection().prepare(&format!(
-        "SELECT entry_id FROM {} WHERE generation_id=?1 ORDER BY entry_id",
-        table.names().generation_retired
+        "SELECT r.entry_id,r.native_local_id,n.native_local_id,n.state FROM {} r LEFT JOIN {} n ON n.generation_id=r.generation_id AND n.entry_id=r.entry_id WHERE r.generation_id=?1 ORDER BY r.entry_id",
+        table.names().generation_retired,
+        table.names().graph_nodes
     ))?;
     let measured = usize::try_from(count)
         .ok()
-        .and_then(|count| count.checked_mul(size_of::<u64>()))
-        .and_then(|bytes| {
-            statement
-                .memory_used()
-                .and_then(|held| held.checked_add(bytes))
-        });
+        .and_then(|count| count.checked_mul(RETIRED_ROW_BYTES))
+        .and_then(|bytes| measure_statement(&statement).and_then(|held| held.checked_add(bytes)));
     let Some(measured) = measured else {
         let _ = statement.finish();
         note(Verb::RetiredFallback);
@@ -2540,20 +4050,51 @@ fn load_retired(
             usize::try_from(count).map_err(|_| too_big("DiskANN retired entry count overflow"))?;
         let mut ids = Vec::new();
         reserve(&mut ids, capacity)?;
+        let mut native_ids: Vec<u32> = Vec::new();
+        reserve(&mut native_ids, capacity)?;
         let mut previous = 0u64;
         while statement.step()? == Step::Row {
             let entry = nonnegative(&statement, 0, "retired entry ID")?;
-            push_retired_entry(&mut ids, capacity, entry, &mut previous)?;
+            let native = nonnegative(&statement, 1, "retired native local ID")?;
+            let published = optional_id(&statement, 2, "retired graph native local ID")?;
+            let state = optional_id(&statement, 3, "retired graph state")?;
+            // The published node must exist, carry the identical native local id,
+            // be a live state-0 row, and address a real local id of this
+            // generation. Anything else is retirement-bookkeeping corruption.
+            if published != Some(native) || state != Some(0) || native >= generation.total_count {
+                return Err(corrupt(
+                    "DiskANN retirement bookkeeping disagrees with the published graph node",
+                ));
+            }
+            let native = u32::try_from(native)
+                .map_err(|_| corrupt("DiskANN retired native local ID exceeds u32"))?;
+            push_retired_row(
+                &mut ids,
+                &mut native_ids,
+                capacity,
+                entry,
+                native,
+                &mut previous,
+            )?;
         }
         if ids.len() != capacity {
             return Err(corrupt("DiskANN retired entry count changed"));
         }
-        Ok(ids)
+        // The loader orders by entry id, not by local id, so the RAM liveness
+        // probe sorts once here. Two entries may never share a live node.
+        native_ids.sort_unstable();
+        if native_ids.windows(2).any(|pair| pair[0] == pair[1]) {
+            return Err(corrupt(
+                "DiskANN retirement bookkeeping maps two entries onto one node",
+            ));
+        }
+        Ok((ids, native_ids))
     })();
-    let ids = finish(statement, outcome)?;
+    let (ids, native_ids) = finish(statement, outcome)?;
     note(Verb::Setup);
     Ok(Retired::Admitted {
         ids,
+        native_ids,
         bytes: admitted,
     })
 }
@@ -2566,41 +4107,44 @@ struct ShadowStamp {
     rootpage_sum: u64,
 }
 
-fn shadow_stamp(table: &DiskAnnTable) -> Result<ShadowStamp> {
-    let names = table.names();
-    let bases = names.shadow_bases();
+/// The ten-table shadow-schema stamp statement.
+///
+/// One placeholder per shadow base, bound once when the guard captures its
+/// stamp and never cleared, so every later verification is exactly one
+/// `reset()` + `step()` on an already compiled program.
+fn shadow_stamp_sql(names: &StorageNames) -> Result<String> {
     let catalog = qualified_name(&names.schema, "sqlite_schema")?;
-    let placeholders = (1..=bases.len())
+    let placeholders = (1..=names.shadow_bases().len())
         .map(|index| format!("?{index}"))
         .collect::<Vec<_>>()
         .join(",");
-    let mut statement = table.connection().prepare(&format!(
+    Ok(format!(
         "SELECT count(*),sum(rootpage) FROM {catalog} WHERE type='table' AND name COLLATE NOCASE IN ({placeholders})"
-    ))?;
-    let outcome = (|| {
-        for (index, base) in bases.iter().enumerate() {
-            statement.bind_text(index + 1, base)?;
-        }
-        if statement.step()? != Step::Row {
-            return Err(corrupt("DiskANN shadow schema stamp is missing"));
-        }
-        let tables = nonnegative(&statement, 0, "shadow table count")?;
-        let rootpage_sum = if statement.column_is_null(1)? {
-            0
-        } else {
-            nonnegative(&statement, 1, "shadow rootpage sum")?
-        };
-        if statement.step()? != Step::Done {
-            return Err(corrupt("DiskANN shadow schema stamp is not unique"));
-        }
-        Ok(ShadowStamp {
-            tables,
-            rootpage_sum,
-        })
-    })();
-    let stamp = finish(statement, outcome)?;
-    note(Verb::Setup);
-    Ok(stamp)
+    ))
+}
+
+/// Reads the one stamp row from a bound, ready stamp statement.
+///
+/// Charges no visit and notes no verb: the caller owns both the Debug verb and
+/// the statement's reuse lifecycle. Exactly one row must be produced and the
+/// statement is drained to DONE so it can be reset for the next verification.
+fn read_shadow_stamp(statement: &mut Statement<'_>) -> Result<ShadowStamp> {
+    if statement.step()? != Step::Row {
+        return Err(corrupt("DiskANN shadow schema stamp is missing"));
+    }
+    let tables = nonnegative(statement, 0, "shadow table count")?;
+    let rootpage_sum = if statement.column_is_null(1)? {
+        0
+    } else {
+        nonnegative(statement, 1, "shadow rootpage sum")?
+    };
+    if statement.step()? != Step::Done {
+        return Err(corrupt("DiskANN shadow schema stamp is not unique"));
+    }
+    Ok(ShadowStamp {
+        tables,
+        rootpage_sum,
+    })
 }
 
 /// Whether either detector stamp moved between capture and verification.
@@ -2618,21 +4162,70 @@ fn detector_moved(
 /// Both stamps are captured immediately after the metadata anchor opens and
 /// before any other operation read, and verified immediately before knn returns
 /// Ok. Any move fails closed with SQLITE_BUSY on every route.
-#[derive(Clone, Copy, Debug)]
+///
+/// The ten-table `sqlite_schema` stamp statement is prepared, bound and compiled
+/// once at capture and owned here, so verification is one `reset()` + `step()`
+/// instead of a fresh prepare/bind/compile on the ten shadow names. Bindings
+/// survive `reset()` and are never cleared, and the statement is always
+/// finalized on every path, so the guard is neither `Copy` nor `Clone`.
 struct MutationGuard {
     changes: i64,
     stamp: ShadowStamp,
+    statement: Statement<'static>,
 }
 impl MutationGuard {
     fn capture(table: &DiskAnnTable) -> Result<Self> {
-        // The counter is a pure in-memory field read taken FIRST so its window
-        // also covers the schema-stamp statement's own execution.
+        let bases = table.names().shadow_bases();
+        let sql = shadow_stamp_sql(table.names())?;
+        let mut statement = table.connection().prepare(&sql)?;
+        let bound = (|| {
+            for (index, base) in bases.iter().enumerate() {
+                statement.bind_text(index + 1, base)?;
+            }
+            Ok(())
+        })();
+        if let Err(error) = bound {
+            let _ = statement.finish();
+            return Err(error);
+        }
+        // The counter is a pure in-memory field read taken before the stamp
+        // statement steps, so its window also covers that statement's own
+        // execution, exactly as the per-read stamp did.
         let changes = table.connection().total_changes();
-        let stamp = shadow_stamp(table)?;
-        Ok(Self { changes, stamp })
+        let stamp = match read_shadow_stamp(&mut statement) {
+            Ok(stamp) => {
+                note(Verb::Setup);
+                stamp
+            }
+            Err(error) => {
+                let _ = statement.finish();
+                return Err(error);
+            }
+        };
+        Ok(Self {
+            changes,
+            stamp,
+            statement,
+        })
     }
-    fn verify(self, table: &DiskAnnTable) -> Result<()> {
-        let stamp = shadow_stamp(table)?;
+    fn verify(mut self, table: &DiskAnnTable) -> Result<()> {
+        let outcome = (|| {
+            self.statement.reset()?;
+            read_shadow_stamp(&mut self.statement)
+        })();
+        let stamp = match outcome {
+            Ok(stamp) => {
+                note(Verb::Setup);
+                self.statement.finish()?;
+                stamp
+            }
+            Err(error) => {
+                let _ = self.statement.finish();
+                return Err(error);
+            }
+        };
+        // Read AFTER the stamp statement finished, exactly as the per-read
+        // stamp did, so the counter window covers it.
         let changes = table.connection().total_changes();
         if detector_moved(self.stamp, stamp, self.changes, changes) {
             return Err(IndexError::with_code(
@@ -2642,9 +4235,13 @@ impl MutationGuard {
         }
         Ok(())
     }
+    /// Releases the stamp statement without masking the operation's failure.
+    fn abort(self) {
+        let _ = self.statement.finish();
+    }
 }
 
-impl GraphStore for PublishedGraph<'_> {
+impl GraphStore for PublishedGraph<'_, '_> {
     fn allocate(&mut self, _: u64, _: &[f32]) -> Result<u64> {
         Err(unsupported())
     }
@@ -2675,6 +4272,16 @@ impl GraphStore for PublishedGraph<'_> {
         // HEAD's charged NodeIdentity read and visit totals stay identical.
         self.budget.visit()?;
         self.note_rowid_phase();
+        // A quantized traversal decides the acceptance hint here. Core only asks
+        // whether a rowid exists (unfiltered) or whether the real one is in the
+        // filter set, and the authoritative rowids come from the exact rerank.
+        if self.quant.is_some() {
+            if self.filter.is_none() {
+                return Ok(live_hint(&self.generation, &self.retired, id));
+            }
+            // A filter set is compared against the real public rowid.
+            return self.identity(id).map(|(_, rowid)| rowid);
+        }
         // Every caller consults the carry first; only a post-processing decision
         // read may populate it, so pre-post-processing calls can never wrap the
         // ring. A miss (including every call when the carry is disabled) performs
@@ -2734,6 +4341,82 @@ impl GraphStore for PublishedGraph<'_> {
         }
         Ok(())
     }
+    /// Scores one batch from the admitted navigation codes (D10 §3).
+    ///
+    /// Every requested slot charges its own owner visits first, then the whole
+    /// batch is scored slab by slab (one `reopen`/read per slab) and delivered in
+    /// the caller's exact `ids` order, so the three code-access paths can never
+    /// produce a different candidate set. Live (and filter-passing) candidates
+    /// join the bounded top-R collector here; the frozen root is answered from the
+    /// setup-time `root_distance` and never collected.
+    fn score_vectors_batch(
+        &mut self,
+        ids: &[u64],
+        need_rowid: bool,
+        action: &mut dyn FnMut(usize, u64, Option<u64>, f32) -> Result<()>,
+    ) -> Result<bool> {
+        if self.quant.is_none() {
+            return Ok(false);
+        }
+        // A filter set compares against the real public rowid, so those reads are
+        // resolved before the code slabs are borrowed. An unfiltered traversal
+        // decides liveness in RAM and needs no SQL at all. Either way the hint is
+        // fixed before the code store is borrowed, so scoring never re-enters SQL.
+        let root_id = self.generation.total_count;
+        let mut hints: Vec<Option<u64>> = Vec::new();
+        reserve(&mut hints, ids.len())?;
+        for &id in ids {
+            if id == root_id {
+                hints.push(None);
+            } else if let Some(set) = self.filter {
+                // The hint is the real public rowid, and the collector only
+                // accepts candidates core would also accept: liveness plus
+                // exact filter-set membership.
+                hints.push(self.identity(id)?.1.filter(|rowid| set.contains(rowid)));
+            } else {
+                hints.push(live_hint(&self.generation, &self.retired, id));
+            }
+        }
+        let Some(quant) = self.quant.as_mut() else {
+            return Ok(false);
+        };
+        quant.score_batch(ids, root_id)?;
+        let r_cap = quant.r_cap;
+        for (index, &id) in ids.iter().enumerate() {
+            if need_rowid {
+                self.budget.visit()?;
+            }
+            self.budget.visit()?;
+            note(Verb::Scored);
+            let distance = quant.distances[index];
+            if id == root_id {
+                action(index, id, None, distance)?;
+                continue;
+            }
+            let hint = hints[index];
+            if hint.is_some() {
+                insert_top_r(&mut quant.top_r, r_cap, distance, id as u32);
+            }
+            action(index, id, hint, distance)?;
+        }
+        Ok(true)
+    }
+    /// The frozen root's exact score, computed once from its own code.
+    ///
+    /// The caller charges the same second fetch visit `distance()` charges for a
+    /// cache miss, so a start point costs exactly one owner read either way.
+    fn start_point_distance(&mut self, id: u64) -> Result<Option<f32>> {
+        let Some(quant) = self.quant.as_ref() else {
+            return Ok(None);
+        };
+        if id != self.generation.total_count {
+            return Ok(None);
+        }
+        let distance = quant.root_distance;
+        self.budget.visit()?;
+        note(Verb::Scored);
+        Ok(Some(distance))
+    }
     fn neighbors(&mut self, id: u64) -> Result<Vec<u64>> {
         self.budget.visit()?;
         self.enter_traversal();
@@ -2741,10 +4424,7 @@ impl GraphStore for PublishedGraph<'_> {
         note(Verb::NodeExpand);
         // Every valid target is returned unchanged and in slot order: retired
         // bridge nodes and the frozen root are navigation structure and are never
-        // filtered out. The same single pass fills this expansion's pair cache
-        // when it was admitted, and the pinned search scores one expansion's
-        // neighbours before expanding the next node, so those frozen identities
-        // answer the scoring that follows.
+        // filtered out.
         let mut ids = Vec::new();
         match self.readers.take(ReaderShape::NodeExpand) {
             Some(mut statement) => {
@@ -2756,18 +4436,10 @@ impl GraphStore for PublishedGraph<'_> {
                     &mut statement,
                     id,
                     &mut ids,
-                    &mut self.pairs,
                 );
                 self.finish_reader(ReaderShape::NodeExpand, statement, outcome)?;
             }
-            None => node_expand_scalar(
-                self.table,
-                &self.generation,
-                &self.retired,
-                id,
-                &mut ids,
-                &mut self.pairs,
-            )?,
+            None => node_expand_scalar(self.table, &self.generation, &self.retired, id, &mut ids)?,
         }
         Ok(ids)
     }
@@ -2849,7 +4521,7 @@ pub(crate) fn knn(
     // (where nothing is demoted or carried). Always false in release builds.
     let force_demote = take_force_demote();
     let force_carry_off = take_force_carry_off();
-    let force_pair_cache_off = take_force_pair_cache_off();
+    let force_blob_open_fail = take_force_blob_open_fail();
     let mut normalized = Vec::new();
     reserve(&mut normalized, query.len())?;
     normalized.extend_from_slice(query);
@@ -2880,9 +4552,15 @@ pub(crate) fn knn(
                 "DiskANN published generation identity/revision invalid",
             ));
         }
+        // The frozen root's inline payload is the only FP32 vector a quantized
+        // setup needs: its own start-point score is always expressed in code units
+        // through the same quantizer. It is kept with the rest of the operation's
+        // owner buffers and released once the quantizer slice is built.
+        let mut root_payload: Option<Vec<u8>> = None;
         if let Some(root) = generation.root_local_id {
-            table.read_graph_node(&generation, root)?;
+            let record = table.read_graph_node(&generation, root)?;
             note(Verb::Setup);
+            root_payload = record.frozen_vector;
         }
         let eligible = usize::try_from(generation.eligible_count)
             .map_err(|_| too_big("DiskANN eligible population overflow"))?;
@@ -2920,7 +4598,12 @@ pub(crate) fn knn(
             retired: Retired::Empty,
             fallback: false,
             carry: None,
-            pairs: None,
+            quant: None,
+            filter: match &filter {
+                SearchFilter::In(ids) => Some(*ids),
+                _ => None,
+            },
+            scored_entries: Vec::new(),
             in_post_process: false,
             #[cfg(debug_assertions)]
             phase: Phase::Setup,
@@ -2954,17 +4637,13 @@ pub(crate) fn knn(
                     graph.retired = retired;
                     let plan = graph_reader_plan(&filter, project_vector);
                     graph.admit_readers(&plan, &mut cursor);
-                    // The carry is offered after the node readers and its
-                    // decline never closes admission; admitted bytes join the
-                    // non-demotable slice. The fixed pair cache is offered last
-                    // with the same non-closing decline and its own explicit
-                    // charge; when it is declined or forced off, scoring falls
-                    // back to one NodeIdentity read per scored id.
+                    // The carry is offered after the node readers and its decline
+                    // never closes admission; admitted bytes join the
+                    // non-demotable slice.
                     graph.admit_carry(l, force_carry_off, &mut cursor)?;
-                    graph.admit_pairs(force_pair_cache_off, &mut cursor)?;
                 }
                 let options = table.options();
-                let config = GraphConfig {
+                let mut config = GraphConfig {
                     dimension: table.space().dim,
                     distance: table.space().distance_type,
                     max_degree: options.degree,
@@ -2981,13 +4660,68 @@ pub(crate) fn knn(
                     SearchFilter::In(ids) => Some(*ids),
                     _ => None,
                 };
-                let found =
-                    diskann_core::search(&mut graph, &config, &normalized, count, override_l, set)?;
-                if found.len() < count {
-                    // Same owner budget; never reset visits or search raw current rows.
-                    graph.exact(&normalized, count, &filter)?
-                } else {
-                    found
+                // D10 §2: only a non-fallback graph route can trade navigation
+                // hints for cycles, and only inside the separate post-reader
+                // surplus slice. Anything this slice cannot cover runs the
+                // unchanged exact FP32 traversal below.
+                let quantized = match floor {
+                    Some(floor) if !graph.fallback => graph.setup_quantizer(
+                        &normalized,
+                        root_payload.as_deref(),
+                        count,
+                        l,
+                        floor,
+                        force_blob_open_fail,
+                    )?,
+                    _ => None,
+                };
+                match quantized {
+                    Some((traversal, max_vector_bytes)) => {
+                        // The traversal owns the whole quantizer slice, so the core
+                        // receives exactly the remainder (>= the reserved floor).
+                        config.limits.max_vector_bytes = max_vector_bytes;
+                        graph.quant = Some(traversal);
+                        let search = diskann_core::search_candidates(
+                            &mut graph,
+                            &config,
+                            &normalized,
+                            count,
+                            override_l,
+                            set,
+                        );
+                        // Explicit cleanup on BOTH paths: the BLOB handle, the SQL
+                        // slab statement and every resident code byte are released
+                        // before the rerank reads any canonical row.
+                        let cleanup = graph.release_code_store();
+                        let found = match search {
+                            Ok(found) => {
+                                cleanup?;
+                                found
+                            }
+                            Err(error) => {
+                                let _ = cleanup;
+                                return Err(error);
+                            }
+                        };
+                        graph.rerank(&found, count, &normalized, &filter)?
+                    }
+                    None => {
+                        let found = diskann_core::search(
+                            &mut graph,
+                            &config,
+                            &normalized,
+                            count,
+                            override_l,
+                            set,
+                        )?;
+                        if found.len() < count {
+                            // Same owner budget; never reset visits or search raw
+                            // current rows.
+                            graph.exact(&normalized, count, &filter)?
+                        } else {
+                            found
+                        }
+                    }
                 }
             };
             results.sort_unstable_by(|a, b| {
@@ -2999,7 +4733,11 @@ pub(crate) fn knn(
                 let mut vectors = Vec::new();
                 reserve(&mut vectors, results.len())?;
                 for result in &results {
-                    vectors.push(graph.project(result.rowid)?);
+                    // A quantized route carries the entry id its rerank scored
+                    // into the accepted-row projection, which then proves the
+                    // projected row still serves that exact entry.
+                    let expected = graph.scored_entry(result.rowid);
+                    vectors.push(graph.project(result.rowid, expected)?);
                 }
                 Some(vectors)
             } else {
@@ -3015,10 +4753,20 @@ pub(crate) fn knn(
             anchor,
         })
     })();
-    let rows = result?;
     // Both stamps were captured immediately after the anchor opened; any move
     // observed now fails closed on every route and before any row is returned.
-    guard.verify(table)?;
+    // A failed operation releases the owned stamp statement without masking the
+    // primary error, so no path can leak or double-finalize it.
+    let rows = match result {
+        Ok(rows) => {
+            guard.verify(table)?;
+            rows
+        }
+        Err(error) => {
+            guard.abort();
+            return Err(error);
+        }
+    };
     Ok(rows)
 }
 
@@ -3227,12 +4975,25 @@ mod tests {
         assert!(!empty.is_unavailable());
         let admitted = Retired::Admitted {
             ids: vec![2, 5, 9],
-            bytes: 24,
+            native_ids: vec![4, 11, 30],
+            bytes: 36,
         };
         assert!(admitted.contains(2));
         assert!(admitted.contains(5));
         assert!(admitted.contains(9));
         assert!(!admitted.contains(6));
+        // The RAM liveness probe is the sorted native local id set, so an
+        // unfiltered quantized traversal needs no SQL read at all.
+        assert!(admitted.contains_native(4));
+        assert!(admitted.contains_native(11));
+        assert!(admitted.contains_native(30));
+        assert!(!admitted.contains_native(5));
+        assert!(Retired::Admitted {
+            ids: vec![2],
+            native_ids: vec![1, 2],
+            bytes: 12,
+        }
+        .contains_native(2));
         // The fallback route never consults membership; it must report
         // unavailability so the whole query switches paths.
         assert!(Retired::Unavailable.is_unavailable());
@@ -3276,7 +5037,7 @@ mod tests {
         assert_eq!(cursor.offer(Some(1)), None);
         let mut readers = Readers::new();
         assert!(readers.take(ReaderShape::NodeExpand).is_none());
-        assert!(readers.take(ReaderShape::NodeScore).is_none());
+        assert!(readers.take(ReaderShape::RerankPoint).is_none());
         assert!(readers.take(ReaderShape::NodeIdentity).is_none());
         assert_eq!(readers.admitted_total(), 0);
         assert_eq!(core_bytes(1_000_000, readers.admitted_total()), 1_000_000);
@@ -3367,7 +5128,7 @@ mod tests {
             plan.as_slice(),
             &[
                 ReaderShape::NodeExpand,
-                ReaderShape::NodeScore,
+                ReaderShape::RerankPoint,
                 ReaderShape::NodeIdentity,
                 ReaderShape::ExactUnfiltered
             ]
@@ -3377,7 +5138,7 @@ mod tests {
             plan.as_slice(),
             &[
                 ReaderShape::NodeExpand,
-                ReaderShape::NodeScore,
+                ReaderShape::RerankPoint,
                 ReaderShape::NodeIdentity,
                 ReaderShape::ExactUnfiltered,
                 ReaderShape::ExactPoint
@@ -3390,7 +5151,7 @@ mod tests {
             plan.as_slice(),
             &[
                 ReaderShape::NodeExpand,
-                ReaderShape::NodeScore,
+                ReaderShape::RerankPoint,
                 ReaderShape::NodeIdentity,
                 ReaderShape::ExactPoint
             ]
@@ -3401,7 +5162,7 @@ mod tests {
             plan.as_slice(),
             &[
                 ReaderShape::NodeExpand,
-                ReaderShape::NodeScore,
+                ReaderShape::RerankPoint,
                 ReaderShape::NodeIdentity,
                 ReaderShape::ExactPoint
             ]
@@ -3639,128 +5400,214 @@ mod tests {
         assert_eq!(on.offer_non_closing(Some(carry)), Some(carry));
     }
 
-    // --- streamed adjacency and pair-cache workspace (D6) -------------------
+    // --- Format-6 adjacency, code slabs and top-R collector (D6, D10) -------
 
     #[test]
-    fn maximum_adjacency_workspace_matches_the_owner_term_and_declines_cleanly() {
+    fn maximum_adjacency_workspace_matches_the_owner_term() {
         // The largest legal configuration is degree=10_000 => physical=13_000.
-        // D6's owner adjacency term is exactly the streamed decode's simultaneous
-        // footprint: the 16-byte slot blob copy plus the 8-byte decoded native id.
+        // The D6 owner adjacency term is unchanged at 24 B per slot: the copied
+        // four-byte slot blob, the decoded u32 native id and the u64 traversal id
+        // are exactly 16 B, so the term still bounds the whole decode.
         let physical = 13_000usize;
         assert_eq!(physical * 16 + physical * size_of::<u64>(), physical * 24);
-        // A maximal valid adjacency decodes in one pass with exactly one exact id
-        // reservation and no pair buffer, so its transient bytes equal the owner
-        // term and fit the unchanged reservation without any 64 KiB slack.
         let mut bytes = Vec::new();
-        for id in 0..physical as u64 {
+        for id in 0..physical as u32 {
             bytes.extend_from_slice(&id.to_le_bytes());
-            bytes.extend_from_slice(&(id + 1).to_le_bytes());
         }
-        assert_eq!(bytes.len(), physical * 16);
+        assert_eq!(bytes.len(), physical * 4);
+        let decoded = decode_u32_ids(&bytes, physical, None, physical as u32).unwrap();
+        assert_eq!(decoded.len(), physical);
+        assert_eq!(decoded.capacity(), physical);
         let mut ids = Vec::new();
-        let mut streamed_pairs = 0usize;
-        decode_slots_streamed(&bytes, physical, None, physical as u64, &mut ids, |_, _| {
-            streamed_pairs += 1;
-            Ok(())
-        })
-        .unwrap();
-        assert_eq!(ids.len(), physical);
+        reserve(&mut ids, decoded.len()).unwrap();
+        ids.extend(decoded.into_iter().map(u64::from));
         assert_eq!(ids.capacity(), physical);
-        assert_eq!(streamed_pairs, physical);
+        assert_eq!(bytes.len(), physical * 4);
         assert_eq!(
-            bytes.len() + ids.capacity() * size_of::<u64>(),
-            physical * 24
+            physical * 4 + physical * 4 + ids.capacity() * size_of::<u64>(),
+            physical * 16
         );
-        // The pair cache is a separate explicit charge (16 B per slot plus fixed
-        // container slack) and is never folded into the owner proof.
-        let pair = slot_pair_bytes(physical);
-        assert_eq!(pair, physical * SLOT_PAIR_BYTES + SLOT_PAIR_CONTAINER_BYTES);
-        assert!(pair < physical * 24);
-        // One admitted graph-route envelope: retired shape, readers, carry and
-        // pair cache share the cursor; when the spare bytes cover the whole pair
-        // shape it is admitted and the copied core allowance still holds the
-        // floor, and one byte less declines the cache without closing admission
-        // or shrinking the core floor.
-        let head = 1_500_000usize;
-        let floor = 700_000usize;
-        let allowance = reader_allowance(head, Some(floor));
-        let carry = carry_bytes(10);
-        let readers = allowance - carry - pair;
-        let mut cursor = ReaderAllowance::new(allowance);
-        assert_eq!(cursor.offer(Some(readers)), Some(readers));
-        assert_eq!(cursor.offer_non_closing(Some(carry)), Some(carry));
-        assert_eq!(cursor.offer_non_closing(Some(pair)), Some(pair));
-        let admitted = readers + carry + pair;
-        assert_eq!(admitted, allowance);
-        assert_eq!(
-            core_bytes(head, admitted),
-            head - admitted - REPREPARE_HEADROOM
-        );
-        assert!(core_bytes(head, admitted) >= floor);
-        let mut tight = ReaderAllowance::new(allowance);
-        let tight_readers = allowance - carry - pair + 1;
-        assert_eq!(tight.offer(Some(tight_readers)), Some(tight_readers));
-        assert_eq!(tight.offer_non_closing(Some(carry)), Some(carry));
-        assert_eq!(tight.offer_non_closing(Some(pair)), None);
+        assert!(physical * 16 <= physical * 24);
+        // The degree bound and the whole-slot envelope still reject a corrupt row.
+        assert!(decode_u32_ids(&bytes, physical - 1, None, physical as u32).is_err());
         assert!(
-            !tight.closed(),
-            "a pair-cache decline must not close admission"
+            decode_u32_ids(&bytes[..bytes.len() - 1], physical, None, physical as u32).is_err()
         );
-        assert!(core_bytes(head, tight_readers + carry) >= floor);
     }
 
+    /// The builder packs each slab with exactly its local ids
+    /// [i * vectors_per_slab, (i + 1) * vectors_per_slab) and every payload is
+    /// exactly that many raw tagless code bytes.
     #[test]
-    fn pair_cache_admission_is_last_and_declines_cleanly_at_tight_allowances() {
-        let physical = 41usize;
-        let pair = slot_pair_bytes(physical);
-        assert_eq!(SLOT_PAIR_BYTES, size_of::<(u64, u64)>());
-        assert_eq!(SLOT_PAIR_BYTES, 16);
-        assert_eq!(pair, physical * 16 + SLOT_PAIR_CONTAINER_BYTES);
-        // Container slack stays far below the reprepare headroom, like the carry.
-        let container = SLOT_PAIR_CONTAINER_BYTES;
-        assert!(container < REPREPARE_HEADROOM);
-        // Exactly the charge admits; one byte short declines without closing the
-        // cursor; a cursor already closed by a reader still declines.
-        let mut exact = ReaderAllowance::new(pair);
-        assert_eq!(exact.offer_non_closing(Some(pair)), Some(pair));
-        let mut short = ReaderAllowance::new(pair - 1);
-        assert_eq!(short.offer_non_closing(Some(pair)), None);
-        assert!(!short.closed());
-        let mut closed = ReaderAllowance::new(10);
-        assert_eq!(closed.offer(Some(11)), None);
-        assert!(closed.closed());
-        assert_eq!(closed.offer_non_closing(Some(pair)), None);
-        // D6 value order: the pair cache is offered after the retired shape, the
-        // node readers and the carry, and its decline never closes admission.
-        let mut cursor = ReaderAllowance::new(10_000);
-        assert_eq!(cursor.offer(Some(4_000)), Some(4_000));
-        assert_eq!(cursor.offer(Some(1_000)), Some(1_000));
-        assert_eq!(cursor.offer_non_closing(Some(500)), Some(500));
-        assert_eq!(cursor.offer_non_closing(Some(4_501)), None);
-        assert!(!cursor.closed());
-        // Explicitly charged bytes are pinned non-demotably like the retired set
-        // and the carry, and reduce the copied core allowance by exactly their
-        // own size plus the unchanged reprepare headroom.
-        let mut readers = Readers::new();
-        readers.pin(pair);
-        assert_eq!(readers.admitted_total(), pair);
-        readers.demote_all();
-        assert_eq!(readers.admitted_total(), pair);
-        let head = 1_000_000;
-        assert_eq!(core_bytes(head, pair), head - pair - REPREPARE_HEADROOM);
-        // The cache is bounded by the physical degree the decoder validated, and
-        // a new expansion replaces the previous expansion's identities.
-        let mut pairs = SlotPairs::with_capacity(2).unwrap();
-        pairs.begin();
-        pairs.push(1, 11);
-        pairs.push(2, 22);
-        pairs.push(3, 33);
-        assert_eq!(pairs.len(), 2);
-        assert_eq!(pairs.entry_of(1), Some(11));
-        assert_eq!(pairs.entry_of(3), None);
-        pairs.begin();
-        assert_eq!(pairs.len(), 0);
-        assert_eq!(pairs.entry_of(1), None);
+    fn code_slab_geometry_matches_the_builder_packing() {
+        let layout = CodeSlabs {
+            stride: 3,
+            per_slab: 4,
+            population: 10,
+            code_slabs: 3,
+        };
+        assert_eq!(layout.local_range(0), Some((0, 4)));
+        assert_eq!(layout.local_range(1), Some((4, 8)));
+        assert_eq!(layout.local_range(2), Some((8, 10)));
+        assert_eq!(layout.local_range(3), None);
+        // v2-tagless: the stored length is exactly slab_vec_count * code_stride.
+        assert_eq!(layout.stored_len(0), Some(4 * 3));
+        assert_eq!(layout.stored_len(2), Some(2 * 3));
+        assert_eq!(layout.stored_len(3), None);
+        assert_eq!(layout.slab_of(0), Some(0));
+        assert_eq!(layout.slab_of(3), Some(0));
+        assert_eq!(layout.slab_of(4), Some(1));
+        assert_eq!(layout.slab_of(9), Some(2));
+        // The frozen root (local id == population) is not a code slab.
+        assert_eq!(layout.slab_of(10), None);
+        // A population that exactly fills its slabs keeps the last slab full.
+        let exact = CodeSlabs {
+            stride: 2,
+            per_slab: 5,
+            population: 10,
+            code_slabs: 2,
+        };
+        assert_eq!(exact.local_range(1), Some((5, 10)));
+        assert_eq!(exact.stored_len(1), Some(5 * 2));
+    }
+
+    /// The bounded collector is ordered strictly by `(distance, local id)` and
+    /// never keeps more than `R` candidates, so the candidate set can never depend
+    /// on delivery order.
+    #[test]
+    fn top_r_collector_is_bounded_and_tie_breaks_by_local_id() {
+        let mut top: Vec<(f32, u32)> = Vec::new();
+        for (distance, local) in [(1.0f32, 9u32), (1.0, 3), (0.5, 7), (2.0, 1)] {
+            insert_top_r(&mut top, 3, distance, local);
+        }
+        assert_eq!(top, [(0.5, 7), (1.0, 3), (1.0, 9)]);
+        // A worse candidate never displaces the collected set.
+        insert_top_r(&mut top, 3, 9.0, 2);
+        assert_eq!(top, [(0.5, 7), (1.0, 3), (1.0, 9)]);
+        // A better one does, and a repeated local id is never collected twice.
+        insert_top_r(&mut top, 3, 0.25, 4);
+        insert_top_r(&mut top, 3, 0.1, 4);
+        assert_eq!(top, [(0.1, 4), (0.5, 7), (1.0, 3)]);
+        // A zero-capacity collector is never populated and never panics.
+        let mut empty: Vec<(f32, u32)> = Vec::new();
+        insert_top_r(&mut empty, 0, 0.0, 1);
+        assert!(empty.is_empty());
+        // Even at an oversized R the collector keeps the insertion order rule.
+        let mut wide: Vec<(f32, u32)> = Vec::new();
+        for local in [3u32, 1, 2] {
+            insert_top_r(&mut wide, 10, 1.0, local);
+        }
+        assert_eq!(wide, [(1.0, 1), (1.0, 2), (1.0, 3)]);
+    }
+
+    /// Unfiltered quantized liveness is a pure RAM decision: the root and every
+    /// retired bridge are rejected, every other published node is live.
+    #[test]
+    fn live_hint_is_ram_only_and_excludes_root_and_retired() {
+        let generation = Generation {
+            generation_id: 1,
+            job_id: 1,
+            state: 1,
+            source_revision: 1,
+            source_hash: None,
+            config_hash: [0; 32],
+            total_count: 5,
+            eligible_count: 3,
+            root_local_id: Some(5),
+        };
+        let retired = Retired::Admitted {
+            ids: vec![11, 33],
+            native_ids: vec![1, 3],
+            bytes: 24,
+        };
+        // Live nodes 0, 2 and 4; retired bridges 1 and 3; the root 5.
+        assert_eq!(live_hint(&generation, &retired, 0), Some(0));
+        assert_eq!(live_hint(&generation, &retired, 1), None);
+        assert_eq!(live_hint(&generation, &retired, 2), Some(2));
+        assert_eq!(live_hint(&generation, &retired, 3), None);
+        assert_eq!(live_hint(&generation, &retired, 4), Some(4));
+        assert_eq!(live_hint(&generation, &retired, 5), None);
+        // With no retired set every published node below the root is live.
+        assert_eq!(live_hint(&generation, &Retired::Empty, 1), Some(1));
+        // The unavailable set never reaches a quantized traversal (the whole
+        // query takes the three-table fallback instead), and like every other
+        // membership probe it never reports a retired native id.
+        assert!(!Retired::Unavailable.contains_native(1));
+        assert_eq!(live_hint(&generation, &Retired::Unavailable, 1), Some(1));
+    }
+
+    /// D10 §3: R is right-sized per quantizer and never exceeds the eligible set.
+    #[test]
+    fn rerank_capacity_is_right_sized_per_quantizer() {
+        // k=10 at L=100: SQ8 reads at most 20, SQ4 at most 30, PQ keeps max(4k, L).
+        assert_eq!(
+            rerank_capacity(EffectiveQuantizer::Sq8, 10, 100, 5_000),
+            Ok(20)
+        );
+        assert_eq!(
+            rerank_capacity(EffectiveQuantizer::Sq4, 10, 100, 5_000),
+            Ok(30)
+        );
+        assert_eq!(
+            rerank_capacity(EffectiveQuantizer::Pq, 10, 100, 5_000),
+            Ok(100)
+        );
+        // The floor covers k below the multipliers.
+        assert_eq!(
+            rerank_capacity(EffectiveQuantizer::Sq8, 3, 4, 5_000),
+            Ok(20)
+        );
+        assert_eq!(
+            rerank_capacity(EffectiveQuantizer::Sq4, 3, 4, 5_000),
+            Ok(24)
+        );
+        assert_eq!(rerank_capacity(EffectiveQuantizer::Pq, 3, 4, 5_000), Ok(12));
+        // A small population caps R instead of over-admitting it.
+        assert_eq!(rerank_capacity(EffectiveQuantizer::Sq8, 10, 100, 7), Ok(7));
+        assert_eq!(rerank_capacity(EffectiveQuantizer::Sq4, 10, 100, 7), Ok(7));
+        assert_eq!(rerank_capacity(EffectiveQuantizer::Pq, 10, 100, 7), Ok(7));
+        // No quantizer means no quantized traversal and no rerank buffer.
+        assert_eq!(rerank_capacity(EffectiveQuantizer::None, 10, 100, 7), Ok(0));
+        // An unrepresentable product fails closed instead of wrapping.
+        assert!(rerank_capacity(EffectiveQuantizer::Sq8, usize::MAX, 100, 7).is_err());
+        assert!(rerank_capacity(EffectiveQuantizer::Pq, usize::MAX, 100, 7).is_err());
+    }
+
+    /// D10 §2: the memoized bitmap reads each slab at most once, even when the
+    /// traversal revisits slabs nonconsecutively.
+    #[test]
+    fn memoized_slab_bitmap_reads_each_slab_at_most_once() {
+        let layout = CodeSlabs {
+            stride: 2,
+            per_slab: 2,
+            population: 8,
+            code_slabs: 4,
+        };
+        let mut memo = SlabMemo::new(4).unwrap();
+        let mut reads = 0usize;
+        // A deliberately nonconsecutive revisit pattern: 0, 2, 0, 3, 2, 3, 0, 1.
+        for slab in [0u32, 2, 0, 3, 2, 3, 0, 1, 1, 0, 3, 2] {
+            let index = usize::try_from(slab).unwrap();
+            assert_eq!(layout.slab_of(u64::from(slab) * 2).unwrap(), slab);
+            if memo.needs_read(index).unwrap() {
+                reads += 1;
+                memo.mark_loaded(index).unwrap();
+            }
+        }
+        assert_eq!(reads, 4, "one read per slab, zero on every revisit");
+        for index in 0..4 {
+            assert!(!memo.needs_read(index).unwrap());
+        }
+        // The empty state is used by every non-memoized source and never reads.
+        let empty = SlabMemo::empty();
+        assert!(empty.needs_read(0).is_err());
+        // Out-of-range indices fail closed instead of panicking.
+        let mut memo = SlabMemo::new(1).unwrap();
+        assert!(memo.needs_read(1).is_err());
+        assert!(memo.mark_loaded(1).is_err());
+        assert!(memo.needs_read(0).unwrap());
+        memo.mark_loaded(0).unwrap();
+        assert!(!memo.needs_read(0).unwrap());
     }
 
     // --- retirement consistency (C1(ii), D10 row 4, T6') -------------------
@@ -3930,6 +5777,57 @@ mod tests {
         assert!(!identity.contains("CASE WHEN"));
     }
 
+    /// Format 6 addresses every point read by the packed `node_key` and keeps the
+    /// unfiltered exact stream on a packed generation range, so the plans stay
+    /// `SEARCH ... USING INTEGER PRIMARY KEY` with no ORDER BY sorter.
+    #[test]
+    fn format6_reader_sql_shapes_pin_the_packed_node_key() {
+        let names = test_storage_names();
+        // Every single-row shape binds exactly the packed node key.
+        let identity = node_identity_sql_for(&names);
+        assert!(identity.contains("WHERE node_key=?1"), "{identity}");
+        assert!(!identity.contains("native_local_id"));
+        let root = root_score_sql_for(&names, 8);
+        assert!(root.contains("WHERE node_key=?1"), "{root}");
+        assert!(root.contains("length(vector)=8"));
+        // Format 6 neighbours are four-byte slots: a physical degree of 41 caps
+        // the row at 164 bytes, the same bound the schema CHECK enforces.
+        let node_expand = node_expand_sql_for(&names, 41).expect("neighbor shape");
+        assert!(node_expand.contains("WHERE node_key=?1"), "{node_expand}");
+        assert!(
+            node_expand.contains("length(neighbors)<=164"),
+            "{node_expand}"
+        );
+        // The vector column is never projected by the expansion shape.
+        assert!(!node_expand.contains("vector"));
+        // RerankPoint joins the canonical entries row and the current row that
+        // serves the published public rowid, and still keys on one node.
+        let rerank = rerank_point_sql_for(&names, 8);
+        assert!(rerank.contains("LEFT JOIN v_diskann_current c ON c.public_rowid=n.public_rowid"));
+        assert!(rerank.contains("c.entry_id"));
+        assert!(rerank.ends_with("WHERE n.node_key=?1"));
+        assert!(!rerank.contains("generation_id"));
+        // The interval columns keep their positional order (created, retired).
+        assert!(rerank.contains("e.created_revision,e.retired_revision"));
+        // The unfiltered exact stream is one packed range seek with the ordering
+        // the INTEGER PRIMARY KEY already provides.
+        let stream = exact_sql_for(&names, 8, false, true);
+        assert!(
+            stream.contains("WHERE n.node_key BETWEEN ?1 AND ?2 AND n.state=0 ORDER BY n.node_key")
+        );
+        assert!(!stream.contains("generation_id=?1"));
+        // The point shape keeps the indexed generation/current probe.
+        let point = exact_sql_for(&names, 8, true, true);
+        assert!(point.contains("WHERE n.generation_id=?1 AND n.state=0 AND c.public_rowid=?2"));
+        assert!(!point.contains("BETWEEN"));
+        // The three-table fallback also binds one packed node key.
+        for vector in [false, true] {
+            let fallback = fallback_sql_for(&names, 8, vector);
+            assert!(fallback.contains("WHERE n.node_key=?1"));
+            assert!(!fallback.contains("native_local_id"));
+        }
+    }
+
     fn test_storage_names() -> StorageNames {
         StorageNames {
             schema: "main".to_owned(),
@@ -3939,6 +5837,7 @@ mod tests {
             current: "v_diskann_current".to_owned(),
             generations: "v_diskann_generations".to_owned(),
             graph_nodes: "v_diskann_graph_nodes".to_owned(),
+            generation_codes: "v_diskann_generation_codes".to_owned(),
             generation_retired: "v_diskann_generation_retired".to_owned(),
             jobs: "v_diskann_jobs".to_owned(),
             snapshot_map: "v_diskann_snapshot_map".to_owned(),
@@ -3955,39 +5854,221 @@ mod tests {
     #[test]
     fn retired_load_never_materializes_more_than_the_admitted_population() {
         const ADMITTED: usize = 3;
+        assert_eq!(RETIRED_ROW_BYTES, 12);
         let mut ids = Vec::new();
         reserve(&mut ids, ADMITTED).unwrap();
+        let mut native_ids: Vec<u32> = Vec::new();
+        reserve(&mut native_ids, ADMITTED).unwrap();
         assert_eq!(ids.capacity(), ADMITTED);
+        assert_eq!(native_ids.capacity(), ADMITTED);
         let mut previous = 0u64;
-        for entry in [2u64, 5, 9] {
-            push_retired_entry(&mut ids, ADMITTED, entry, &mut previous).unwrap();
+        for (entry, native) in [(2u64, 9u32), (5, 3), (9, 1)] {
+            push_retired_row(
+                &mut ids,
+                &mut native_ids,
+                ADMITTED,
+                entry,
+                native,
+                &mut previous,
+            )
+            .unwrap();
         }
         assert_eq!(ids, [2, 5, 9]);
+        assert_eq!(native_ids, [9, 3, 1]);
         assert_eq!(ids.capacity(), ADMITTED);
+        assert_eq!(native_ids.capacity(), ADMITTED);
         // A reentrant growth row must fail closed before it is appended.
-        let error = push_retired_entry(&mut ids, ADMITTED, 11, &mut previous).unwrap_err();
+        let error = push_retired_row(&mut ids, &mut native_ids, ADMITTED, 11, 7, &mut previous)
+            .unwrap_err();
         assert_eq!(error.code, ffi::SQLITE_CORRUPT as i32);
         assert!(error.message.contains("admitted population"));
         assert_eq!(ids.len(), ADMITTED);
+        assert_eq!(native_ids.len(), ADMITTED);
         assert_eq!(ids.capacity(), ADMITTED);
+        assert_eq!(native_ids.capacity(), ADMITTED);
         assert_eq!(previous, 9);
+        // The loader sorts the native ids once and rejects two entries mapped to
+        // the same published node (a swapped retirement mapping).
+        let mut sorted_native = [9u32, 3, 1];
+        sorted_native.sort_unstable();
+        assert_eq!(sorted_native, [1, 3, 9]);
+        assert!(!sorted_native.windows(2).any(|pair| pair[0] == pair[1]));
+        let duplicate = [1u32, 1];
+        assert!(duplicate.windows(2).any(|pair| pair[0] == pair[1]));
         // Ordering violations also fail before the append while the admitted
         // population still has room.
         let mut ordered = Vec::new();
         reserve(&mut ordered, ADMITTED).unwrap();
+        let mut ordered_native: Vec<u32> = Vec::new();
+        reserve(&mut ordered_native, ADMITTED).unwrap();
         let mut previous = 2u64;
         for bad in [0u64, 2] {
-            let error = push_retired_entry(&mut ordered, ADMITTED, bad, &mut previous).unwrap_err();
+            let error = push_retired_row(
+                &mut ordered,
+                &mut ordered_native,
+                ADMITTED,
+                bad,
+                4,
+                &mut previous,
+            )
+            .unwrap_err();
             assert!(error.message.contains("not ordered"));
             assert!(ordered.is_empty());
+            assert!(ordered_native.is_empty());
             assert_eq!(ordered.capacity(), ADMITTED);
         }
         // A population that ends short of the admitted count is caught by the
         // loader's final length comparison, never by the per-row bound.
         let mut short = Vec::new();
         reserve(&mut short, ADMITTED).unwrap();
+        let mut short_native: Vec<u32> = Vec::new();
+        reserve(&mut short_native, ADMITTED).unwrap();
         let mut previous = 0u64;
-        push_retired_entry(&mut short, ADMITTED, 1, &mut previous).unwrap();
+        push_retired_row(&mut short, &mut short_native, ADMITTED, 1, 0, &mut previous).unwrap();
         assert!(short.len() < ADMITTED);
+    }
+
+    // --- reprepare-gated MEMUSED sampling (Phase-1 T1) ----------------------
+
+    /// A reader is re-measured only when its REPREPARE counter moved, and a
+    /// fresh measurement raises the high water mark used by demotion.
+    #[test]
+    fn read_sample_is_gated_by_the_reprepare_counter_and_raises_the_high_water() {
+        let shape = ReaderShape::NodeExpand;
+        let index = shape.index();
+        // The never-measured sentinel always samples once; an unchanged counter
+        // never re-samples.
+        assert!(!should_remeasure(i32::MIN, i32::MIN));
+        assert!(should_remeasure(i32::MIN, 0));
+        assert!(!should_remeasure(3, 3));
+        assert!(should_remeasure(3, 4));
+
+        let mut readers = Readers::new();
+        readers.measurements[index] = Some(1_000);
+        readers.reprepares[index] = 0;
+        readers.retained_total = 1_000;
+        readers.high_water = 1_000;
+        // Stable counter: zero re-measures, so the sample closure never runs.
+        readers.apply_read_sample(shape, 0, || {
+            panic!("an unreprepared reader must never be re-measured")
+        });
+        assert_eq!(readers.measurements[index], Some(1_000));
+        assert_eq!(readers.high_water, 1_000);
+
+        // One transparent reprepare: exactly one re-measure, new high water.
+        let mut samples = 0;
+        readers.apply_read_sample(shape, 1, || {
+            samples += 1;
+            Some(2_500)
+        });
+        assert_eq!(samples, 1);
+        assert_eq!(readers.measurements[index], Some(2_500));
+        assert_eq!(readers.reprepares[index], 1);
+        assert_eq!(readers.high_water, 2_500);
+        // The admission sum stays the admission sum, not the new measurement.
+        assert_eq!(readers.retained_total, 1_000);
+        assert_eq!(readers.admitted_total(), 1_000);
+    }
+
+    /// An unavailable re-measure demotes the shape instead of keeping a stale
+    /// measurement.
+    #[test]
+    fn unavailable_read_sample_finalizes_the_shape_and_clears_its_sentinel() {
+        let shape = ReaderShape::RerankPoint;
+        let index = shape.index();
+        let mut readers = Readers::new();
+        readers.measurements[index] = Some(4_096);
+        readers.reprepares[index] = 2;
+        readers.retained_total = 4_096;
+        readers.high_water = 4_096;
+        let mut samples = 0;
+        readers.apply_read_sample(shape, 3, || {
+            samples += 1;
+            None
+        });
+        assert_eq!(samples, 1);
+        // The shape returns to the scalar prepare/finalize path.
+        assert_eq!(readers.measurements[index], None);
+        assert_eq!(readers.reprepares[index], i32::MIN);
+        assert_eq!(readers.aggregate(), 0);
+    }
+
+    /// The Debug demotion hook still demotes when no reprepare happened.
+    #[test]
+    fn force_demote_still_demotes_when_the_reprepare_counter_is_stable() {
+        let mut readers = Readers::new();
+        let first = ReaderShape::NodeExpand.index();
+        let second = ReaderShape::NodeIdentity.index();
+        for index in [first, second] {
+            readers.measurements[index] = Some(2_048);
+            readers.reprepares[index] = 5;
+        }
+        readers.retained_total = 4_096;
+        readers.high_water = 4_096;
+        readers.arm_force_demote(true);
+        readers.apply_read_sample(ReaderShape::NodeExpand, 5, || {
+            panic!("an unreprepared reader must never be re-measured")
+        });
+        assert!(!readers.force_demote);
+        assert_eq!(readers.measurements, [None; READER_SHAPES]);
+        assert_eq!(readers.reprepares, [i32::MIN; READER_SHAPES]);
+        assert_eq!(readers.high_water, 0);
+        assert_eq!(readers.aggregate(), 0);
+    }
+
+    /// A reprepared reader that outgrows the envelope by more than the reprepare
+    /// headroom is demoted largest-first, exactly like an admission overshoot.
+    #[test]
+    fn reprepared_growth_beyond_the_envelope_demotes_the_largest_reader() {
+        let mut readers = Readers::new();
+        let grown = ReaderShape::NodeExpand.index();
+        let kept = ReaderShape::NodeIdentity.index();
+        readers.measurements[grown] = Some(10_000);
+        readers.measurements[kept] = Some(10_000);
+        readers.reprepares[grown] = 0;
+        readers.reprepares[kept] = 0;
+        readers.retained_total = 20_000;
+        readers.high_water = 20_000;
+        readers.apply_read_sample(ReaderShape::NodeExpand, 1, || Some(40_000));
+        // aggregate 50_000 > 20_000 + REPREPARE_HEADROOM: the grown reader goes.
+        assert_eq!(readers.measurements[grown], None);
+        assert_eq!(readers.reprepares[grown], i32::MIN);
+        assert_eq!(readers.measurements[kept], Some(10_000));
+        assert_eq!(readers.high_water, 10_000);
+    }
+
+    /// Format 6 binds all ten shadow tables in one prepared stamp statement.
+    #[test]
+    fn shadow_stamp_sql_binds_the_ten_shadow_tables_once() {
+        let names = test_storage_names();
+        let bases = names.shadow_bases();
+        assert_eq!(bases.len(), 10, "Format 6 has ten shadow tables");
+        assert!(bases.contains(&"v_diskann_generation_codes".to_owned()));
+        let sql = shadow_stamp_sql(&names).expect("shadow stamp SQL");
+        assert!(sql.contains("FROM \"main\".\"sqlite_schema\""), "{sql}");
+        assert!(
+            sql.contains("WHERE type='table' AND name COLLATE NOCASE IN ("),
+            "{sql}"
+        );
+        // Exactly one placeholder per shadow base, numbered 1..=10.
+        assert_eq!(sql.matches('?').count(), bases.len());
+        for index in 1..=bases.len() {
+            assert!(
+                sql.contains(&format!("?{index}")),
+                "missing ?{index}: {sql}"
+            );
+        }
+        assert!(!sql.contains("?11"), "{sql}");
+    }
+
+    /// The guard owns its stamp statement (no `Copy`/`Clone`), so every path has
+    /// to finalize it exactly once and verification never recompiles ten names.
+    #[test]
+    fn mutation_guard_owns_a_finalizable_ten_table_stamp_statement() {
+        // The per-read stamp this replaced had no drop glue; an owned prepared
+        // statement always does, so a regression to a copied stamp is visible.
+        assert!(std::mem::needs_drop::<MutationGuard>());
+        // A Format-5 guard matched nine tables; Format 6 must match ten.
+        assert_eq!(test_storage_names().shadow_bases().len(), 10);
     }
 }

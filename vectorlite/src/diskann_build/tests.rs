@@ -15,6 +15,7 @@ fn config(metric: BuildMetric, dimension: usize) -> BuildConfig {
         alpha: 1.2,
         seed: 42,
         workers: 1,
+        quantization: QuantizationMode::Auto,
     }
 }
 fn limits() -> BuildLimits {
@@ -746,7 +747,7 @@ fn repeated_native_error_then_success_has_no_escaped_tasks_or_state() {
 
 #[test]
 fn immutable_output_validator_rejects_corrupt_csr_root_and_digests() {
-    for fault in 0..8 {
+    for fault in 0..11 {
         let mut output = toy_output();
         match fault {
             0 => output.neighbors[0] = 0,
@@ -757,8 +758,76 @@ fn immutable_output_validator_rejects_corrupt_csr_root_and_digests() {
             5 => output.medoid_ordinal = Some(3),
             6 => output.root_vector[0] = f32::NAN,
             7 => output.topology_digest[0] ^= 1,
+            // Structural breakage with a recomputed digest: these must fail on the
+            // shape checks, not only on the digest comparison.
+            8 => {
+                output.source_ordinals[0] = output.source_ordinals[1];
+                output.topology_digest = output.calculate_topology_digest();
+            }
+            9 => {
+                output.quantized = None;
+                output.topology_digest = output.calculate_topology_digest();
+            }
+            10 => {
+                output.root = Some(0);
+                output.topology_digest = output.calculate_topology_digest();
+            }
             _ => unreachable!(),
         }
         assert!(output.validate().is_err(), "corruption={fault}");
+    }
+}
+
+#[test]
+fn breadth_first_relabeling_is_a_total_bijection_from_the_medoid() {
+    for metric in [BuildMetric::L2Squared, BuildMetric::CosineNormalized] {
+        for population in [1usize, 2, 17, 100] {
+            let mut values = Vec::with_capacity(population * 3);
+            for index in 0..population * 3 {
+                values.push((((index * 13 + 7) % 29) as f32) * 0.1 - 1.4);
+            }
+            let output = build(
+                CheckedSnapshot::new(population, 3, metric, values).unwrap(),
+                config(metric, 3),
+                limits(),
+                Cancellation::default(),
+            )
+            .unwrap();
+            output.validate().unwrap();
+            let ordinals = output.source_ordinals();
+            assert_eq!(ordinals.len(), population, "{metric:?} n={population}");
+            let mut sorted = ordinals.to_vec();
+            sorted.sort_unstable();
+            assert_eq!(
+                sorted,
+                (0..population as u32).collect::<Vec<u32>>(),
+                "{metric:?} n={population}"
+            );
+            // Breadth-first order starts at the medoid and never relabels the root.
+            assert_eq!(
+                output.source_ordinal(0),
+                output.medoid_ordinal(),
+                "{metric:?} n={population}"
+            );
+            assert_eq!(output.source_ordinal(population as u32), None);
+            assert_eq!(output.source_ordinal(population as u32 + 1), None);
+            // Every neighbor is a remapped local id (or the frozen root), never an
+            // original snapshot ordinal that happens to be out of range.
+            for local in 0..=population as u32 {
+                for &neighbor in output.neighbors(local).unwrap() {
+                    assert!(neighbor <= population as u32);
+                    assert_ne!(neighbor, local);
+                }
+            }
+            // Auto maps these dimensions to SQ8, and the artifact must describe this
+            // exact generation.
+            assert_eq!(output.effective_quantizer(), EffectiveQuantizer::Sq8);
+            let artifact = output.quantized().expect("quantized generation");
+            assert_eq!(artifact.header().population, population as u32);
+            assert_eq!(artifact.header().dim, 3);
+            assert_eq!(output.code_row_count(), artifact.code_row_count());
+            assert_eq!(output.code_row_count(), 3);
+            assert!(output.stats().retained_bytes <= output.admission().retained_upper_bytes);
+        }
     }
 }

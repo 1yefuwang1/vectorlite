@@ -88,6 +88,12 @@ def maintain(database, extension):
         assert final["published_generation"] is not None
         control(worker, "index_cleanup_step", max_records=MAX_RECORDS)
         final["validated_cursors"] = cursors
+        # Format 6 cursors advance over total_units = node_count + code_row_count,
+        # so the candidate's bounded-unit accounting is the documented reference.
+        final["candidate"] = {
+            key: candidate[key]
+            for key in ("node_count", "code_row_count", "total_units", "effective_quantizer")
+        }
         return final
     finally:
         worker.close()
@@ -135,10 +141,19 @@ def test_documented_worker_publishes_multi_chunk_population(tmp_path, population
     # step per repeated phase for this population.
     cursors = final["validated_cursors"]
     assert cursors["captured_count"] == population
-    # Import and validation walk native graph nodes: the population plus the
-    # explicitly retained frozen root.
-    assert cursors["import_cursor"] == population + 1
-    assert cursors["validation_cursor"] == population + 1
+    # Import and validation walk native graph nodes (the population plus the
+    # explicitly retained frozen root) and then the quantization code units, so
+    # both cursors land exactly on the candidate's total_units.
+    assert final["candidate"]["node_count"] == population + 1
+    assert final["candidate"]["total_units"] == (
+        final["candidate"]["node_count"] + final["candidate"]["code_row_count"]
+    )
+    assert final["candidate"]["code_row_count"] > 0
+    assert cursors["import_cursor"] == final["candidate"]["total_units"]
+    assert cursors["validation_cursor"] == final["candidate"]["total_units"]
+    # AUTO at dim=3 resolves to SQ8 (kind 1), so the generation carries a real
+    # header/param/code slab set rather than only the overflow header.
+    assert final["candidate"]["effective_quantizer"] == 1
     rows = app.execute(
         f"SELECT rowid, distance FROM {TABLE} "
         "WHERE knn_search(embedding, knn_param(?, 5)) ORDER BY distance, rowid",

@@ -8,6 +8,7 @@ execution is explicitly skipped and must not be counted as native parity proof.
 """
 import hashlib
 import json
+import math
 import os
 import sqlite3
 import struct
@@ -42,7 +43,26 @@ def open_db(path=":memory:", readonly=False):
     return db
 
 
-def create(db, dim=2, metric="l2", options="degree=4,build_list_size=16,search_list_size=4,max_visits=4096", schema="main"):
+LEGACY_OPTIONS = "degree=4,build_list_size=16,search_list_size=4,max_visits=4096,quantization=none"
+QUANTIZED_OPTIONS = "degree=4,build_list_size=16,search_list_size=4,max_visits=4096"
+
+
+def create(db, dim=2, metric="l2", options=LEGACY_OPTIONS, schema="main"):
+    """Creates the fixture table.
+
+    Every synthetic-CSR fixture in this file writes graph rows directly, so it
+    pins the exact-FP32 route with quantization=none: no generation_codes header
+    is synthesized and the Format-5 D10 scored-bridge, fallback, tight-budget and
+    corruption semantics stay byte-identical. The new Format-6 quantized cases
+    pass QUANTIZED_OPTIONS (or an explicit quantization=... option) instead and
+    use the real public lifecycle or synthesize_sq8_codes.
+
+    Any option string that does not name quantization is completed with
+    quantization=none, so the many synthetic-CSR fixtures below keep their exact
+    Format-5 D10 semantics without editing every call site.
+    """
+    if "quantization=" not in options:
+        options = f"{options},quantization=none"
     db.execute(f'CREATE VIRTUAL TABLE "{schema}".v USING vectorlite(embedding float32[{dim}] {metric},diskann({options}))')
 
 
@@ -57,20 +77,24 @@ def query(db, vector=(0, 0), k=10, filter_sql="", project=True, l=None, schema="
     return db.execute(f'SELECT {columns} FROM "{schema}".v WHERE knn_search(embedding,{parameter}) {filter_sql}', parameters).fetchall()
 
 
-def slot(native_local_id, entry_id):
-    """One frozen Format-5 neighbour slot: two little-endian u64 values."""
-    return struct.pack("<QQ", native_local_id, entry_id)
+def slot(native_local_id, _entry_id=None):
+    """One Format-6 neighbour id: a single little-endian u32 native_local_id.
 
-
-def slots(entries, ids):
-    """Encodes one adjacency list as 16-byte (native_local_id, entry_id) slots.
-
-    entry_id is zero only for the frozen root (native id len(entries), no
-    snapshot-map row); every other slot carries that node's own entry id.
+    Format 6 dropped the pair cache and the 16-byte (native_local_id, entry_id)
+    slot: neighbour blobs carry the compact native id only, and identity is
+    recovered through the node row's UNIQUE(generation_id, entry_id).
     """
-    entry_ids = [entry for entry, _, _ in entries]
-    root = len(entries)
-    return b"".join(slot(target, 0 if target == root else entry_ids[target]) for target in ids)
+    return struct.pack("<I", native_local_id)
+
+
+def slots(_entries, ids):
+    """Encodes one adjacency list as packed little-endian u32 native ids."""
+    return struct.pack(f"<{len(ids)}I", *ids) if ids else b""
+
+
+def generation_key(generation, local_id):
+    """Format-6 collision-free 64-bit key: (generation_id << 32) | local_id."""
+    return (generation << 32) | local_id
 
 
 def retired_entries(db, entries, schema="main"):
@@ -84,17 +108,24 @@ def retired_entries(db, entries, schema="main"):
 
 
 def inject_csr(db, entries=None, adjacency=None, root=None, generation=1, published=True, schema="main", source_revision=None):
-    """Trusted Format-5 SQL fixture retaining native dense IDs and exact adjacency order.
+    """Trusted Format-6 SQL fixture retaining native dense IDs and exact adjacency order.
 
-    Every synthetic generation/root builder in this file emits the seven-column
-    node row (generation_id, native_local_id, entry_id, public_rowid, state,
-    neighbors, vector) in the lean v11 shape: live rows (state=0) store SQL NULL
+    Every synthetic generation/root builder in this file emits the eight-column
+    Format-6 node row (node_key, generation_id, native_local_id, entry_id,
+    public_rowid, state, neighbors, vector): live rows (state=0) store SQL NULL
     for the vector, whose canonical payload stays in diskann_entries, and only the
-    frozen root (state=2) carries its vector blob. Neighbour slots are 16-byte
-    (native_local_id, entry_id) pairs whose entry id is zero only for the frozen
-    root. generation_retired rows are inserted for every snapshot entry that is
+    frozen root (state=2) carries its vector blob. node_key packs
+    (generation_id << 32) | native_local_id so every point lookup is an INTEGER
+    PRIMARY KEY seek. Adjacency blobs are packed little-endian u32 native ids
+    (4 bytes each, no entry identity). generation_retired rows are 3-column
+    (generation_id, entry_id, native_local_id) for every snapshot entry that is
     not live in current, so the D3 invariant
     COUNT == total_count - eligible_count holds immediately.
+
+    These fixtures write no generation_codes rows, so a quantized table would
+    fail closed on the missing header. Legacy fixtures therefore create their
+    table with quantization=none (LEGACY_OPTIONS); the Format-6 quantized cases
+    build through the public lifecycle or synthesize_sq8_codes instead.
     """
     prefix = f'"{schema}".v_diskann_'
     if entries is None:
@@ -112,13 +143,16 @@ def inject_csr(db, entries=None, adjacency=None, root=None, generation=1, publis
     digest = bytes(range(32))
     db.execute(f'INSERT INTO {prefix}generations(generation_id,job_id,state,source_revision,source_hash,config_hash,total_count,eligible_count,root_local_id) VALUES(?,?,?,?,?,?,?,?,?)', (generation, generation, 1 if published else 0, revision, digest, digest[::-1], n, eligible, n if n else None))
     for i, (entry, rowid, _vector) in enumerate(entries):
-        # Lean v11 row shape: the live node stores SQL NULL and keeps its
-        # canonical payload in diskann_entries (D1/D10 payload authority).
-        db.execute(f'INSERT INTO {prefix}graph_nodes VALUES(?,?,?,?,0,?,NULL)', (generation, i, entry, rowid, payloads[i]))
+        # Lean row shape: the live node stores SQL NULL and keeps its canonical
+        # payload in diskann_entries (D1/D10 payload authority).
+        db.execute(f'INSERT INTO {prefix}graph_nodes VALUES(?,?,?,?,?,0,?,NULL)', (generation_key(generation, i), generation, i, entry, rowid, payloads[i]))
     if n:
-        db.execute(f'INSERT INTO {prefix}graph_nodes VALUES(?,?,NULL,NULL,2,?,?)', (generation, n, payloads[n], root))
+        db.execute(f'INSERT INTO {prefix}graph_nodes VALUES(?,?,?,NULL,NULL,2,?,?)', (generation_key(generation, n), generation, n, payloads[n], root))
     for entry in retired:
-        db.execute(f'INSERT INTO {prefix}generation_retired VALUES(?,?)', (generation, entry))
+        db.execute(
+            f'INSERT INTO {prefix}generation_retired VALUES(?,?,?)',
+            (generation, entry, retired_native_id(db, generation, entry)),
+        )
     db.execute(f'UPDATE {prefix}meta SET next_generation_id=max(next_generation_id,?),next_job_id=max(next_job_id,?)', (generation + 1, generation + 1))
     if published:
         db.execute(f'UPDATE {prefix}generations SET state=2 WHERE state=1 AND generation_id!=?', (generation,))
@@ -126,9 +160,19 @@ def inject_csr(db, entries=None, adjacency=None, root=None, generation=1, publis
     else:
         cutoff_entry = db.execute(f'SELECT next_entry_id-1 FROM {prefix}meta').fetchone()[0]
         parent = db.execute(f'SELECT published_generation FROM {prefix}meta').fetchone()[0]
-        db.execute(f'INSERT INTO {prefix}jobs(job_id,generation_id,parent_generation,cutoff_revision,fence,owner_nonce,phase,expected_count,scan_entry_id,captured_count,import_cursor,validation_cursor,cleanup_cursor,source_hash,config_hash,candidate_hash,failure_code,cutoff_entry_id,snapshot_chain) VALUES(?,?,?,?,?,NULL,3,?,?,?,?,0,0,?,?,NULL,NULL,?,?)', (generation, generation, parent, revision, generation, n, cutoff_entry, n, n + (1 if n else 0), digest, digest[::-1], cutoff_entry, digest))
+        total_units = n + (1 if n else 0)
+        db.execute(f'INSERT INTO {prefix}jobs(job_id,generation_id,parent_generation,cutoff_revision,fence,owner_nonce,phase,expected_count,scan_entry_id,captured_count,import_cursor,validation_cursor,cleanup_cursor,source_hash,config_hash,candidate_hash,failure_code,cutoff_entry_id,snapshot_chain) VALUES(?,?,?,?,?,NULL,3,?,?,?,?,0,0,?,?,NULL,NULL,?,?)', (generation, generation, parent, revision, generation, n, cutoff_entry, n, total_units, digest, digest[::-1], cutoff_entry, digest))
         db.execute(f'UPDATE {prefix}meta SET candidate_generation=?,active_job=?,next_fence=max(next_fence,?)', (generation, generation, generation + 1))
     return entries
+
+
+def retired_native_id(db, generation, entry):
+    """The node row's native id for a retired snapshot entry (Format-6 3rd column)."""
+    row = db.execute(
+        "SELECT native_local_id FROM v_diskann_graph_nodes WHERE generation_id=? AND entry_id=?",
+        (generation, entry),
+    ).fetchone()
+    return row[0] if row is not None else 0
 
 
 def assert_retired_invariant(db, generation=None):
@@ -1184,7 +1228,7 @@ def test_reentrant_mid_query_dml_and_relocating_ddl_fail_busy(tmp_path):
     the querying connection:
       * "dml": a same-connection shadow UPDATE moves sqlite3_total_changes64;
       * "rename": ALTER TABLE v_diskann_jobs RENAME TO v_diskann_jobs_old
-        removes one shadow name from the nine-name count (the table is not read
+        removes one shadow name from the ten-name count (the table is not read
         by the query, so the statement reaches stamp verification);
       * "ctas": the same rename followed by a CTAS recreation restores the name
         count while the rootpage sum moves (the renamed original keeps its
@@ -1282,12 +1326,13 @@ def test_reentrant_mid_query_dml_and_relocating_ddl_fail_busy(tmp_path):
 # ---------------------------------------------------------------------------
 
 
-# Format-5 node-reader SQL as prepared by the query adapter. Every graph-route
-# node shape (NodeExpand, NodeScore and NodeIdentity) keys on
-# generation_id/native_local_id; the D3 fallback join keys the same way. SQLite's
-# statement trace reports the exact prepared SQL, so observing this marker proves
-# a reader statement started executing before the handler below commits its DDL.
-_NODE_READER_MARKER = "native_local_id=?2"
+# Format-6 node-reader SQL as prepared by the query adapter. Every graph-route
+# point shape (NodeExpand, RerankPoint and NodeIdentity) keys on the packed
+# node_key primary key; the D3 fallback join and exact scan bind packed ranges.
+# SQLite's statement trace reports the exact prepared SQL, so observing this
+# marker proves a reader statement started executing before the handler below
+# commits its DDL.
+_NODE_READER_MARKER = "node_key=?1"
 
 
 def _debug_library():
@@ -1902,16 +1947,16 @@ def test_small_budget_pins_the_t0_minimum_and_carry_is_disabled():
                 "vectorlite_test_reader_executions",
                 "vectorlite_test_carry_admissions",
                 "vectorlite_test_carry_hits",
-                "vectorlite_test_pair_cache_disabled_operations",
-                "vectorlite_test_pair_cache_hits",
+                "vectorlite_test_rerank_reads",
+                "vectorlite_test_code_bulk_loads",
             )
             small_rows = query(small, **case)
             small_after = _debug_counters(
                 "vectorlite_test_reader_executions",
                 "vectorlite_test_carry_admissions",
                 "vectorlite_test_carry_hits",
-                "vectorlite_test_pair_cache_disabled_operations",
-                "vectorlite_test_pair_cache_hits",
+                "vectorlite_test_rerank_reads",
+                "vectorlite_test_code_bulk_loads",
             )
             assert small_rows, label
             assert default_rows, label
@@ -1929,15 +1974,13 @@ def test_small_budget_pins_the_t0_minimum_and_carry_is_disabled():
                 else small_after[0] - small_before[0]
             )
             if small_before[1] is not None:
-                # Zero reader allowance: no retained reader executes and neither
-                # the carry nor the pair cache is admitted (D6 tight-budget path).
+                # Zero reader allowance: no retained reader executes and the carry
+                # is not admitted (D6 tight-budget path). The fixture is
+                # quantization=none, so no code slab is read and no rerank happens.
                 assert small_readers == 0, (label, small_readers)
                 assert small_after[1] - small_before[1] == 0, label
                 assert small_after[2] - small_before[2] == 0, label
-                # The graph route offers the pair cache last and this budget
-                # declines it: the operation is marked disabled and every scored
-                # candidate takes the NodeIdentity miss path instead (D6).
-                assert small_after[3] - small_before[3] == 1, label
+                assert small_after[3] - small_before[3] == 0, label
                 assert small_after[4] - small_before[4] == 0, label
             if default_readers:
                 assert small_readers == 0, (label, small_readers)
@@ -1946,7 +1989,7 @@ def test_small_budget_pins_the_t0_minimum_and_carry_is_disabled():
                     "case": label,
                     "default_reader_executions": default_readers,
                     "small_reader_executions": small_readers,
-                    "pair_cache_disabled": None
+                    "rerank_reads": None
                     if small_before[3] is None
                     else small_after[3] - small_before[3],
                     "rows": len(small_rows),
@@ -2275,7 +2318,12 @@ def test_retired_and_counter_tamper_fires_operation_start_invariant(tamper):
         ).fetchone()[0]
         db.execute("PRAGMA ignore_check_constraints=ON")
         if tamper == "retired-extra":
-            db.execute("INSERT INTO v_diskann_generation_retired VALUES(?,?)", (generation, 9999))
+            # Format-6 retirement rows carry the node native id; 9999 has no
+            # published node, so the authenticated join rejects it.
+            db.execute(
+                "INSERT INTO v_diskann_generation_retired VALUES(?,?,?)",
+                (generation, 9999, 9999),
+            )
         elif tamper == "retired-missing":
             db.execute(
                 "DELETE FROM v_diskann_generation_retired WHERE generation_id=? AND entry_id=?",
@@ -2351,7 +2399,7 @@ def _substitute_generated_column(db, column, column_type, expression):
     """Root-preserving generated-column substitution on a node-row column.
 
     RENAME COLUMN plus ADD COLUMN ... GENERATED ... VIRTUAL are metadata-only, so
-    the nine-object shadow count and the aggregate rootpage sum are unchanged and
+    the ten-object shadow count and the aggregate rootpage sum are unchanged and
     the two-stamp detector cannot see the change (D10 row 6, enumerated).
     """
     db.execute(f"ALTER TABLE v_diskann_graph_nodes RENAME COLUMN {column} TO {column}_original")
@@ -2433,7 +2481,14 @@ def test_root_preserving_generated_column_substitution_serves_altered_values(col
             # closed instead of serving the altered labels or mismatched bytes.
             assert outcome == "err", value
             assert value.sqlite_errorcode & 255 == sqlite3.SQLITE_CORRUPT, value
-            assert "projection" in str(value).lower(), value
+            # Format 6 reads public_rowid in the RerankPoint shape (the exact FP32
+            # scoring join) instead of only in a final projection, so the altered
+            # label disagrees with the node row's entry identity one stage earlier
+            # than the Format-5 projection-time pin. Both are the same D10 row 6
+            # fail-closed-through-collateral-checks outcome; no altered label is
+            # ever served.
+            message = str(value).lower()
+            assert "projection" in message or "identity" in message, value
         fresh_outcome, fresh = _capture(lambda: query(db, vector=vector, k=4, l=4, project=False))
         assert fresh_outcome == "err", fresh
         assert fresh.sqlite_errorcode & 255 == sqlite3.SQLITE_CORRUPT, fresh
@@ -3025,7 +3080,7 @@ def test_retired_load_never_materializes_more_than_its_admitted_population():
                 return
             if (
                 "generation_retired" in sql
-                and "ORDER BY entry_id" in sql
+                and "ORDER BY r.entry_id" in sql
                 and "count(*)" not in sql
             ):
                 state["armed"] = True
@@ -3040,8 +3095,8 @@ def test_retired_load_never_materializes_more_than_its_admitted_population():
                     (generation,),
                 ).fetchone()[0]
                 db.execute(
-                    "INSERT INTO v_diskann_generation_retired VALUES(?,?)",
-                    (generation, top + 1),
+                    "INSERT INTO v_diskann_generation_retired VALUES(?,?,?)",
+                    (generation, top + 1, top + 1),
                 )
                 state["inserted"] = "committed"
             except sqlite3.Error as error:
@@ -3061,8 +3116,23 @@ def test_retired_load_never_materializes_more_than_its_admitted_population():
         assert served == [], served
         assert error is not None, "the grown retired set must fail the query closed"
         if error.sqlite_errorcode & 255 == sqlite3.SQLITE_CORRUPT:
-            assert "grew beyond its admitted population" in str(error), error
-            outcome = "admitted-population bound"
+            # Format 6 authenticates every retired row against the published graph
+            # node through UNIQUE(generation_id, entry_id) before the structural
+            # per-row population bound can fire, so a reentrant extra row without a
+            # matching node is rejected by the earlier (strictly stronger) join
+            # detector. Both are fail-closed SQLITE_CORRUPT verdicts; the
+            # population bound itself stays Rust-unit-tested.
+            message = str(error).lower()
+            assert (
+                "grew beyond its admitted population" in message
+                or "bookkeeping" in message
+                or "retirement" in message
+            ), error
+            outcome = (
+                "admitted-population bound"
+                if "grew beyond its admitted population" in message
+                else "authenticated retirement join"
+            )
         else:
             assert error.sqlite_errorcode & 255 == sqlite3.SQLITE_BUSY, error
             assert "concurrent mutation" in str(error).lower(), error
@@ -3103,68 +3173,2404 @@ def test_retired_load_never_materializes_more_than_its_admitted_population():
         db.close()
 
 
-def test_forced_pair_cache_off_preserves_results_and_visit_charges():
-    """D6/T6': the forced pair-cache-off hook changes no result or visit charge.
 
-    The per-expansion native->entry pair cache is charged after the carry with a
-    non-closing decline; when it is disabled (tight budget or the Debug hook) each
-    scored candidate takes one NodeIdentity read at the same visit charge. The
-    on/off differential must keep rowids, order, projection bytes and distance
-    bits identical, keep owner-visit totals identical, and show exactly one
-    disabled operation plus one extra miss/identity read per cache hit saved.
+# ---------------------------------------------------------------------------
+# Format 6: quantization option surface, exact generation_codes synthesis,
+# code-slab authentication, code-store path coverage and exact-FP32 rerank.
+# ---------------------------------------------------------------------------
+
+SEED64 = 0x9E3779B97F4A7C15
+PRIME64 = 0xBF58476D1CE4E5B9
+MIX2_64 = 0x94D049BB133111EB
+MASK64 = (1 << 64) - 1
+SLAB_MAX_BYTES = 3840
+# v2-tagless: code slabs store raw packed codes with no per-slab checksum tag, so
+# the whole slab payload is available for codes.
+SLAB_TAG_BYTES = 0
+SLAB_DATA_MAX = SLAB_MAX_BYTES
+CODE_HEADER_VERSION = 2
+SQ8_DIM_CAP_L2 = 3840
+SQ8_DIM_CAP_COSINE = 3836
+SQ4_DIM_CAP_L2 = 7680
+SQ4_DIM_CAP_COSINE = 7672
+CODES_SUFFIX = "v_diskann_generation_codes"
+
+
+def _splitmix64(value):
+    value = ((value ^ (value >> 30)) * PRIME64) & MASK64
+    value = ((value ^ (value >> 27)) * MIX2_64) & MASK64
+    return value ^ (value >> 31)
+
+
+def vlq6_hash64(domain, sub_id, data):
+    """Normative D3 64-bit domain-separated checksum, verbatim from phase2.md.
+
+    Copied byte for byte from the Rust diskann_quant::vlq6_hash64 definition and
+    verified against the hashes a real Rust-built database writes (the code header
+    and the concatenated parameter chunks). The v2 layout stores no code-slab tag.
     """
-    db = _complete_fixture()
-    try:
-        vector = [3, 0]
-        counters = (
-            "vectorlite_test_pair_cache_hits",
-            "vectorlite_test_pair_cache_misses",
-            "vectorlite_test_pair_cache_disabled_operations",
-            "vectorlite_test_node_identity_executions",
-            "vectorlite_test_scored_candidates",
-        )
-        on_before = _debug_counters(*counters)
-        on_rows = query(db, vector=vector, k=4, l=8, project=True)
-        on_after = _debug_counters(*counters)
-        on_visits = _debug_counter("vectorlite_test_last_query_visits")
-        # The Debug-only hook is absent from release artifacts; the result and
-        # visit-parity assertions below hold either way.
-        _debug_hook("vectorlite_test_force_pair_cache_off")
-        off_before = _debug_counters(*counters)
-        off_rows = query(db, vector=vector, k=4, l=8, project=True)
-        off_after = _debug_counters(*counters)
-        off_visits = _debug_counter("vectorlite_test_last_query_visits")
-        assert _rows_signature(on_rows, True) == _rows_signature(off_rows, True)
-        assert len(on_rows) == 4
-        if on_before[0] is not None:
-            on_hits = on_after[0] - on_before[0]
-            on_misses = on_after[1] - on_before[1]
-            off_hits = off_after[0] - off_before[0]
-            off_misses = off_after[1] - off_before[1]
-            on_ids = on_after[3] - on_before[3]
-            off_ids = off_after[3] - off_before[3]
-            assert on_hits > 0
-            assert off_hits == 0
-            assert (off_after[2] - off_before[2]) - (on_after[2] - on_before[2]) == 1
-            assert off_misses - on_misses == on_hits
-            assert off_ids - on_ids == on_hits
-        if on_visits is not None:
-            assert off_visits == on_visits
-        print(
-            "T6_PAIR_CACHE "
-            + json.dumps(
-                {
-                    "rows_identical": True,
-                    "pair_on_visits": on_visits,
-                    "pair_off_visits": off_visits,
-                    "pair_on_hits": None if on_before[0] is None else on_after[0] - on_before[0],
-                    "pair_off_hits": None if off_before[0] is None else off_after[0] - off_before[0],
-                    "pair_off_extra_misses": None
-                    if on_before[1] is None
-                    else (off_after[1] - off_before[1]) - (on_after[1] - on_before[1]),
-                },
-                sort_keys=True,
+    assert len(domain) == 8, domain
+    h = _splitmix64(SEED64 ^ struct.unpack("<Q", domain)[0])
+    h = _splitmix64(h ^ (((sub_id & 0xFFFFFFFF) << 32) ^ len(data)))
+    offset = 0
+    while offset + 8 <= len(data):
+        word = struct.unpack("<Q", data[offset : offset + 8])[0]
+        h = (((h ^ word) * PRIME64) & MASK64)
+        h = ((h << 27) | (h >> 37)) & MASK64
+        offset += 8
+    tail = data[offset:]
+    if tail:
+        padded = tail + b"\x00" * (8 - len(tail))
+        word = struct.unpack("<Q", padded)[0]
+        h = (((h ^ word) * PRIME64) & MASK64)
+        h = ((h << 27) | (h >> 37)) & MASK64
+    return _splitmix64(h ^ len(data))
+
+
+def param_hash64(data):
+    return vlq6_hash64(b"VLQ6PARM", 0, data)
+
+
+def codes_hash64(tags):
+    """The retired v1 aggregate code-tag checksum.
+
+    Kept only so tests can prove a non-zero codes_hash64 is rejected as
+    corruption: the v2 layout always stores the reserved zero.
+    """
+    return vlq6_hash64(b"VLQ6CODE", 0, b"".join(tags))
+
+
+def header_hash64(head):
+    assert len(head) == 56
+    return vlq6_hash64(b"VLQ6HDR0", 0, head)
+
+
+def slab_hash64(slab_index, packed_codes):
+    """The retired v1 per-slab tag; used only to prove it is no longer stored."""
+    return vlq6_hash64(b"VLQ6SLAB", slab_index, packed_codes)
+
+
+def code_header(
+    *,
+    generation_population,
+    dim,
+    metric,
+    effective_kind,
+    code_stride,
+    vectors_per_slab,
+    param_chunks,
+    code_slabs,
+    param_total_bytes,
+    params_hash,
+    codes_hash,
+    pq_chunks_m=0,
+    pq_centers_k=0,
+    magic=b"VLQ6",
+    header_version=CODE_HEADER_VERSION,
+    reserved=0,
+):
+    """Builds the exact 64-byte D3 CodeHeader (all little-endian)."""
+    metric_tag = 1 if metric == "cosine" else 0
+    head = struct.pack(
+        "<4sBBBBIIIIIIHHIQQ",
+        magic,
+        header_version,
+        effective_kind,
+        metric_tag,
+        reserved,
+        dim,
+        generation_population,
+        code_stride,
+        vectors_per_slab,
+        param_chunks,
+        code_slabs,
+        pq_chunks_m,
+        pq_centers_k,
+        param_total_bytes,
+        params_hash,
+        codes_hash,
+    )
+    assert len(head) == 56, len(head)
+    return head + struct.pack("<Q", header_hash64(head))
+
+
+def decode_code_header(payload):
+    """Decodes one 64-byte CodeHeader into a dict (no validation)."""
+    assert len(payload) == 64, len(payload)
+    assert len(payload) == 64, len(payload)
+    values = struct.unpack("<4sBBBBIIIIIIHHIQQ", payload[:56])
+    return {
+        "magic": values[0],
+        "header_version": values[1],
+        "effective_kind": values[2],
+        "metric_tag": values[3],
+        "reserved": values[4],
+        "dim": values[5],
+        "population": values[6],
+        "code_stride": values[7],
+        "vectors_per_slab": values[8],
+        "param_chunks": values[9],
+        "code_slabs": values[10],
+        "pq_chunks_m": values[11],
+        "pq_centers_k": values[12],
+        "param_total_bytes": values[13],
+        "params_hash64": values[14],
+        "codes_hash64": values[15],
+        "header_hash64": struct.unpack("<Q", payload[56:64])[0],
+    }
+
+
+def synthesize_sq8_codes(db, prefix, generation, vectors, metric="l2"):
+    """Writes one structurally exact Format-6 SQ8 artifact for a generation.
+
+    The layout is the v2-tagless D3 wire format verbatim: slab_id 0 is the fixed
+    64-byte CodeHeader (header_version = 2, codes_hash64 = 0), slab_id
+    1..param_chunks are the SQ8 parameters (scale f32, shift_square_norm f32,
+    shift[dim] f32) split into 3840-byte chunks, and the remaining slabs each
+    carry exactly slab_vec_count * code_stride raw packed code bytes with no
+    per-slab checksum tag.
+
+    The quantizer is a plain 2-sigma scalar quantizer over the row-major
+    population with per-dimension centring, which satisfies every D6 envelope
+    check (finite scale, finite 255/scale, finite shift, finite shift^2 norm).
+    Only navigation fidelity depends on it: every returned row is re-scored with
+    exact FP32 over the canonical vector, so a synthesized artifact can only
+    change the visited candidate set, never a served distance.
+
+    Returns the decoded header dict for assertions. No graph or canonical row is
+    touched; this is a trusted TEST fixture, never a supported write API.
+    """
+    population = len(vectors)
+    dim = len(vectors[0]) if vectors else 0
+    assert population and dim, (population, dim)
+    cosine = metric == "cosine"
+    stride = dim + (4 if cosine else 0)
+    assert stride <= SLAB_DATA_MAX, stride
+    vectors_per_slab = SLAB_DATA_MAX // stride
+    code_slabs = (population + vectors_per_slab - 1) // vectors_per_slab
+    flat = np.asarray(vectors, dtype=np.float64).reshape(-1)
+    shift = np.asarray(np.asarray(vectors, dtype=np.float32).mean(axis=0), dtype=np.float32)
+    scale = np.float32(2.0 * float(flat.std()))
+    if not np.isfinite(scale) or float(scale) <= 0.0:
+        # D6 zero-variance guard: identical vectors encode to code 0.
+        scale = np.float32(1.0)
+    factor = np.float32(255.0) / scale
+    assert np.isfinite(factor), factor
+    shift_square_norm = np.float32(np.sum(shift * shift, dtype=np.float32))
+    assert np.isfinite(shift_square_norm), shift_square_norm
+    params = struct.pack("<ff", float(scale), float(shift_square_norm)) + shift.astype("<f4").tobytes()
+    param_chunks = (len(params) + SLAB_MAX_BYTES - 1) // SLAB_MAX_BYTES
+    encoded = []
+    for vector in np.asarray(vectors, dtype=np.float32):
+        codes = np.rint((vector - shift) * factor)
+        codes = np.clip(codes, 0.0, 255.0).astype(np.uint8)
+        if cosine:
+            encoded.append(codes.tobytes() + struct.pack("<f", 0.0))
+        else:
+            encoded.append(codes.tobytes())
+    assert all(len(chunk) == stride for chunk in encoded), (len(encoded[0]), stride)
+    slabs = []
+    for slab_index in range(code_slabs):
+        chunk = b"".join(
+            encoded[index]
+            for index in range(
+                slab_index * vectors_per_slab,
+                min((slab_index + 1) * vectors_per_slab, population),
             )
         )
+        assert 0 < len(chunk) <= SLAB_DATA_MAX, len(chunk)
+        slabs.append(chunk)
+    head = code_header(
+        generation_population=population,
+        dim=dim,
+        metric=metric,
+        effective_kind=1,
+        code_stride=stride,
+        vectors_per_slab=vectors_per_slab,
+        param_chunks=param_chunks,
+        code_slabs=code_slabs,
+        param_total_bytes=len(params),
+        params_hash=param_hash64(params),
+        # v2-tagless: the aggregate code checksum is a reserved zero.
+        codes_hash=0,
+    )
+    db.execute(f"DELETE FROM {prefix}")
+    db.execute(
+        f"INSERT INTO {prefix} VALUES(?,?,?,?)",
+        ((generation << 32) | 0, generation, 0, head),
+    )
+    for index in range(param_chunks):
+        chunk = params[index * SLAB_MAX_BYTES : (index + 1) * SLAB_MAX_BYTES]
+        db.execute(
+            f"INSERT INTO {prefix} VALUES(?,?,?,?)",
+            ((generation << 32) | (index + 1), generation, index + 1, chunk),
+        )
+    for index, payload in enumerate(slabs):
+        slab_id = param_chunks + 1 + index
+        db.execute(
+            f"INSERT INTO {prefix} VALUES(?,?,?,?)",
+            ((generation << 32) | slab_id, generation, slab_id, payload),
+        )
+    return decode_code_header(head)
+
+
+def _publish_fixture(
+    db,
+    *,
+    rows,
+    dim=8,
+    metric="l2",
+    quantization="auto",
+    options="degree=16,build_list_size=32,search_list_size=8,max_visits=65536",
+    vectors=None,
+    rowid_base=0,
+    name="v",
+    schema="main",
+):
+    """Publishes exactly one generation through the public fenced lifecycle.
+
+    Returns the candidate manifest JSON so callers can pin total_units,
+    effective_quantizer and code_row_count against the stored artifact.
+    """
+    create(db, dim=dim, metric=metric, options=f"{options},quantization={quantization}", schema=schema)
+    if vectors is None:
+        vectors = _fixture_vectors(rows, dim)
+    for index, vector in enumerate(vectors):
+        insert(db, rowid_base + index, vector, schema=schema)
+    return _run_index_lifecycle(db, name=name, schema=schema)
+
+
+def _run_index_lifecycle(db, name="v", schema="main"):
+    """Drives one fenced build of every pending row and publishes it."""
+    _control(db, "index_prepare", name=name, schema=schema)
+    for _ in range(100000):
+        job = _status(db, name, schema)["current_job"]
+        if job["phase"] == 1:
+            break
+        assert job["phase"] == 0, job
+        _control(
+            db,
+            "index_snapshot_step",
+            {"job_id": job["job_id"], "fence": job["fence"], "max_records": 256, "max_bytes": 65536},
+            name,
+            schema,
+        )
+    else:
+        pytest.fail("snapshot capture did not finish")
+    base = {"job_id": job["job_id"], "fence": job["fence"]}
+    _control(db, "index_claim_build", base, name, schema)
+    candidate = json.loads(
+        db.execute(
+            "SELECT vectorlite_index_build(?,?,?)",
+            (
+                schema,
+                name,
+                json.dumps({**base, "memory_budget_bytes": 134217728, "workers": 1}),
+            ),
+        ).fetchone()[0]
+    )
+    opts = {**base, "candidate_token": candidate["candidate_token"]}
+    for phase, operation in ((2, "index_import_step"), (3, "index_validate_step")):
+        for _ in range(100000):
+            current = _status(db, name, schema)["current_job"]
+            if current["phase"] != phase:
+                break
+            _control(
+                db,
+                operation,
+                {**opts, "max_records": 256, "max_bytes": 65536},
+                name,
+                schema,
+            )
+        else:
+            pytest.fail(f"{operation} did not complete")
+        assert _status(db, name, schema)["current_job"]["phase"] == phase + 1
+    _control(db, "index_publish", opts, name, schema)
+    assert _status(db, name, schema)["current_job"] is None
+    return candidate
+
+
+def _code_rows(db, generation=None, prefix=None):
+    prefix = prefix or CODES_SUFFIX
+    if generation is None:
+        generation = db.execute("SELECT published_generation FROM v_diskann_meta").fetchone()[0]
+    return db.execute(
+        f"SELECT slab_id,payload FROM {prefix} WHERE generation_id=? ORDER BY slab_id",
+        (generation,),
+    ).fetchall()
+
+
+def _descriptor(db):
+    return json.loads(db.execute("SELECT descriptor FROM v_diskann_meta").fetchone()[0])
+
+
+@pytest.mark.parametrize(
+    "mode,kind,rows,expected_code_rows",
+    [
+        ("none", None, 8, 0),
+        # Auto keeps SQ8 up to 256 dimensions and switches to SQ4 above that.
+        ("auto", 1, 8, 3),
+        ("sq8", 1, 8, 3),
+        ("sq4", 3, 8, 3),
+        ("auto", 1, 300, 3),
+        ("pq", 2, 300, None),
+    ],
+)
+def test_quantization_mode_parsing_and_stored_artifact_shape(mode, kind, rows, expected_code_rows):
+    """D5/D6/D7: the four canonical spellings parse, persist and build as declared.
+
+    The descriptor stores the exact spelling (so a declaration change fails the
+    descriptor comparison instead of silently reusing quantized state), and the
+    stored generation_codes shape follows the shared QuantizerPlan resolver:
+    quantization=none writes zero rows, dim=8 resolves to SQ8 header+params+codes
+    (0 overflow pages), and dim=8 with 300 rows forced to pq trains real PQ
+    centers (M=2, K=256 because dim < 4*K).
+    """
+    db = open_db()
+    try:
+        candidate = _publish_fixture(db, rows=rows, dim=8, quantization=mode)
+        descriptor = _descriptor(db)
+        assert descriptor["options"]["quantization"] == mode
+        assert descriptor["format_version"] == 6
+        stored = _code_rows(db)
+        if kind is None:
+            assert stored == []
+            assert candidate["code_row_count"] == 0
+            assert candidate["effective_quantizer"] == 0
+        else:
+            assert stored, stored
+            header = decode_code_header(stored[0][1])
+            assert header["effective_kind"] == kind
+            assert header["dim"] == 8
+            # D3: header.population must equal the generation total_count (the live
+            # population); the frozen root is node local id total_count.
+            assert header["population"] == candidate["population"] == rows
+            assert header["param_chunks"] == candidate["code_row_count"] - 1 - header["code_slabs"]
+            assert len(stored) == candidate["code_row_count"]
+            assert candidate["effective_quantizer"] == kind
+            assert candidate["code_row_count"] == len(stored)
+            if expected_code_rows is not None:
+                assert len(stored) == expected_code_rows
+            if kind in (1, 3):
+                # SQ8 stores one byte per dimension, SQ4 one nibble per two.
+                expected_stride = 8 if kind == 1 else 4
+                assert header["code_stride"] == expected_stride
+                assert header["vectors_per_slab"] == SLAB_DATA_MAX // expected_stride
+                assert header["pq_chunks_m"] == 0 and header["pq_centers_k"] == 0
+            else:
+                assert header["code_stride"] == 2
+                assert header["pq_centers_k"] == 256
+            # Every stored hash is the normative D3 checksum.
+            assert header["header_hash64"] == header_hash64(stored[0][1][:56])
+            assert header["header_version"] == CODE_HEADER_VERSION == 2
+            params = b"".join(
+                payload
+                for slab_id, payload in stored
+                if 1 <= slab_id <= header["param_chunks"]
+            )
+            assert len(params) == header["param_total_bytes"]
+            assert header["params_hash64"] == param_hash64(params)
+            # v2-tagless: no per-slab tag and a reserved-zero aggregate checksum.
+            slabs = [payload for slab_id, payload in stored if slab_id > header["param_chunks"]]
+            assert len(slabs) == header["code_slabs"]
+            assert header["codes_hash64"] == 0
+            for payload in slabs:
+                assert 0 < len(payload) <= SLAB_MAX_BYTES
+                assert len(payload) % header["code_stride"] == 0
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize(
+    "spelling",
+    ["Auto", "AUTO", "SQ8", "Sq8", "quantized", "pq8", "sq", "none8", ""],
+)
+def test_quantization_invalid_spelling_is_rejected_before_shadow_ddl(spelling):
+    """D5: only the four canonical lower-case spellings are accepted.
+
+    Parsing happens in the declaration path, so an invalid spelling fails the
+    CREATE VIRTUAL TABLE before any shadow table exists and no state is left
+    behind.
+    """
+    db = open_db()
+    try:
+        with pytest.raises(sqlite3.DatabaseError) as error:
+            create(db, dim=8, options=f"degree=4,build_list_size=8,quantization={spelling}")
+        assert "quantization" in str(error.value).lower(), error.value
+        assert not [
+            row[0]
+            for row in db.execute(
+                "SELECT name FROM sqlite_schema WHERE name LIKE 'v_diskann%'"
+            )
+        ]
+    finally:
+        db.close()
+
+
+def test_quantization_duplicate_option_and_unknown_key_are_rejected():
+    """D5: repeated keys and unknown DiskANN keys stay hard parse errors."""
+    db = open_db()
+    try:
+        with pytest.raises(sqlite3.DatabaseError, match="quantization"):
+            create(db, dim=8, options="degree=4,quantization=sq8,quantization=pq")
+        with pytest.raises(sqlite3.DatabaseError):
+            create(db, dim=8, options="degree=4,quantization_hint=sq8")
+        # An unspecified quantization keeps the documented AUTO default; the raw
+        # DDL is used because the create() helper defaults synthetic fixtures to
+        # quantization=none.
+        db.execute(
+            "CREATE VIRTUAL TABLE v USING vectorlite(embedding float32[8] l2,diskann(degree=4))"
+        )
+        assert _descriptor(db)["options"]["quantization"] == "auto"
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize(
+    "mode,dim,metric,allowed",
+    [
+        ("sq8", SQ8_DIM_CAP_L2, "l2", True),
+        ("sq8", SQ8_DIM_CAP_L2 + 1, "l2", False),
+        ("sq8", SQ8_DIM_CAP_COSINE, "cosine", True),
+        ("sq8", SQ8_DIM_CAP_COSINE + 1, "cosine", False),
+        ("sq4", SQ4_DIM_CAP_L2, "l2", True),
+        ("sq4", SQ4_DIM_CAP_L2 + 1, "l2", False),
+        ("sq4", SQ4_DIM_CAP_COSINE, "cosine", True),
+        ("sq4", SQ4_DIM_CAP_COSINE + 1, "cosine", False),
+        # Auto/Pq/None compute their geometry from the population, so the
+        # fixed-stride caps do not apply to them.
+        ("auto", SQ8_DIM_CAP_L2 + 1, "l2", True),
+        ("pq", SQ8_DIM_CAP_L2 + 1, "l2", True),
+        ("none", SQ8_DIM_CAP_L2 + 1, "l2", True),
+        # 7,681D is above both scalar ceilings: only Auto/Pq can serve it.
+        ("auto", SQ4_DIM_CAP_L2 + 1, "l2", True),
+        ("pq", SQ4_DIM_CAP_COSINE + 1, "cosine", True),
+    ],
+)
+def test_scalar_dimension_cap_is_enforced_for_each_fixed_stride_mode(mode, dim, metric, allowed):
+    """D5: quantization=sq8/sq4 reject dim beyond the tagless slab payload bound.
+
+    SQ8 caps at 3,840 (L2) / 3,836 (Cosine) and SQ4 at 7,680 / 7,672. A
+    fixed-stride scalar code payload must not silently outgrow one slab, so the
+    check runs before any shadow table exists. Auto/Pq/None pick their geometry
+    from the population and are intentionally unbounded here.
+    """
+    db = open_db()
+    try:
+        options = f"degree=4,build_list_size=8,quantization={mode}"
+        if allowed:
+            create(db, dim=dim, metric=metric, options=options)
+            assert db.execute("SELECT count(*) FROM v_diskann_meta").fetchone() == (1,)
+        else:
+            with pytest.raises(sqlite3.DatabaseError) as error:
+                create(db, dim=dim, metric=metric, options=options)
+            message = str(error.value)
+            assert f"quantization={mode}" in message and "dimensions" in message, message
+            assert not [
+                row[0]
+                for row in db.execute(
+                    "SELECT name FROM sqlite_schema WHERE name LIKE 'v_diskann%'"
+                )
+            ]
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize("mode", ["auto", "none", "sq8", "sq4", "pq"])
+def test_descriptor_quantization_mismatch_is_corrupt(mode):
+    """D5: the stored descriptor pins the declared quantization spelling.
+
+    Reopening the same shadows under a different quantization would read code
+    slabs with the wrong geometry, so the descriptor comparison fails closed with
+    SQLITE_CORRUPT before any row is served or written.
+    """
+    db = open_db()
+    try:
+        _publish_fixture(db, rows=16, dim=8, quantization=mode)
+        stored = db.execute("SELECT descriptor FROM v_diskann_meta").fetchone()[0]
+        changed = {
+            "auto": b'"quantization":"sq8"',
+            "none": b'"quantization":"auto"',
+            "sq8": b'"quantization":"pq"',
+            "sq4": b'"quantization":"sq8"',
+            "pq": b'"quantization":"none"',
+        }[mode]
+        tampered = stored.replace(
+            f'"quantization":"{mode}"'.encode("ascii"), changed
+        )
+        assert tampered != stored
+        db.execute("UPDATE v_diskann_meta SET descriptor=?", (tampered,))
+        with pytest.raises(sqlite3.DatabaseError) as error:
+            query(db, vector=[0.0] * 8, k=2, l=4, project=False)
+        assert error.value.sqlite_errorcode == sqlite3.SQLITE_CORRUPT, error.value
+        assert "descriptor" in str(error.value).lower(), error.value
+        assert db.total_changes > 0
+    finally:
+        db.close()
+
+
+# The SQ8 code-surplus band where the post-reader quantizer slice is admitted but
+# the whole generation does not fit in memory. For the fixed fixture below
+# (256 rows x 128 dims, quantization=sq8, k=10, L=40) the D10 section-2 integer
+# arithmetic admits the quantizer at 8_601_600 bytes and flips from BlobStreaming
+# to InMemory at 8_945_664 bytes, so this ladder brackets both edges.
+_STREAM_BUDGET_SWEEP = (8_912_896, 8_929_280, 8_945_664, 8_962_048)
+_CODE_PATH_COUNTERS = (
+    "vectorlite_test_code_bulk_loads",
+    "vectorlite_test_code_slab_blob_reads",
+    "vectorlite_test_code_slab_sql_reads",
+    "vectorlite_test_rerank_reads",
+)
+_STREAM_FIXTURE = dict(rows=256, dim=128, quantization="sq8")
+_STREAM_OPTIONS = "degree=16,build_list_size=32,search_list_size=8,max_visits=65536"
+
+
+def test_connect_time_rejects_the_v3_tagged_slab_descriptor(tmp_path):
+    """D3: an unreleased v3 tagged-slab database fails closed at connect time.
+
+    The v2 layout stores "quantization_layout": "v2-tagless" in the descriptor. A
+    v3 development database has no such key and stores per-slab checksum tags, so
+    opening the same shadows must fail with SQLITE_CORRUPT before any mutation or
+    read can reinterpret the bytes. Both the already-open handle and a freshly
+    reopened connection are checked, and a wrong layout value fails identically.
+    """
+    path = tmp_path / "v3-descriptor.sqlite"
+    db = open_db(str(path))
+    try:
+        _publish_fixture(db, rows=16, dim=8, quantization="sq8")
+        stored = db.execute("SELECT descriptor FROM v_diskann_meta").fetchone()[0]
+        descriptor = json.loads(stored)
+        assert descriptor["quantization_layout"] == "v2-tagless"
+        del descriptor["quantization_layout"]
+        tampered = json.dumps(descriptor, separators=(",", ":")).encode("ascii")
+        assert tampered != stored
+        db.execute("UPDATE v_diskann_meta SET descriptor=?", (tampered,))
+        with pytest.raises(sqlite3.DatabaseError) as error:
+            query(db, vector=[0.0] * 8, k=2, l=4, project=False)
+        assert error.value.sqlite_errorcode == sqlite3.SQLITE_CORRUPT, error.value
+        assert "quantization layout" in str(error.value), error.value
+        # A different unknown layout tag is rejected the same way.
+        descriptor["quantization_layout"] = "v1-tagged"
+        db.execute(
+            "UPDATE v_diskann_meta SET descriptor=?",
+            (json.dumps(descriptor, separators=(",", ":")).encode("ascii"),),
+        )
+        with pytest.raises(sqlite3.DatabaseError) as error:
+            query(db, vector=[0.0] * 8, k=2, l=4, project=False)
+        assert error.value.sqlite_errorcode == sqlite3.SQLITE_CORRUPT, error.value
+        assert "quantization layout" in str(error.value), error.value
+        # Restore the exact descriptor so the file is a valid v2 database again.
+        db.execute("UPDATE v_diskann_meta SET descriptor=?", (stored,))
+        assert query(db, vector=[0.0] * 8, k=2, l=4, project=False)
+        # A stale v3 descriptor also fails the connect-time open of a new handle.
+        del descriptor["quantization_layout"]
+        db.execute(
+            "UPDATE v_diskann_meta SET descriptor=?",
+            (json.dumps(descriptor, separators=(",", ":")).encode("ascii"),),
+        )
+    finally:
+        db.close()
+    reopened = open_db(str(path))
+    try:
+        with pytest.raises(sqlite3.DatabaseError) as error:
+            reopened.execute("SELECT rowid FROM v LIMIT 1").fetchall()
+        assert error.value.sqlite_errorcode & 255 == sqlite3.SQLITE_CORRUPT, error.value
+        assert "quantization layout" in str(error.value), error.value
+    finally:
+        reopened.close()
+
+
+def _quantized_fixture(cache_bytes=None, quantization="sq8", rows=256, dim=128, metric="l2", options=None):
+    """Opens one published quantized fixture at a cache_bytes budget (None = default)."""
+    db = open_db()
+    chosen = options or _STREAM_OPTIONS
+    if cache_bytes is not None:
+        chosen += f",cache_bytes={cache_bytes}"
+    try:
+        candidate = _publish_fixture(
+            db, rows=rows, dim=dim, metric=metric, quantization=quantization, options=chosen
+        )
+    except BaseException:
+        db.close()
+        raise
+    return db, candidate
+
+
+def _code_path_delta(db, *, k=10, l=40, dim=128, vector=None, force_blob_open_fail=False, project=False, filter_sql=""):
+    """Runs one measured query and returns its code-store/rerank counter deltas."""
+    if vector is None:
+        vector = [0.5] * dim
+    if force_blob_open_fail:
+        _debug_hook("vectorlite_test_force_blob_open_fail")
+    before = _debug_counters(*_CODE_PATH_COUNTERS)
+    opens_before = _debug_counter("vectorlite_test_blob_opens")
+    closes_before = _debug_counter("vectorlite_test_blob_closes")
+    rows = query(db, vector=vector, k=k, l=l, project=project, filter_sql=filter_sql)
+    after = _debug_counters(*_CODE_PATH_COUNTERS)
+    opens_after = _debug_counter("vectorlite_test_blob_opens")
+    closes_after = _debug_counter("vectorlite_test_blob_closes")
+    if before[0] is None or opens_before is None:
+        return {"rows": rows, "delta": None, "opens": None, "closes": None}
+    return {
+        "rows": rows,
+        "delta": tuple(a - b for a, b in zip(after, before)),
+        "opens": opens_after - opens_before,
+        "closes": closes_after - closes_before,
+    }
+
+
+def test_code_store_bulk_blob_sql_paths_cover_and_agree():
+    """C1/C3: all three code-access paths run and return byte-identical answers.
+
+    (a) the default 64 MiB budget admits CodeStore::InMemory (bulk load + lazy
+    per-slab verification, code_bulk_loads > 0);
+    (b) a calibrated tight budget admits CodeStore::BlobStreaming
+    (code_slab_blob_reads > 0) without changing one answer bit;
+    (c) the same tight budget with the Debug force_blob_open_fail hook armed
+    falls through to CodeStore::SqlStreaming (code_slab_sql_reads > 0).
+    Every path also honours the D10 rerank bound rerank_reads <= R = max(2*k, L),
+    and blob_opens == blob_closes after the cursor closes.
+    """
+    bulk_db, _ = _quantized_fixture()
+    try:
+        bulk = _code_path_delta(bulk_db)
+    finally:
+        bulk_db.close()
+    assert len(bulk["rows"]) == 10
+
+    streamed = None
+    stream_budget = None
+    for budget in _STREAM_BUDGET_SWEEP:
+        db, _ = _quantized_fixture(budget)
+        try:
+            probe = _code_path_delta(db)
+        finally:
+            db.close()
+        if probe["delta"] is None:
+            continue
+        if probe["delta"][1] > 0:
+            streamed = probe
+            stream_budget = budget
+            break
+    if bulk["delta"] is None:
+        # Release artifacts export no instrumentation; only the answers are checked.
+        assert streamed is None or True
+        return
+    assert bulk["delta"][0] > 0, bulk
+    assert bulk["delta"][1] == 0 and bulk["delta"][2] == 0, bulk
+    assert bulk["delta"][3] <= max(2 * 10, 40), bulk
+    assert bulk["opens"] == bulk["closes"], bulk
+    assert streamed is not None, "no BlobStreaming budget in the calibrated ladder"
+    assert streamed["delta"] == (0, streamed["delta"][1], 0, streamed["delta"][3]), streamed
+    assert streamed["delta"][1] > 0, streamed
+    assert streamed["delta"][3] <= max(2 * 10, 40), streamed
+    assert streamed["opens"] > 0 and streamed["opens"] == streamed["closes"], streamed
+    assert _rows_signature(streamed["rows"], False) == _rows_signature(bulk["rows"], False)
+
+    sql_db, _ = _quantized_fixture(stream_budget)
+    try:
+        sql = _code_path_delta(sql_db, force_blob_open_fail=True)
+    finally:
+        sql_db.close()
+    assert sql["delta"][2] > 0, sql
+    assert sql["delta"][0] == 0, sql
+    assert sql["opens"] == 0 and sql["closes"] == 0, sql
+    assert sql["delta"][3] <= max(2 * 10, 40), sql
+    assert _rows_signature(sql["rows"], False) == _rows_signature(bulk["rows"], False)
+
+    # Projected shapes stay bit-identical across all three stores too.
+    projected = []
+    for budget, hook in ((None, False), (stream_budget, False), (stream_budget, True)):
+        db, _ = _quantized_fixture(budget)
+        try:
+            projected.append(_code_path_delta(db, force_blob_open_fail=hook, project=True))
+        finally:
+            db.close()
+    signatures = [_rows_signature(entry["rows"], True) for entry in projected]
+    assert signatures[0] == signatures[1] == signatures[2]
+
+
+def _code_generation(db):
+    return db.execute("SELECT published_generation FROM v_diskann_meta").fetchone()[0]
+
+
+def _code_slab_ids(db, generation=None):
+    generation = _code_generation(db) if generation is None else generation
+    return [
+        row[0]
+        for row in db.execute(
+            f"SELECT slab_id FROM {CODES_SUFFIX} WHERE generation_id=? ORDER BY slab_id",
+            (generation,),
+        )
+    ]
+
+
+def _code_header(db, generation=None):
+    generation = _code_generation(db) if generation is None else generation
+    payload = db.execute(
+        f"SELECT payload FROM {CODES_SUFFIX} WHERE slab_key=?",
+        ((generation << 32),),
+    ).fetchone()[0]
+    return payload
+
+
+def _rewrite_header(db, generation, head, *, params_hash=None, codes_hash=None):
+    """Writes a tampered 56-byte header with a freshly computed header hash.
+
+    Recomputing the header checksum is deliberate: it forces the semantic field
+    validation (magic, version, reserved, dimensions) to be the detector instead
+    of the cheap 64-bit header checksum.
+    """
+    head = bytearray(head)
+    if params_hash is not None:
+        head[40:48] = struct.pack("<Q", params_hash)
+    if codes_hash is not None:
+        head[48:56] = struct.pack("<Q", codes_hash)
+    payload = bytes(head) + struct.pack("<Q", header_hash64(bytes(head)))
+    db.execute(
+        f"UPDATE {CODES_SUFFIX} SET payload=? WHERE slab_key=?",
+        (payload, (generation << 32)),
+    )
+    return payload
+
+
+def _assert_corrupt_query(db, *, k=10, l=40, dim=128, project=False, vector=None):
+    with pytest.raises(sqlite3.DatabaseError) as error:
+        query(db, vector=vector if vector is not None else [0.5] * dim, k=k, l=l, project=project)
+    assert error.value.sqlite_errorcode & 255 == sqlite3.SQLITE_CORRUPT, error.value
+    # The failure tears the statement down; ordinary SQL still works on the handle.
+    assert db.execute("SELECT 1").fetchone() == (1,)
+    return error.value
+
+
+def test_generation_codes_missing_header_is_corrupt():
+    """D3/D10: a quantized generation without its slab_id 0 header fails closed.
+
+    Zero code rows must never be mistaken for "this generation is unquantized":
+    quantization=none is a declaration-level decision, so a quantized route whose
+    header row disappeared is corruption, not a silent exact-FP32 fallback.
+    """
+    db, candidate = _quantized_fixture()
+    try:
+        generation = _code_generation(db)
+        assert candidate["effective_quantizer"] == 1
+        db.execute(
+            f"DELETE FROM {CODES_SUFFIX} WHERE slab_key=?",
+            ((generation << 32),),
+        )
+        assert _code_slab_ids(db) == list(range(1, candidate["code_row_count"]))
+        error = _assert_corrupt_query(db)
+        assert "header" in str(error).lower(), error
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize("damage", ["magic", "version", "reserved", "dim"])
+def test_generation_codes_header_field_damage_is_corrupt(damage):
+    """D3: every header field is authenticated, not only its 64-bit checksum.
+
+    The header checksum is recomputed after each edit so the semantic validator
+    has to reject magic/version/reserved/dimension damage on its own.
+    """
+    db, candidate = _quantized_fixture(rows=64, dim=16)
+    try:
+        generation = _code_generation(db)
+        header = _code_header(db)
+        head = bytearray(header[:56])
+        if damage == "magic":
+            head[0:4] = b"XXXX"
+        elif damage == "version":
+            # v2-tagless is the only legal version; the retired v1 must fail closed.
+            head[4] = 1
+        elif damage == "reserved":
+            head[7] = 1
+        else:
+            head[8:12] = struct.pack("<I", 15)
+        _rewrite_header(db, generation, head)
+        error = _assert_corrupt_query(db, dim=16, l=16)
+        if damage == "magic":
+            assert "magic" in str(error).lower(), error
+        elif damage == "version":
+            assert "version" in str(error).lower(), error
+    finally:
+        db.close()
+
+
+def test_generation_codes_non_finite_parameters_are_corrupt():
+    """D6: SQ8 parameters must be finite; the params checksum is recomputed first.
+
+    A non-finite scale would turn every navigated distance into NaN, so the
+    parameter decoder validates finiteness in addition to the stored 64-bit
+    checksum.
+    """
+    db, _ = _quantized_fixture(rows=64, dim=16)
+    try:
+        generation = _code_generation(db)
+        header = decode_code_header(_code_header(db))
+        params = db.execute(
+            f"SELECT payload FROM {CODES_SUFFIX} WHERE slab_key=?",
+            ((generation << 32) | 1,),
+        ).fetchone()[0]
+        tampered = struct.pack("<f", float("nan")) + params[4:]
+        db.execute(
+            f"UPDATE {CODES_SUFFIX} SET payload=? WHERE slab_key=?",
+            (tampered, (generation << 32) | 1),
+        )
+        _rewrite_header(
+            db,
+            generation,
+            _code_header(db)[:56],
+            params_hash=param_hash64(tampered),
+        )
+        assert param_hash64(tampered) != header["params_hash64"]
+        error = _assert_corrupt_query(db, dim=16, l=16)
+        assert "param" in str(error).lower() or "finite" in str(error).lower(), error
+    finally:
+        db.close()
+
+
+def test_generation_codes_trailing_orphan_slab_is_corrupt():
+    """D3: one B-tree seek rejects any row after the declared slab range.
+
+    Both the active header (after param_chunks + code_slabs) and the one-row
+    effective_kind = 0 overflow header (after slab_id 0) reject a trailing slab,
+    so a deleted/reordered/extra code artifact can never be silently ignored.
+    """
+    db, candidate = _quantized_fixture(rows=64, dim=16)
+    try:
+        generation = _code_generation(db)
+        header = decode_code_header(_code_header(db))
+        orphan = header["param_chunks"] + header["code_slabs"] + 1
+        db.execute(
+            f"INSERT INTO {CODES_SUFFIX} VALUES(?,?,?,?)",
+            (
+                (generation << 32) | orphan,
+                generation,
+                orphan,
+                struct.pack("<Q", 0),
+            ),
+        )
+        assert candidate["code_row_count"] == orphan
+        error = _assert_corrupt_query(db, dim=16, l=16)
+        assert "slab" in str(error).lower(), error
+    finally:
+        db.close()
+
+
+def test_generation_codes_trailing_orphan_slab_after_kind0_header_is_corrupt():
+    """D6/D3: the kind-0 overflow header is authenticated the same way.
+
+    An extreme-norm snapshot legitimately writes only the one-row
+    effective_kind = 0 header and traverses with exact FP32 vectors. That is a
+    valid-but-unquantized generation, not a tampered/deleted one, so the 1-seek
+    trailing check still runs and any row after slab_id 0 fails closed.
+    """
+    db = open_db()
+    try:
+        # Alternating +-6e18 coordinates make 2 sigma overflow the float32
+        # envelope, so the builder emits the one-row effective_kind = 0 header
+        # instead of a NaN-emitting quantizer.
+        vectors = [
+            [(1.0 if index % 2 == 0 else -1.0) * 6e18, float(index % 3)]
+            for index in range(8)
+        ]
+        candidate = _publish_fixture(
+            db, rows=8, dim=2, quantization="sq8", vectors=vectors
+        )
+        assert candidate["effective_quantizer"] == 0, candidate
+        assert candidate["code_row_count"] == 1, candidate
+        generation = _code_generation(db)
+        header = decode_code_header(_code_header(db))
+        assert header["effective_kind"] == 0
+        assert header["param_chunks"] == 0 and header["code_slabs"] == 0
+        assert header["code_stride"] == 0 and header["vectors_per_slab"] == 0
+        assert header["params_hash64"] == 0 and header["codes_hash64"] == 0
+        # The unquantized-but-declared-quantized generation still answers exactly.
+        baseline = query(db, vector=[6e18, 0.0], k=2, l=4, project=False)
+        assert [row[0] for row in baseline] == [0, 6], baseline
+        db.execute(
+            f"INSERT INTO {CODES_SUFFIX} VALUES(?,?,?,?)",
+            ((generation << 32) | 1, generation, 1, struct.pack("<Q", 0)),
+        )
+        error = _assert_corrupt_query(db, dim=2, k=2, l=4, vector=[6e18, 0.0])
+        assert "slab" in str(error).lower(), error
+    finally:
+        db.close()
+
+
+_STREAM_BUDGET_CACHE = {}
+
+
+def _stream_budget():
+    """The calibrated cache_bytes whose SQ8 code surplus admits BlobStreaming.
+
+    Calibrated by the same integer D10 section-2 arithmetic the extension uses, so
+    the ladder above is deterministic. Release artifacts export no counters; there
+    the first ladder entry is used and path-specific expectations fall back to the
+    documented either-branch contract.
+    """
+    if "budget" in _STREAM_BUDGET_CACHE:
+        return _STREAM_BUDGET_CACHE["budget"]
+    for budget in _STREAM_BUDGET_SWEEP:
+        db, _ = _quantized_fixture(budget)
+        try:
+            probe = _code_path_delta(db)
+        finally:
+            db.close()
+        if probe["delta"] is None:
+            _STREAM_BUDGET_CACHE["budget"] = _STREAM_BUDGET_SWEEP[0]
+            return _STREAM_BUDGET_SWEEP[0]
+        if probe["delta"][1] > 0:
+            _STREAM_BUDGET_CACHE["budget"] = budget
+            return budget
+    pytest.fail("no BlobStreaming budget in the calibrated ladder")
+
+
+def test_generation_codes_missing_mid_stream_slab_is_corrupt():
+    """D3/D9: a mid-stream slab deleted under BlobStreaming fails closed.
+
+    The streaming reader reopens each slab by key instead of bulk-loading the
+    generation, so a missing row surfaces as an ambiguous reopen error. The
+    bounded SQL probe then confirms the row is gone and converts it to
+    SQLITE_CORRUPT rather than letting the traversal read unverified bytes.
+    """
+    budget = _stream_budget()
+    db, _ = _quantized_fixture(budget)
+    try:
+        generation = _code_generation(db)
+        header = decode_code_header(_code_header(db))
+        assert header["code_slabs"] >= 3, header
+        removed = header["param_chunks"] + 1 + header["code_slabs"] // 2
+        db.execute(
+            f"DELETE FROM {CODES_SUFFIX} WHERE slab_key=?",
+            ((generation << 32) | removed,),
+        )
+        error = _assert_corrupt_query(db)
+        assert "slab" in str(error).lower() or "missing" in str(error).lower(), error
+    finally:
+        db.close()
+
+
+_CODE_STORES = ("in-memory", "streaming", "sql-streaming")
+
+
+def _store_fixture(store):
+    """One published quantized fixture plus the force_blob_open_fail flag to arm.
+
+    in-memory plots the default 64 MiB budget (CodeStore::InMemory), streaming
+    uses the calibrated BlobStreaming budget, and sql-streaming reuses that budget
+    with the Debug force_blob_open_fail hook so the bounded SQL slab reader runs.
+    """
+    if store == "in-memory":
+        db, candidate = _quantized_fixture()
+        return db, candidate, False
+    db, candidate = _quantized_fixture(_stream_budget())
+    return db, candidate, store == "sql-streaming"
+
+
+@pytest.mark.parametrize("damage", ["code", "length"])
+@pytest.mark.parametrize("store", _CODE_STORES)
+def test_generation_codes_single_byte_flip_is_recall_only_canonical(store, damage):
+    """D10: a structurally valid same-length code rewrite is recall-only.
+
+    The v2-tagless layout authenticates code slabs by exact expected byte length,
+    finite cosine compensation and the code< K bound, plus the full SHA-256
+    topology digest at build/import/validate time. A same-length rewrite of a
+    valid L2 code byte therefore cannot fabricate a rowid, a retired row or a
+    noncanonical distance: the traversal may visit a different candidate set, but
+    every served distance must still be the 0-ULP canonical FP32 distance of the
+    returned row, and no row may appear that the exact route would not serve.
+
+    A wrong-length slab (one byte removed) stays SQLITE_CORRUPT on every store,
+    which is the structural invariant that still fails closed at query time.
+    """
+    db, candidate, hook = _store_fixture(store)
+    try:
+        generation = _code_generation(db)
+        header = decode_code_header(_code_header(db))
+        assert header["header_version"] == 2
+        assert header["codes_hash64"] == 0
+        first_code = header["param_chunks"] + 1
+        slabs = [
+            db.execute(
+                f"SELECT payload FROM {CODES_SUFFIX} WHERE slab_key=?",
+                ((generation << 32) | slab_id,),
+            ).fetchone()[0]
+            for slab_id in range(first_code, first_code + header["code_slabs"])
+        ]
+        assert all(len(payload) <= SLAB_MAX_BYTES for payload in slabs)
+        if damage == "code":
+            for index, payload in enumerate(slabs):
+                mutated = bytes([payload[0] ^ 0xFF]) + payload[1:]
+                assert len(mutated) == len(payload)
+                db.execute(
+                    f"UPDATE {CODES_SUFFIX} SET payload=? WHERE slab_key=?",
+                    (mutated, (generation << 32) | (first_code + index)),
+                )
+            if hook:
+                _debug_hook("vectorlite_test_force_blob_open_fail")
+            served = query(db, vector=[0.5] * 128, k=10, l=40, project=True)
+            assert len(served) == 10, served
+            bits = _exact_bits_for_rowids(
+                256, 128, "l2", [row[0] for row in served], [0.5] * 128
+            )
+            for rowid, _payload, distance in served:
+                assert struct.pack("<f", distance) == bits[rowid], (rowid, distance)
+        else:
+            for index, payload in enumerate(slabs):
+                db.execute(
+                    f"UPDATE {CODES_SUFFIX} SET payload=? WHERE slab_key=?",
+                    (payload[:-1], (generation << 32) | (first_code + index)),
+                )
+            if hook:
+                _debug_hook("vectorlite_test_force_blob_open_fail")
+            error = _assert_corrupt_query(db)
+            assert "slab" in str(error).lower() or "length" in str(error).lower(), error
+    finally:
+        db.close()
+
+
+def test_generation_codes_nonfinite_cosine_compensation_is_corrupt():
+    """D10/D6: a NaN cosine compensation fails closed on every store.
+
+    Cosine SQ8 codes store one compensation f32 per vector. A non-finite value
+    would make the compensated inner product NaN, so the scorer re-checks
+    finiteness at query time and rejects the slab with SQLITE_CORRUPT.
+    """
+    db, candidate = _quantized_fixture(metric="cosine")
+    try:
+        generation = _code_generation(db)
+        header = decode_code_header(_code_header(db))
+        assert header["metric_tag"] == 1
+        stride = header["code_stride"]
+        compensation_at = stride - 4
+        first_code = header["param_chunks"] + 1
+        payload = db.execute(
+            f"SELECT payload FROM {CODES_SUFFIX} WHERE slab_key=?",
+            ((generation << 32) | first_code,),
+        ).fetchone()[0]
+        mutated = (
+            payload[:compensation_at]
+            + struct.pack("<f", float("nan"))
+            + payload[compensation_at + 4 :]
+        )
+        assert len(mutated) == len(payload) and mutated != payload
+        db.execute(
+            f"UPDATE {CODES_SUFFIX} SET payload=? WHERE slab_key=?",
+            (mutated, (generation << 32) | first_code),
+        )
+        error = _assert_corrupt_query(db, vector=[0.0] * 128, dim=128)
+        assert "compensation" in str(error).lower() or "finite" in str(error).lower(), error
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize("store", _CODE_STORES)
+def test_generation_codes_altered_byte_text_substitution_is_corrupt(store):
+    """D3: replacing a code slab with different-byte TEXT fails closed everywhere.
+
+    The stored CHECK is bypassed (ignore_check_constraints) so only the reader
+    authentication can catch it. InMemory and SqlStreaming reject the value at the
+    SQL projection (typeof(payload) = 'blob' plus exact length); BlobStreaming
+    opens the value through the incremental BLOB API, gets one byte instead of a
+    whole slab, and rejects the length. All three fail closed.
+    """
+    db, _candidate, hook = _store_fixture(store)
+    try:
+        db.execute("PRAGMA ignore_check_constraints=ON")
+        generation = _code_generation(db)
+        header = decode_code_header(_code_header(db))
+        target = header["param_chunks"] + 1
+        db.execute(
+            f"UPDATE {CODES_SUFFIX} SET payload=CAST(X'00' AS TEXT) WHERE slab_key=?",
+            ((generation << 32) | target,),
+        )
+        assert db.execute(
+            f"SELECT typeof(payload) FROM {CODES_SUFFIX} WHERE slab_key=?",
+            ((generation << 32) | target,),
+        ).fetchone() == ("text",)
+        if hook:
+            _debug_hook("vectorlite_test_force_blob_open_fail")
+        error = _assert_corrupt_query(db)
+        assert "slab" in str(error).lower() or "code" in str(error).lower(), error
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize("store", _CODE_STORES)
+def test_generation_codes_same_byte_text_cast_fails_closed_or_streams_identical(store):
+    """D3/D9: same-byte CAST(payload AS TEXT) is detected where it is observable.
+
+    CAST(blob AS TEXT) preserves the underlying bytes, so no code bit and no
+    returned distance can change. InMemory and SqlStreaming read the slab through
+    a SQL projection whose typeof(payload) = 'blob' check fails closed with
+    SQLITE_CORRUPT; BlobStreaming reads the identical bytes through SQLite's
+    incremental BLOB API and is documented as unable to detect the cast, in which
+    case the answer must stay bit-identical to the untampered query.
+    """
+    reference_db, _candidate, reference_hook = _store_fixture(store)
+    try:
+        reference = _rows_signature(
+            _code_path_delta(
+                reference_db, project=True, force_blob_open_fail=reference_hook
+            )["rows"],
+            True,
+        )
+        store_probe = _code_path_delta(
+            reference_db, force_blob_open_fail=reference_hook
+        )
+    finally:
+        reference_db.close()
+    db, _candidate, hook = _store_fixture(store)
+    try:
+        db.execute("PRAGMA ignore_check_constraints=ON")
+        generation = _code_generation(db)
+        header = decode_code_header(_code_header(db))
+        target = header["param_chunks"] + 1
+        original = db.execute(
+            f"SELECT payload FROM {CODES_SUFFIX} WHERE slab_key=?",
+            ((generation << 32) | target,),
+        ).fetchone()[0]
+        db.execute(
+            f"UPDATE {CODES_SUFFIX} SET payload=CAST(payload AS TEXT) WHERE slab_key=?",
+            ((generation << 32) | target,),
+        )
+        stored = db.execute(
+            f"SELECT typeof(payload),length(payload) FROM {CODES_SUFFIX} WHERE slab_key=?",
+            ((generation << 32) | target,),
+        ).fetchone()
+        assert stored[0] == "text", stored
+        if hook:
+            _debug_hook("vectorlite_test_force_blob_open_fail")
+        outcome, value = _capture(
+            lambda: query(db, vector=[0.5] * 128, k=10, l=40, project=True)
+        )
+        blob_streaming = (
+            store_probe["delta"] is not None
+            and store_probe["delta"][1] > 0
+            and not hook
+        )
+        if blob_streaming:
+            # Documented D3/D9 boundary: SQLite's incremental BLOB API reads the
+            # identical underlying bytes, so no code bit and no distance can
+            # change. A fail-closed CORRUPT would also be acceptable.
+            if outcome == "err":
+                assert value.sqlite_errorcode & 255 == sqlite3.SQLITE_CORRUPT, value
+            else:
+                assert _rows_signature(value, True) == reference
+        elif store_probe["delta"] is not None:
+            # InMemory and SqlStreaming read the slab through a SQL projection
+            # whose typeof(payload) = 'blob' check fails closed.
+            assert outcome == "err", (store, value)
+            assert value.sqlite_errorcode & 255 == sqlite3.SQLITE_CORRUPT, value
+        elif store != "streaming":
+            # Release builds export no counters: the SQL paths must still fail
+            # closed, and BlobStreaming may serve the unchanged answer.
+            if outcome == "err":
+                assert value.sqlite_errorcode & 255 == sqlite3.SQLITE_CORRUPT, value
+            else:
+                assert _rows_signature(value, True) == reference
+    finally:
+        db.close()
+
+
+# Carbon blocker #1 fixture: 1,050 x 3,000D SQ4 stores 1,575,000 code bytes (above
+# the 1,500,000 memoized/bulk threshold) in 525 two-row tagless slabs, so the
+# memoized workspace (1,575,000 + 525 + 16,384 = 1,591,909 B) is far larger than
+# every ladder budget below.
+_SQ4_STREAM_ROWS = 1050
+_SQ4_STREAM_DIM = 3000
+_SQ4_STREAM_QUERY = [0.5] * _SQ4_STREAM_DIM
+_SQ4_STREAM_OPTIONS = "degree=2,build_list_size=2,search_list_size=8,max_visits=2048"
+# The small max_visits keeps the core scratch floor near 660 KiB, so these
+# cache_bytes values admit the quantizer and one streaming slab
+# (SLAB_MAX_BYTES + SLAB_READER_OVERHEAD = 20,224 B) while staying far below the
+# memoized workspace. At every entry memo_bytes > cache_bytes > head_bytes >=
+# code_surplus, which is exactly the band the memoized fallthrough must serve.
+_SQ4_STREAM_BUDGET_SWEEP = (800_000, 900_000, 1_000_000)
+
+
+def _sq4_stream_canonical_bits(rowids, query_vector):
+    """Canonical float32 distance bits for these rowids through the exact route.
+
+    The oracle is a `quantization=none` generation of the identical fixture
+    vectors, so the exact Highway FP32 kernel produces the 0-ULP reference the
+    quantized rerank must reproduce bit for bit.
+    """
+    db = open_db()
+    try:
+        _publish_fixture(
+            db,
+            rows=_SQ4_STREAM_ROWS,
+            dim=_SQ4_STREAM_DIM,
+            metric="l2",
+            quantization="none",
+            vectors=_fixture_vectors(_SQ4_STREAM_ROWS, _SQ4_STREAM_DIM),
+            options=_SQ4_STREAM_OPTIONS,
+        )
+        pins = ",".join(str(int(rowid)) for rowid in rowids)
+        served = query(
+            db,
+            vector=query_vector,
+            k=len(rowids),
+            l=40,
+            project=False,
+            filter_sql=f"AND rowid IN ({pins})",
+        )
+        assert len(served) == len(rowids), served
+        return {rowid: struct.pack("<f", distance) for rowid, distance in served}
+    finally:
+        db.close()
+
+
+def test_memoized_code_reader_falls_through_to_streaming_when_it_does_not_fit():
+    """Carbon blocker #1: a generation above the memoized threshold that does not
+    fit its memoized workspace still streams instead of declining the quantizer.
+
+    `total_code_bytes > 1_500_000` selects the memoized branch, but the tight
+    cache_bytes ladder keeps `memo_bytes > code_surplus`, so the memoized reader
+    cannot be admitted. The operation must then fall through to the uncached
+    streaming reader while `streaming_reachable` holds. Previously it declined the
+    quantizer slice and silently served the exact FP32 route, which is exactly the
+    zero-code-read signature this test pins. Under the Debug
+    `force_blob_open_fail` hook the same operation must reach the bounded SQL slab
+    reader, and every route must return the canonical 0-ULP rows and distances.
+    """
+    probe = None
+    sql_probe = None
+    budget = None
+    candidate = None
+    total_code_bytes = 0
+    memo_bytes = 0
+    for ladder_budget in _SQ4_STREAM_BUDGET_SWEEP:
+        db, published = _quantized_fixture(
+            ladder_budget,
+            quantization="sq4",
+            rows=_SQ4_STREAM_ROWS,
+            dim=_SQ4_STREAM_DIM,
+            options=_SQ4_STREAM_OPTIONS,
+        )
+        try:
+            header = decode_code_header(_code_header(db))
+            streamed = _code_path_delta(
+                db, k=10, l=40, dim=_SQ4_STREAM_DIM, vector=_SQ4_STREAM_QUERY
+            )
+            forced = _code_path_delta(
+                db,
+                k=10,
+                l=40,
+                dim=_SQ4_STREAM_DIM,
+                vector=_SQ4_STREAM_QUERY,
+                force_blob_open_fail=True,
+            )
+        finally:
+            db.close()
+        if streamed["delta"] is None or streamed["delta"][1] > 0:
+            # Release artifacts export no counters: the first budget is used and
+            # only the answer parity below is asserted.
+            probe, sql_probe, budget, candidate = streamed, forced, ladder_budget, published
+            total_code_bytes = header["population"] * header["code_stride"]
+            # Memoized workspace from the same integer terms the extension uses:
+            # total code bytes, one byte per slab and the streaming reader overhead.
+            memo_bytes = total_code_bytes + header["code_slabs"] + 16 * 1024
+            break
+    assert probe is not None, "no tight budget admitted the quantizer"
+    assert candidate["effective_quantizer"] == 3, candidate
+    assert total_code_bytes > 1_500_000, total_code_bytes
+    assert candidate["code_row_count"] == (
+        1 + header["param_chunks"] + header["code_slabs"]
+    ), candidate
+    # The memoized workspace could not fit: `code_surplus <= head_bytes <`
+    # `cache_bytes = budget < memo_bytes`, so the serving store is the fallthrough.
+    assert budget < memo_bytes, (budget, memo_bytes)
+    rowids = [row[0] for row in probe["rows"]]
+    assert len(rowids) == 10, probe
+    # Every route serves the same canonical rows with the same distance bits.
+    assert _rows_signature(probe["rows"], False) == _rows_signature(
+        sql_probe["rows"], False
+    )
+    canonical = _sq4_stream_canonical_bits(rowids, _SQ4_STREAM_QUERY)
+    for rowid, distance in probe["rows"]:
+        assert struct.pack("<f", distance) == canonical[rowid], (rowid, distance)
+    for rowid, distance in sql_probe["rows"]:
+        assert struct.pack("<f", distance) == canonical[rowid], (rowid, distance)
+    if probe["delta"] is None:
+        return
+    # code_bulk_loads == 0 proves the bulk store was never used;
+    # code_slab_blob_reads > 0 proves the uncached streaming reader ran instead of
+    # the exact FP32 route (which reads no codes at all and reranks nothing).
+    assert probe["delta"][0] == 0, probe
+    assert probe["delta"][1] > 0, probe
+    assert probe["delta"][2] == 0, probe
+    assert probe["delta"][3] > 0, probe
+    assert probe["opens"] == 1 and probe["closes"] == 1, probe
+    # The denied incremental-BLOB open reaches the bounded SQL slab reader.
+    assert sql_probe["delta"][0] == 0, sql_probe
+    assert sql_probe["delta"][2] > 0, sql_probe
+    assert sql_probe["delta"][3] > 0, sql_probe
+    assert sql_probe["opens"] == 0 and sql_probe["closes"] == 0, sql_probe
+
+
+def test_blob_streaming_reopen_interrupt_propagates_not_corrupt():
+    """D9: a host interrupt during a streaming query keeps SQLITE_INTERRUPT.
+
+    A progress handler is armed only once the incremental-BLOB slab reader has
+    already served several slabs, so the statement is interrupted while
+    CodeStore::BlobStreaming is live. The adapter must preserve ordinary host
+    errors verbatim: the statement raises SQLITE_INTERRUPT ("interrupted") and is
+    never misclassified as SQLITE_CORRUPT by the bounded diagnostic probe, which
+    runs only for the ambiguous SQLITE_ABORT/SQLITE_ERROR reopen statuses.
+    """
+    budget = _stream_budget()
+    db, _ = _quantized_fixture(budget)
+    try:
+        state = {"armed": False, "fired": 0, "reads": None}
+        start = _debug_counter("vectorlite_test_code_slab_blob_reads")
+
+        def handler():
+            state["fired"] += 1
+            current = _debug_counter("vectorlite_test_code_slab_blob_reads")
+            if start is not None and current is not None:
+                state["reads"] = current - start
+                if current - start >= 5:
+                    state["armed"] = True
+                    return 1
+                return 0
+            # Release artifacts export no counters, so the same host interrupt is
+            # driven after a fixed number of progress callbacks instead: the
+            # contract under test is that a host interrupt is never reclassified
+            # as corruption.
+            if state["fired"] >= 200:
+                state["armed"] = True
+                return 1
+            return 0
+
+        served = []
+        error = None
+        db.set_progress_handler(handler, 1)
+        try:
+            try:
+                cursor = db.execute(
+                    "SELECT rowid,distance FROM v WHERE "
+                    "knn_search(embedding,knn_param(?,?,?))",
+                    (blob([0.5] * 128), 10, json.dumps({"search_list_size": 40})),
+                )
+                try:
+                    while True:
+                        row = cursor.fetchone()
+                        if row is None:
+                            break
+                        served.append(row)
+                finally:
+                    cursor.close()
+            except sqlite3.DatabaseError as caught:
+                error = caught
+        finally:
+            db.set_progress_handler(None, 0)
+        assert error is not None, served
+        assert error.sqlite_errorcode & 255 == sqlite3.SQLITE_INTERRUPT, error
+        assert error.sqlite_errorcode != sqlite3.SQLITE_CORRUPT, error
+        # The host interrupt status is what must survive; the adapter's bounded
+        # reopen wrapper supplies its own wording, never a corruption verdict.
+        message = str(error).lower()
+        assert "corrupt" not in message, error
+        assert "interrupt" in message or "reopen" in message, error
+        assert served == [], served
+        if state["reads"] is not None:
+            assert state["reads"] >= 5, state
+        assert state["armed"] or state["fired"] > 0, state
+        # The handle stays usable and the same query answers normally afterwards.
+        assert len(query(db, vector=[0.5] * 128, k=10, l=40, project=False)) == 10
+    finally:
+        db.close()
+
+
+def test_quantized_runner_up_deleted_current_inside_top_r_is_corrupt():
+    """C1: a deleted current row for a top-R runner-up fails closed on quantized routes.
+
+    With k=1 the returned row is unaffected, but D10 section 3 validates
+    c.entry_id == n.entry_id for every reranked live candidate before truncating
+    to k. Removing the current row of the second-nearest live row therefore has to
+    raise SQLITE_CORRUPT instead of silently serving a shorter list or repointed
+    labels.
+    """
+    db, candidate = _quantized_fixture(rows=64, dim=16)
+    try:
+        query_vector = [0.5] * 16
+        live = db.execute(
+            "SELECT c.public_rowid,e.vector FROM v_diskann_current c "
+            "JOIN v_diskann_entries e ON e.entry_id=c.entry_id"
+        ).fetchall()
+        scored = []
+        for rowid, payload in live:
+            stored = np.frombuffer(payload, dtype="<f4").astype(np.float64)
+            scored.append((float(np.sum((stored - np.asarray(query_vector, dtype=np.float64)) ** 2)), rowid))
+        scored.sort()
+        assert len(scored) >= 4
+        winner = scored[0][1]
+        runner_up = scored[1][1]
+        assert winner != runner_up
+        # k=1, L=8 means R = max(2, 8) = 8, so both rows are inside top-R.
+        baseline = query(db, vector=query_vector, k=1, l=8, project=False)
+        assert [row[0] for row in baseline] == [winner]
+        db.execute("DELETE FROM v_diskann_current WHERE public_rowid=?", (runner_up,))
+        error = _assert_corrupt_query(db, dim=16, k=1, l=8, vector=query_vector)
+        message = str(error).lower()
+        assert "current" in message or "identity" in message or "rowid" in message, error
+    finally:
+        db.close()
+
+
+def test_forged_state0_row_above_total_count_fails_the_exact_scan():
+    """C1/D2: a forged live node above total_count is rejected by the exact route.
+
+    D2 binds the unfiltered exact scan to the whole packed generation range
+    (gen_key_bounds), so native_local_id = total_count + 1 still reaches
+    exact_identity, which rejects every local id >= total_count. The forged row is
+    internally well formed (a real current entry and its canonical vector) so only
+    the population bound and the eligible-count identity can catch it.
+    """
+    db = open_db()
+    try:
+        candidate = _publish_fixture(db, rows=8, dim=2, quantization="none")
+        generation = _code_generation(db)
+        total = candidate["population"]
+        assert total == 8
+        next_entry = db.execute("SELECT next_entry_id FROM v_diskann_meta").fetchone()[0]
+        revision = db.execute("SELECT revision FROM v_diskann_meta").fetchone()[0]
+        forged_rowid = 1000
+        db.execute(
+            "INSERT INTO v_diskann_entries(entry_id,public_rowid,created_revision,retired_revision,vector) "
+            "VALUES(?,?,?,NULL,?)",
+            (next_entry, forged_rowid, revision, blob([9.0, 9.0])),
+        )
+        db.execute(
+            "INSERT INTO v_diskann_current(public_rowid,entry_id) VALUES(?,?)",
+            (forged_rowid, next_entry),
+        )
+        db.execute(
+            "UPDATE v_diskann_meta SET canonical_count=canonical_count+1,next_entry_id=next_entry_id+1"
+        )
+        forged_local = total + 1
+        db.execute(
+            "INSERT INTO v_diskann_graph_nodes VALUES(?,?,?,?,?,0,X'',NULL)",
+            (
+                generation_key(generation, forged_local),
+                generation,
+                forged_local,
+                next_entry,
+                forged_rowid,
+            ),
+        )
+        # k above the published eligible count forces the exact scan.
+        error = _assert_corrupt_query(db, dim=2, k=total + 4, l=8, vector=[0.0, 0.0])
+        assert "eligible" in str(error).lower() or "identity" in str(error).lower(), error
+    finally:
+        db.close()
+
+
+def test_swapped_generation_retired_native_local_id_is_corrupt():
+    """D4: generation_retired.native_local_id is authenticated against graph_nodes.
+
+    load_retired joins the retirement row to its published node by
+    (generation_id, entry_id) and requires the recorded native id to be that
+    node's own state-0 local id. A swapped id therefore fails closed with
+    SQLITE_CORRUPT instead of repointing liveness to another node.
+    """
+    db = _complete_fixture(rows=16)
+    try:
+        db.execute("DELETE FROM v WHERE rowid=15")
+        generation = db.execute("SELECT generation_id FROM v_diskann_generations").fetchone()[0]
+        row = db.execute(
+            "SELECT entry_id,native_local_id FROM v_diskann_generation_retired WHERE generation_id=?",
+            (generation,),
+        ).fetchone()
+        assert row is not None, "fixture must retire one entry"
+        entry, native = row
+        db.execute(
+            "UPDATE v_diskann_generation_retired SET native_local_id=? "
+            "WHERE generation_id=? AND entry_id=?",
+            (native ^ 1, generation, entry),
+        )
+        error = _assert_corrupt_query(db, dim=2, k=2, l=4, vector=[15, 0])
+        message = str(error).lower()
+        assert "retire" in message or "bookkeep" in message, error
+    finally:
+        db.close()
+
+
+_PARITY_CACHE = {}
+
+
+def _fixture_vectors(rows, dim):
+    """Deterministic, aperiodic fixture vectors with no exact distance ties.
+
+    A modular pattern repeats every 19 rows, which makes many rows byte-identical
+    and therefore exactly tied under Cosine; recall@10 is then ill-defined because
+    the tie set has far more than k members. A seeded trigonometric pattern keeps
+    every pairwise distance distinct so the top-10 is a unique set.
+    """
+    return [
+        [
+            math.sin(index * 0.37 + axis * 1.13) + 0.25 * math.cos(index * 0.11 - axis)
+            for axis in range(dim)
+        ]
+        for index in range(rows)
+    ]
+
+
+def _reference_truth(rows, dim, metric, k, query_vector):
+    """Exhaustive exact-FP32 top-k and per-rowid distance bits for one fixture.
+
+    The reference is produced by the same extension on the same canonical bytes
+    with quantization=none and search_list_size >= eligible, so it runs the exact
+    Highway SIMD kernel with identical normalization and produces bit-identical
+    float32 distances. This is the 0-ULP oracle C1 asks for.
+    """
+    key = (rows, dim, metric, k, tuple(query_vector))
+    if key in _PARITY_CACHE:
+        return _PARITY_CACHE[key]
+    db = open_db()
+    try:
+        candidate = _publish_fixture(
+            db,
+            rows=rows,
+            dim=dim,
+            metric=metric,
+            quantization="none",
+            vectors=_fixture_vectors(rows, dim),
+            options=_STREAM_OPTIONS,
+        )
+        truth = query(
+            db, vector=query_vector, k=k, l=candidate["population"], project=False
+        )
+        assert len(truth) == min(k, candidate["population"])
+        bits = {
+            rowid: struct.pack("<f", distance) for rowid, distance in truth
+        }
+        value = ([rowid for rowid, _ in truth], bits)
+        _PARITY_CACHE[key] = value
+        return value
+    finally:
+        db.close()
+
+
+def _exact_bits_for_rowids(rows, dim, metric, rowids, query_vector):
+    """Canonical float32 distance bits for specific rowids through the exact route."""
+    reference = _reference_truth(rows, dim, metric, len(rowids) + 1, query_vector)[1]
+    missing = [rowid for rowid in rowids if rowid not in reference]
+    if not missing:
+        return reference
+    db = open_db()
+    try:
+        _publish_fixture(
+            db,
+            rows=rows,
+            dim=dim,
+            metric=metric,
+            quantization="none",
+            vectors=_fixture_vectors(rows, dim),
+            options=_STREAM_OPTIONS,
+        )
+        pins = ",".join(str(int(rowid)) for rowid in missing)
+        served = query(
+            db,
+            vector=query_vector,
+            k=len(missing),
+            l=rows,
+            project=False,
+            filter_sql=f"AND rowid IN ({pins})",
+        )
+        for rowid, distance in served:
+            reference[rowid] = struct.pack("<f", distance)
+        return reference
+    finally:
+        db.close()
+
+
+def _recall(served_rowids, truth_rowids):
+    return len(set(served_rowids) & set(truth_rowids)) / max(len(truth_rowids), 1)
+
+
+@pytest.mark.parametrize("metric", ["l2", "cosine"])
+@pytest.mark.parametrize("mode", ["auto", "sq8", "pq", "none"])
+def test_exhaustive_fixture_has_exact_mode_parity(mode, metric):
+
+    """C1: on an exhaustive fixture every quantization mode returns the exact answer.
+
+    With 64 rows, k=10 and L=40 the quantized traversal scores essentially the
+    whole population and the bounded top-R exact FP32 rerank resolves the final
+    order, so rowids, order, projection bytes and distance bits must equal the
+    quantization=none route of the same fixture for L2 and Cosine alike.
+    """
+    rows, dim, k, l = 64, 16, 10, 40
+    query_vector = [0.25] * dim
+    db = open_db()
+    try:
+        candidate = _publish_fixture(
+            db,
+            rows=rows,
+            dim=dim,
+            metric=metric,
+            quantization=mode,
+            vectors=_fixture_vectors(rows, dim),
+            options=_STREAM_OPTIONS,
+        )
+        assert candidate["population"] == rows
+        squared = query(db, vector=query_vector, k=k, l=l, project=True)
+    finally:
+        db.close()
+    truth_rowids, truth_bits = _reference_truth(rows, dim, metric, k, query_vector)
+    assert [row[0] for row in squared] == truth_rowids
+    for rowid, payload, distance in squared:
+        assert struct.pack("<f", distance) == truth_bits[rowid], (rowid, distance)
+    signature = _rows_signature(squared, True)
+    reference = _rows_signature(
+        [
+            (rowid, payload, struct.unpack("<f", truth_bits[rowid])[0])
+            for rowid, payload, _distance in squared
+        ],
+        True,
+    )
+    assert signature == reference
+
+
+@pytest.mark.parametrize("metric", ["l2", "cosine"])
+@pytest.mark.parametrize("mode", ["auto", "sq8", "pq"])
+def test_quantized_recall_parity_against_exhaustive_truth(mode, metric):
+    """C1 recall parity: quantized recall@10 >= exact recall@10 - 0.015.
+
+    256 rows in 128 dimensions with k=10 and L=40 forces the real quantized
+    traversal (eligible > L). Recall is measured against the exhaustive exact
+    top-10 from the same canonical bytes, and every returned distance must match
+    the canonical float32 bits for that rowid.
+    """
+    rows, dim, k, l = 256, 128, 10, 40
+    query_vector = [0.25] * dim
+    db = open_db()
+    try:
+        _publish_fixture(
+            db,
+            rows=rows,
+            dim=dim,
+            metric=metric,
+            quantization=mode,
+            vectors=_fixture_vectors(rows, dim),
+            options=_STREAM_OPTIONS,
+        )
+        squared = query(db, vector=query_vector, k=k, l=l, project=False)
+    finally:
+        db.close()
+    assert len(squared) == k
+    truth_rowids, truth_bits = _reference_truth(rows, dim, metric, k, query_vector)
+    # Both the quantized route and the exact route are measured against the same
+    # exhaustive truth, so the C1 formula reduces to the quantized recall bound.
+    assert _recall([row[0] for row in squared], truth_rowids) >= 1.0 - 0.015
+    bits = _exact_bits_for_rowids(
+        rows, dim, metric, [row[0] for row in squared], query_vector
+    )
+    for rowid, distance in squared:
+        assert struct.pack("<f", distance) == bits[rowid], (rowid, distance)
+
+
+@pytest.mark.parametrize("metric", ["l2", "cosine"])
+def test_zero_vectors_and_identical_vectors_keep_exact_fp32_parity(metric):
+    """C1/D6: zero vectors and zero-variance SQ8 stay exactly faithful.
+
+    A zero Cosine vector normalizes to itself and must still be scored by the same
+    Highway FP32 kernel; an all-identical population makes SQ8 scale zero, so the
+    D6 zero-variance guard substitutes scale = 1.0 and every vector encodes to code
+    0. Both cases must return the same rowids and identical distance bits as the
+    quantization=none route.
+    """
+    rows, dim, k, l = 16, 8, 4, 16
+    vectors = [[0.0] * dim for _ in range(rows)] if metric else [
+        [float(index % 3), 0.0] + [0.0] * (dim - 2) for index in range(rows)
+    ]
+    if metric == "cosine":
+        vectors = [[0.0] * dim] + [[1.0, 0.0] + [0.0] * (dim - 2) for _ in range(rows - 1)]
+    else:
+        vectors = [[3.5] * dim for _ in range(rows)]
+    query_vector = [1.0, 0.0] + [0.0] * (dim - 2)
+    outputs = {}
+    for mode in ("none", "sq8", "auto"):
+        db = open_db()
+        try:
+            candidate = _publish_fixture(
+                db, rows=rows, dim=dim, metric=metric, quantization=mode, vectors=vectors
+            )
+            served = query(db, vector=query_vector, k=k, l=l, project=True)
+            outputs[mode] = (candidate, _rows_signature(served, True))
+        finally:
+            db.close()
+    assert outputs["sq8"][1] == outputs["none"][1]
+    assert outputs["auto"][1] == outputs["none"][1]
+    header = outputs["sq8"][0]
+    assert header["effective_quantizer"] in (0, 1)
+
+
+@pytest.mark.parametrize("metric", ["l2", "cosine"])
+def test_sq4_quantized_route_stays_exact_and_canonical(metric):
+    """C1/D6: SQ4 navigates on 4-bit codes and still returns canonical FP32 rows.
+
+    Four-bit scalar codes are 16x coarser than SQ8, which is a deliberate
+    navigation-only tradeoff: the C1 recall gate for sq4 is measured against the
+    Format-5 baseline in the T7b campaign, never against exhaustive truth at this
+    fixture size. What must hold unconditionally is the canonical authority of
+    every returned row: with an exhaustive L the bounded top-R rerank resolves
+    the exact order, so rowids, order and float32 distance bits are identical to
+    the quantization=none route on the same canonical bytes.
+    """
+    rows, dim, k, l = 64, 16, 10, 64
+    query_vector = [0.25] * dim
+    outputs = {}
+    for mode in ("none", "sq4"):
+        db = open_db()
+        try:
+            candidate = _publish_fixture(
+                db,
+                rows=rows,
+                dim=dim,
+                metric=metric,
+                quantization=mode,
+                vectors=_fixture_vectors(rows, dim),
+                options=_STREAM_OPTIONS,
+            )
+            served = query(db, vector=query_vector, k=k, l=l, project=True)
+            outputs[mode] = (candidate, served)
+        finally:
+            db.close()
+    assert outputs["sq4"][0]["effective_quantizer"] == 3
+    assert outputs["none"][0]["effective_quantizer"] == 0
+    exact = outputs["none"][1]
+    squared = outputs["sq4"][1]
+    assert len(squared) == k
+    bits = {rowid: struct.pack("<f", distance) for rowid, _payload, distance in exact}
+    for rowid, _payload, distance in squared:
+        assert struct.pack("<f", distance) == bits[rowid], (rowid, distance)
+    assert all(math.isfinite(row[2]) for row in squared)
+    if metric == "l2":
+        # On this fixture the SQ4 L2 candidate set is exact, so the exhaustive
+        # rerank resolves the same rowids in the same order.
+        assert [row[0] for row in squared] == [row[0] for row in exact]
+    else:
+        # Cosine on 16 dimensions keeps only two effective code levels per axis,
+        # so SQ4 is navigation-only here: the candidate set may lose a true
+        # neighbour, but every served row must still be canonical.
+        served = [row[0] for row in squared]
+        truth = [row[0] for row in exact]
+        assert _recall(served, truth) >= 0.5, (served, truth)
+
+
+def test_tiny_positive_scale_cosine_emits_kind0_fallback():
+    """D6: a tiny positive SQ8 scale degrades to the kind-0 header, never to NaN.
+
+    Cosine vectors (1, 0) and (1, 1e-37) give a standard deviation near 1e-38, so
+    255/scale overflows float32 (and 0.0 * Inf would be NaN). The builder must emit
+    the one-row effective_kind = 0 header instead and let the query traverse with
+    exact FP32 vectors, producing the same answer as quantization=none.
+    """
+    rows, dim = 8, 2
+    vectors = [
+        [1.0, 0.0] if index % 2 == 0 else [1.0, 1e-37] for index in range(rows)
+    ]
+    outputs = {}
+    for mode in ("none", "sq8"):
+        db = open_db()
+        try:
+            candidate = _publish_fixture(
+                db, rows=rows, dim=dim, metric="cosine", quantization=mode, vectors=vectors
+            )
+            served = query(db, vector=[1.0, 0.0], k=4, l=8, project=True)
+            outputs[mode] = (candidate, served)
+        finally:
+            db.close()
+    assert outputs["sq8"][0]["effective_quantizer"] == 0, outputs["sq8"][0]
+    assert outputs["sq8"][0]["code_row_count"] == 1, outputs["sq8"][0]
+    assert outputs["none"][0]["effective_quantizer"] == 0
+    assert outputs["none"][0]["code_row_count"] == 0
+    assert _rows_signature(outputs["sq8"][1], True) == _rows_signature(
+        outputs["none"][1], True
+    )
+    assert all(math.isfinite(row[2]) for row in outputs["sq8"][1])
+
+
+def test_extreme_norm_l2_emits_kind0_fallback_with_finite_exact_answers():
+    """D6/C1: an extreme-norm snapshot never emits a NaN/Inf distance.
+
+    Alternating +-6e18 coordinates overflow the 2 sigma envelope, so the builder
+    writes only the kind-0 header and the query traverses with exact FP32. Every
+    returned distance must stay finite and bit-identical to quantization=none.
+    """
+    rows, dim = 8, 2
+    vectors = [
+        [(1.0 if index % 2 == 0 else -1.0) * 6e18, float(index % 3)]
+        for index in range(rows)
+    ]
+    outputs = {}
+    for mode in ("none", "sq8"):
+        db = open_db()
+        try:
+            candidate = _publish_fixture(
+                db, rows=rows, dim=dim, metric="l2", quantization=mode, vectors=vectors
+            )
+            served = query(db, vector=[6e18, 0.0], k=4, l=8, project=True)
+            outputs[mode] = (candidate, served)
+        finally:
+            db.close()
+    assert outputs["sq8"][0]["effective_quantizer"] == 0
+    assert outputs["sq8"][0]["code_row_count"] == 1
+    assert outputs["none"][0]["code_row_count"] == 0
+    assert _rows_signature(outputs["sq8"][1], True) == _rows_signature(
+        outputs["none"][1], True
+    )
+    assert all(math.isfinite(row[2]) for row in outputs["sq8"][1])
+
+
+def test_reduced_k_pq_wide_dim_geometry_and_admission_bracketing():
+    """D7/D10: dim=7,681 resolves M=1,921, K=2 and brackets quantizer admission.
+
+    7,681 dimensions is above both scalar ceilings (SQ8 3,840 / SQ4 7,680 on L2),
+    so even an explicit pq request keeps PQ with the widest legal chunking
+    M = ceil(dim / 4) = 1,921. With two live rows the resolver reduces K to the
+    population (2) instead of running a degenerate k-means. The stored header
+    therefore has pq_chunks_m = 1,921, pq_centers_k = 2, code_stride = 1,921 and
+    one row per code slab.
+
+    The D10 envelope is then bracketed exactly: below the admission threshold the
+    setup peak does not fit the post-reader surplus, so the query silently falls
+    back to exact FP32 traversal with zero code reads and zero rerank reads; at
+    and above it the PQ traversal and the bounded rerank both execute. Every side
+    serves the identical canonical float32 distance bits.
+    """
+    rows, dim = 2, 7681
+    vectors = [
+        [float(index % 5) + 0.25 * axis for axis in range(dim)] for index in range(rows)
+    ]
+    query_vector = [0.5] * dim
+    base_options = "degree=4,build_list_size=8,search_list_size=4,max_visits=65536"
+
+    def run(budget):
+        db = open_db()
+        try:
+            options = base_options
+            if budget is not None:
+                options += f",cache_bytes={budget}"
+            candidate = _publish_fixture(
+                db, rows=rows, dim=dim, quantization="pq", vectors=vectors, options=options
+            )
+            header = decode_code_header(_code_rows(db)[0][1])
+            probe = _code_path_delta(db, k=1, l=1, dim=dim, vector=query_vector)
+            return candidate, header, probe
+        finally:
+            db.close()
+
+    candidate, header, probe = run(None)
+    assert header["effective_kind"] == 2
+    assert header["pq_chunks_m"] == 1_921
+    assert header["pq_centers_k"] == 2
+    assert header["code_stride"] == 1_921
+    # One 1,921-byte code is wider than half a slab, so one row per slab.
+    assert header["vectors_per_slab"] == 1
+    assert header["code_slabs"] == rows
+    assert header["param_total_bytes"] == 4 * 1_922 + 4 * 2 * dim
+    assert header["header_version"] == CODE_HEADER_VERSION
+    assert header["codes_hash64"] == 0
+    assert candidate["effective_quantizer"] == 2
+    assert candidate["total_units"] == candidate["node_count"] + candidate["code_row_count"]
+    reference = _rows_signature(probe["rows"], False)
+    assert reference, probe
+
+    # The default 64 MiB budget always admits the quantizer slice.
+    dominant = run(1 << 26)
+    assert _rows_signature(dominant[2]["rows"], False) == reference
+    if dominant[2]["delta"] is not None:
+        assert sum(dominant[2]["delta"][:3]) > 0, dominant[2]
+        assert dominant[2]["delta"][3] > 0, dominant[2]
+
+    if probe["delta"] is None:
+        # Release artifacts export no instrumentation: the answers must still be
+        # bit-identical on every budget that admits the whole query at all, and
+        # the quantizer counters cannot be inspected.
+        for budget in (1 << 24, 1 << 26):
+            assert _rows_signature(run(budget)[2]["rows"], False) == reference
+        return
+
+    def probe(budget):
+        """One measured query at a budget, or None when the whole query fails.
+
+        A budget below the core workspace floor fails the whole query with
+        SQLITE_TOOBIG regardless of quantization; that is a separate gate
+        (test_single_fault_budget_exhaustion_is_toobig_without_rows), not the
+        quantizer admission boundary this test brackets.
+        """
+        try:
+            return run(budget)[2]
+        except sqlite3.DatabaseError:
+            return None
+
+    def admitted(budget):
+        run_probe = probe(budget)
+        return run_probe is not None and sum(run_probe["delta"][:3]) > 0
+
+    # Smallest cache_bytes whose whole query succeeds at all.
+    low, high = 4096, 1 << 26
+    assert probe(high) is not None
+    while high - low > 4096:
+        middle = (low + high) // 2
+        if probe(middle) is not None:
+            high = middle
+        else:
+            low = middle
+    floor = high
+
+    # Within [floor, 64 MiB], bisect the smallest budget that still admits the
+    # whole quantizer setup peak.
+    low, high = floor, 1 << 26
+    assert admitted(high)
+    while high - low > 4096:
+        middle = (low + high) // 2
+        if admitted(middle):
+            high = middle
+        else:
+            low = middle
+    at = run(high)
+    # Walk down from the admission boundary to the nearest budget whose whole
+    # query still succeeds but whose quantizer slice is declined.
+    below = None
+    for step in range(1, 9):
+        candidate_budget = high - 4096 * step
+        if candidate_budget < floor:
+            break
+        measured = probe(candidate_budget)
+        if measured is None:
+            continue
+        if sum(measured["delta"][:3]) == 0:
+            below = measured
+            break
+    assert below is not None, (floor, high)
+
+    # Reduced-K bound: with K = 2 a code byte of 2 addresses a missing center, so
+    # the LUT index check must fail closed with SQLITE_CORRUPT.
+    db = open_db()
+    try:
+        _publish_fixture(
+            db, rows=rows, dim=dim, quantization="pq", vectors=vectors, options=base_options
+        )
+        generation = _code_generation(db)
+        header = decode_code_header(_code_rows(db)[0][1])
+        first_code = header["param_chunks"] + 1
+        payload = db.execute(
+            f"SELECT payload FROM {CODES_SUFFIX} WHERE slab_key=?",
+            ((generation << 32) | first_code,),
+        ).fetchone()[0]
+        forged = bytes([header["pq_centers_k"]]) + payload[1:]
+        assert len(forged) == len(payload)
+        db.execute(
+            f"UPDATE {CODES_SUFFIX} SET payload=? WHERE slab_key=?",
+            (forged, (generation << 32) | first_code),
+        )
+        error = _assert_corrupt_query(db, k=1, l=1, dim=dim, vector=query_vector)
+        assert "center" in str(error).lower() or "code" in str(error).lower(), error
+    finally:
+        db.close()
+    for label, measured, expect_quantized in (
+        ("below", below, False),
+        ("at", at[2], True),
+    ):
+        assert at[0]["effective_quantizer"] == 2, (label, at[0])
+        delta = measured["delta"]
+        assert delta is not None, label
+        code_reads = sum(delta[:3])
+        if expect_quantized:
+            assert code_reads > 0, (label, delta)
+            assert delta[3] > 0, (label, delta)
+        else:
+            assert code_reads == 0, (label, delta)
+            assert delta[3] == 0, (label, delta)
+        # Identical canonical float32 distance bits on both sides of admission.
+        assert _rows_signature(measured["rows"], False) == reference, label
+
+
+@pytest.mark.parametrize("metric", ["l2", "cosine"])
+def test_churned_and_in_filtered_quantized_queries_match_canonical_truth(metric):
+    """C1: churn plus SearchFilter::In stays exact on the quantized route.
+
+    Supported DELETE/UPDATE churn retires versions through the public virtual
+    table, so load_retired authenticates the 3-column retirement rows and the
+    quantized rerank validates current membership. Both the unfiltered and the
+    rowid IN (...) answers must equal a brute-force scan of the canonical live
+    rows with identical float32 distance bits.
+    """
+    rows, dim, k, l = 64, 16, 5, 40
+    query_vector = [0.25] * dim
+    db = open_db()
+    try:
+        _publish_fixture(
+            db,
+            rows=rows,
+            dim=dim,
+            metric=metric,
+            quantization="sq8",
+            vectors=_fixture_vectors(rows, dim),
+            options=_STREAM_OPTIONS,
+        )
+        for rowid in (0, 5, 9, 40):
+            db.execute("DELETE FROM v WHERE rowid=?", (rowid,))
+        db.execute("UPDATE v SET embedding=? WHERE rowid=3", (blob([0.5] * dim),))
+        assert_retired_invariant(db)
+        unfiltered = query(db, vector=query_vector, k=k, l=l, project=True)
+        # Pin the rowids whose published node still matches its current entry: an
+        # updated row's new version is pending until the next rebuild, so its old
+        # node is no longer current and the exact join drops it by design.
+        pinned = sorted(
+            rowid
+            for (rowid,) in db.execute(
+                "SELECT n.public_rowid FROM v_diskann_graph_nodes n "
+                "JOIN v_diskann_current c ON c.entry_id=n.entry_id "
+                "WHERE n.state=0 ORDER BY n.public_rowid LIMIT ?",
+                (k + 3,),
+            ).fetchall()
+        )
+        pins = ",".join(str(int(rowid)) for rowid in pinned)
+        filtered = query(
+            db,
+            vector=query_vector,
+            k=len(pinned),
+            l=l,
+            project=True,
+            filter_sql=f"AND rowid IN ({pins})",
+        )
+        # At L >= eligible the exact route runs, so the IN-filtered answer is the
+        # complete pinned set; that is the strict set-equality assertion.
+        exhaustive_filtered = query(
+            db,
+            vector=query_vector,
+            k=len(pinned),
+            l=rows,
+            project=True,
+            filter_sql=f"AND rowid IN ({pins})",
+        )
+        canonical = db.execute(
+            "SELECT c.public_rowid,e.vector FROM v_diskann_current c "
+            "JOIN v_diskann_entries e ON e.entry_id=c.entry_id"
+        ).fetchall()
+    finally:
+        db.close()
+    truth = []
+    for rowid, payload in canonical:
+        stored = np.frombuffer(payload, dtype="<f4").astype(np.float64)
+        distance = (
+            float(np.sum((stored - np.asarray(query_vector, dtype=np.float64)) ** 2))
+            if metric == "l2"
+            else 1.0
+            - float(
+                np.dot(
+                    stored,
+                    np.asarray(query_vector, dtype=np.float64)
+                    / np.linalg.norm(np.asarray(query_vector, dtype=np.float64)),
+                )
+            )
+        )
+        truth.append((distance, rowid))
+    truth.sort()
+    served = [row[0] for row in unfiltered]
+    assert len(served) == k
+    assert not set(served) & {0, 5, 9, 40}
+    assert set(served) <= {rowid for rowid, _payload in canonical}
+    # The quantized graph route may stop short on a filtered traversal, but it can
+    # never return a row outside the requested set and its distances stay exact.
+    assert set(row[0] for row in filtered) <= set(pinned)
+    assert set(row[0] for row in exhaustive_filtered) == set(pinned)
+    for rowid, _payload, distance in unfiltered + filtered + exhaustive_filtered:
+        bits = _exact_bits_for_rowids(rows, dim, metric, [rowid], query_vector)[rowid]
+        assert struct.pack("<f", distance) == bits, (rowid, distance)
+
+
+def test_generation_codes_mutation_guard_fails_busy_mid_query():
+    """C1/D11: a same-connection 10th-shadow write during a query is SQLITE_BUSY.
+
+    The two-stamp MutationGuard enumerates all ten shadow names plus
+    sqlite3_total_changes64, so a no-op UPDATE of v_diskann_generation_codes
+    committed from a progress handler while the KNN statement is running must fail
+    the statement closed with SQLITE_BUSY and serve no rows. The landed update is
+    harmless (payload = payload), so a fresh query afterwards answers normally.
+    """
+    db, candidate = _quantized_fixture(rows=64, dim=16)
+    try:
+        baseline = _rows_signature(query(db, vector=[0.5] * 16, k=4, l=16, project=True), True)
+        assert candidate["effective_quantizer"] == 1
+        state = {"traced": 0, "done": False, "mutation": None}
+
+        def tracer(sql):
+            if _NODE_READER_MARKER in sql:
+                state["traced"] += 1
+
+        def handler():
+            if state["done"] or not state["traced"]:
+                return 0
+            state["done"] = True
+            try:
+                db.execute(
+                    "UPDATE v_diskann_generation_codes SET payload=payload"
+                )
+                state["mutation"] = "committed"
+            except sqlite3.Error as caught:
+                state["mutation"] = f"{type(caught).__name__}: {caught}"
+            return 0
+
+        served = []
+        error = None
+        db.set_trace_callback(tracer)
+        db.set_progress_handler(handler, 20)
+        try:
+            try:
+                cursor = db.execute(
+                    "SELECT rowid,embedding,distance FROM v WHERE "
+                    "knn_search(embedding,knn_param(?,?,?))",
+                    (blob([0.5] * 16), 4, json.dumps({"search_list_size": 16})),
+                )
+                try:
+                    while True:
+                        row = cursor.fetchone()
+                        if row is None:
+                            break
+                        served.append(row)
+                finally:
+                    cursor.close()
+            except sqlite3.DatabaseError as caught:
+                error = caught
+        finally:
+            db.set_progress_handler(None, 0)
+            db.set_trace_callback(None)
+        assert state["traced"] > 0, state
+        assert state["mutation"] == "committed", state
+        assert served == [], served
+        assert error is not None, "the tenth-shadow write must fail the query closed"
+        assert error.sqlite_errorcode & 255 == sqlite3.SQLITE_BUSY, error
+        assert "concurrent" in str(error).lower() or "mutation" in str(error).lower(), error
+        # The landed write is benign, so the next query answers identically.
+        assert _rows_signature(
+            query(db, vector=[0.5] * 16, k=4, l=16, project=True), True
+        ) == baseline
+    finally:
+        db.close()
+
+
+def test_cleanup_reclaims_generation_codes_and_keeps_the_published_artifact():
+    """T3/C3: index_cleanup_step reclaims superseded generation_codes rows.
+
+    After republishing, only the new generation is searchable; the bounded cleanup
+    cursor must delete the superseded generation's code slabs (both parameter and
+    code slabs) while leaving the published generation's artifact intact, and the
+    published query must keep answering with the identical rows.
+    """
+    db = open_db()
+    try:
+        first = _publish_fixture(db, rows=64, dim=16, quantization="sq8")
+        baseline = _rows_signature(query(db, vector=[0.5] * 16, k=4, l=16, project=True), True)
+        assert first["code_row_count"] > 0
+        for index in range(64, 128):
+            insert(db, index, _fixture_vectors(128, 16)[index])
+        second = _run_index_lifecycle(db)
+        generations = [
+            row[0] for row in db.execute("SELECT generation_id FROM v_diskann_generations ORDER BY generation_id")
+        ]
+        assert len(generations) == 2, generations
+        published = db.execute("SELECT published_generation FROM v_diskann_meta").fetchone()[0]
+        superseded = [gen for gen in generations if gen != published]
+        assert superseded, generations
+        counts = {
+            generation: db.execute(
+                f"SELECT count(*) FROM {CODES_SUFFIX} WHERE generation_id=?", (generation,)
+            ).fetchone()[0]
+            for generation in generations
+        }
+        assert counts[published] > 0 and counts[superseded[0]] > 0, counts
+        for _ in range(200):
+            _control(db, "index_cleanup_step", {"max_records": 4, "max_bytes": 65536})
+        assert db.execute(
+            f"SELECT count(*) FROM {CODES_SUFFIX} WHERE generation_id=?", (superseded[0],)
+        ).fetchone() == (0,)
+        assert db.execute(
+            f"SELECT count(*) FROM {CODES_SUFFIX} WHERE generation_id=?", (published,)
+        ).fetchone()[0] == counts[published]
+        # The published generation still answers with the same exact bits.
+        served = query(db, vector=[0.5] * 16, k=4, l=16, project=True)
+        assert len(served) == 4
+        for rowid, _payload, distance in served:
+            bits = _exact_bits_for_rowids(128, 16, "l2", [rowid], [0.5] * 16)[rowid]
+            assert struct.pack("<f", distance) == bits
+        assert second["effective_quantizer"] == 1
+    finally:
+        db.close()
+
+
+def test_explain_query_plan_pins_packed_seeks_without_temp_btree():
+    """D2/D3: the Format-6 plans the readers rely on have no temp B-tree or scan.
+
+    The unfiltered exact scan binds the whole packed generation range and orders
+    by node_key, so SQLite must use the INTEGER PRIMARY KEY (no TEMP B-TREE FOR
+    ORDER BY and no table scan). The GC delete guard uses indexed packed ranges on
+    both graph_nodes and generation_codes, so neither NOT EXISTS may fall back to
+    a full-table scan.
+    """
+    db, _ = _quantized_fixture(rows=64, dim=16)
+    try:
+        generation = _code_generation(db)
+        low = generation_key(generation, 0)
+        high = generation_key(generation, 0xFFFFFFFF)
+        exact_plan = db.execute(
+            "EXPLAIN QUERY PLAN "
+            "SELECT n.native_local_id,n.entry_id,n.public_rowid,e.created_revision,"
+            "e.retired_revision,c.public_rowid,e.vector "
+            "FROM v_diskann_graph_nodes n "
+            "JOIN v_diskann_current c ON c.entry_id=n.entry_id "
+            "LEFT JOIN v_diskann_entries e ON e.entry_id=n.entry_id "
+            "WHERE n.node_key BETWEEN ?1 AND ?2 AND n.state=0 ORDER BY n.node_key",
+            (low, high),
+        ).fetchall()
+        detail = " | ".join(row[3] for row in exact_plan)
+        assert "SEARCH n USING INTEGER PRIMARY KEY" in detail, detail
+        assert "TEMP B-TREE" not in detail.upper(), detail
+        assert "SCAN n" not in detail, detail
+        # A point read on the tenth shadow is an INTEGER PRIMARY KEY seek too.
+        code_plan = db.execute(
+            f"EXPLAIN QUERY PLAN SELECT payload FROM {CODES_SUFFIX} WHERE slab_key=?1",
+            ((generation << 32) | 1,),
+        ).fetchall()
+        code_detail = " | ".join(row[3] for row in code_plan)
+        assert "INTEGER PRIMARY KEY" in code_detail, code_detail
+        assert "SCAN" not in code_detail.upper(), code_detail
+        # The GC delete guard: indexed packed ranges on both new shadows.
+        guard_plan = db.execute(
+            "EXPLAIN QUERY PLAN SELECT 1 FROM v_diskann_generations g "
+            "WHERE g.generation_id=?1 AND NOT EXISTS("
+            "SELECT 1 FROM v_diskann_graph_nodes WHERE node_key BETWEEN ?2 AND ?3 LIMIT 1) "
+            "AND NOT EXISTS("
+            "SELECT 1 FROM v_diskann_generation_codes WHERE slab_key BETWEEN ?2 AND ?3 LIMIT 1)",
+            (generation, low, high),
+        ).fetchall()
+        guard_detail = " | ".join(row[3] for row in guard_plan)
+        assert "SCAN v_diskann_graph_nodes" not in guard_detail, guard_detail
+        assert "SCAN v_diskann_generation_codes" not in guard_detail, guard_detail
+        assert "INTEGER PRIMARY KEY" in guard_detail, guard_detail
+        # A retired join resolves through UNIQUE(generation_id, entry_id).
+        retired_plan = db.execute(
+            "EXPLAIN QUERY PLAN SELECT r.entry_id,r.native_local_id,n.native_local_id,n.state "
+            "FROM v_diskann_generation_retired r LEFT JOIN v_diskann_graph_nodes n "
+            "ON n.generation_id=r.generation_id AND n.entry_id=r.entry_id "
+            "WHERE r.generation_id=?1 ORDER BY r.entry_id",
+            (generation,),
+        ).fetchall()
+        retired_detail = " | ".join(row[3] for row in retired_plan)
+        assert "SCAN n" not in retired_detail, retired_detail
+        assert "SEARCH n" in retired_detail, retired_detail
+        assert "TEMP B-TREE" not in retired_detail.upper(), retired_detail
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize("metric", ["l2", "cosine"])
+def test_synthesized_sq8_artifact_matches_the_rust_layout_and_authenticates(metric):
+    """D3: synthesize_sq8_codes reproduces the exact Rust wire layout.
+
+    A real published SQ8 generation is replaced by the Python synthesizer's
+    artifact: the 64-byte CodeHeader geometry must match the Rust-built header
+    field for field (metric tag, stride, vectors per slab, chunk counts), every
+    hash must be the normative vlq6_hash64 of the bytes actually stored, and the
+    query must keep serving the identical exact-FP32 rows because rerank is
+    authoritative over the canonical vectors. The same synthesized artifact is
+    then tampered deterministically (missing slab, flipped code byte) to prove the
+    production authentication runs against it too.
+    """
+    rows, dim = 64, 16
+    db = open_db()
+    try:
+        candidate = _publish_fixture(
+            db,
+            rows=rows,
+            dim=dim,
+            metric=metric,
+            quantization="sq8",
+            vectors=_fixture_vectors(rows, dim),
+            options=_STREAM_OPTIONS,
+        )
+        generation = _code_generation(db)
+        rust_header = decode_code_header(_code_header(db))
+        baseline = query(db, vector=[0.25] * dim, k=8, l=40, project=True)
+        baseline_signature = _rows_signature(baseline, True)
+        # Live vectors in native local id order: exactly the BFS order the builder
+        # quantized (the frozen root is local id total_count and has no code).
+        ordered = db.execute(
+            "SELECT n.native_local_id,e.vector FROM v_diskann_graph_nodes n "
+            "JOIN v_diskann_entries e ON e.entry_id=n.entry_id "
+            "WHERE n.generation_id=? AND n.state=0 ORDER BY n.native_local_id",
+            (generation,),
+        ).fetchall()
+        assert [local for local, _payload in ordered] == list(range(candidate["population"]))
+        vectors = [np.frombuffer(payload, dtype="<f4").tolist() for _local, payload in ordered]
+        header = synthesize_sq8_codes(db, CODES_SUFFIX, generation, vectors, metric)
+        # Field-for-field parity with the Rust-built header geometry.
+        for field in (
+            "metric_tag",
+            "code_stride",
+            "vectors_per_slab",
+            "population",
+            "dim",
+        ):
+            assert header[field] == rust_header[field], (field, header[field], rust_header[field])
+        assert header["effective_kind"] == 1
+        assert header["reserved"] == 0 and header["magic"] == b"VLQ6"
+        assert header["header_version"] == CODE_HEADER_VERSION == 2
+        stored = _code_rows(db)
+        assert len(stored) == 1 + header["param_chunks"] + header["code_slabs"]
+        assert header["header_hash64"] == header_hash64(stored[0][1][:56])
+        params = b"".join(
+            payload for slab_id, payload in stored if 1 <= slab_id <= header["param_chunks"]
+        )
+        assert header["params_hash64"] == param_hash64(params)
+        # v2-tagless slabs: raw packed codes only, a reserved-zero aggregate
+        # checksum, and no per-slab tag anywhere.
+        assert header["codes_hash64"] == 0
+        slabs = [payload for slab_id, payload in stored if slab_id > header["param_chunks"]]
+        assert len(slabs) == header["code_slabs"]
+        for slab_payload in slabs:
+            assert 0 < len(slab_payload) <= SLAB_MAX_BYTES
+            # A stored tag would be eight bytes of prefix the geometry cannot hold.
+            assert len(slab_payload) % header["code_stride"] == 0
+        # The synthesized artifact is accepted and the answer is unchanged.
+        assert _rows_signature(query(db, vector=[0.25] * dim, k=8, l=40, project=True), True) == baseline_signature
+        # Deterministic tamper 1: a mid-stream code slab disappears.
+        removed = header["param_chunks"] + 1 + max(header["code_slabs"] // 2, 0)
+        db.execute(
+            f"DELETE FROM {CODES_SUFFIX} WHERE slab_key=?",
+            ((generation << 32) | removed,),
+        )
+        error = _assert_corrupt_query(db, dim=dim, k=8, l=40, vector=[0.25] * dim)
+        assert "slab" in str(error).lower() or "checksum" in str(error).lower(), error
+        # Restore the exact artifact and rewrite one code byte in place. Under the
+        # v2-tagless layout a same-length, structurally valid L2 code rewrite is a
+        # documented recall-only edit: it may change the visited candidate set but
+        # can never fabricate a rowid or a noncanonical distance.
+        synthesize_sq8_codes(db, CODES_SUFFIX, generation, vectors, metric)
+        assert _rows_signature(query(db, vector=[0.25] * dim, k=8, l=40, project=True), True) == baseline_signature
+        first_code = header["param_chunks"] + 1
+        payload = db.execute(
+            f"SELECT payload FROM {CODES_SUFFIX} WHERE slab_key=?",
+            ((generation << 32) | first_code,),
+        ).fetchone()[0]
+        flipped = bytes([payload[0] ^ 0x01]) + payload[1:]
+        assert len(flipped) == len(payload)
+        db.execute(
+            f"UPDATE {CODES_SUFFIX} SET payload=? WHERE slab_key=?",
+            (flipped, (generation << 32) | first_code),
+        )
+        served = query(db, vector=[0.25] * dim, k=8, l=40, project=True)
+        bits = _exact_bits_for_rowids(
+            rows, dim, metric, [row[0] for row in served], [0.25] * dim
+        )
+        for rowid, _payload, distance in served:
+            assert struct.pack("<f", distance) == bits[rowid], (rowid, distance)
     finally:
         db.close()

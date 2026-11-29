@@ -649,6 +649,23 @@ pub fn parse_declaration(
         DistanceType::L2 | DistanceType::Cosine => {}
         DistanceType::InnerProduct => return Err(TargetError::UnsupportedMetric),
     }
+    // SQ8 and SQ4 codes each have a fixed stride, so a declaration SQLite already
+    // accepted must not silently outgrow one tagless slab's payload bound: reject
+    // it here, before any shadow table exists.
+    if let Some(maximum) = diskann
+        .quantization
+        .max_dim(space.distance_type == DistanceType::Cosine)
+    {
+        if space.dim > maximum {
+            return Err(TargetError::InvalidOptions {
+                message: format!(
+                    "DiskANN quantization={} supports at most {maximum} dimensions on this metric; this declaration requests {}",
+                    diskann.quantization.as_str(),
+                    space.dim
+                ),
+            });
+        }
+    }
     let schema = schema_qualifier.unwrap_or_else(|| expected_schema.to_owned());
     Ok(DeclarationTarget {
         schema,
