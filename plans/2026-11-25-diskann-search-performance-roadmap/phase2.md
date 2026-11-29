@@ -779,3 +779,8 @@ both CI smoke commands run clean locally against the Release artifact —
 storage smoke reports `storage_format_version: 6` with
 `fixture_nearest_prefix_coverage_at_k: 1.0`, which is the analytic invariant that
 proves the new 4-byte adjacency is traversed correctly.
+
+That port was confirmed by the full workflow: PR #60 run `46283637542` finished
+`success` on all six jobs — `Check version consistency`, `Build and test` on
+`ubuntu-latest`, `windows-latest` and `macos-15`, and `Build Rust wheels` on all
+three platforms, whose last functional step is the smoke-report pair above.
