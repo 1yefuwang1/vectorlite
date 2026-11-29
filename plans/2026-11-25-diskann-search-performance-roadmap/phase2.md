@@ -746,3 +746,36 @@ Verification after the change: Debug `190 passed, 2 skipped` for the query modul
 and Release `891 passed, 14 skipped` for both Python suites; the strict streaming
 branch is exercised by the instrumented Debug artifact, and the Release
 run pins the canonical distance bits instead.
+## 16. Post-approval CI fix (benchmark harness, test-only)
+
+With the Python suites green, the wheel jobs failed in their last functional step
+(`Run streamed DiskANN production and storage smoke reports`) on all three
+platforms with `ValueError: unsupported or mismatched Format 5 storage
+descriptor`. `benchmark/diskann_benchmark.py` is the streamed measurement harness
+the wheel CI drives, and it encoded the Format 5 wire layout: a `format_version = 5`
+descriptor check, 16-byte `(native_local_id, entry_id)` adjacency slots, and
+seven-column node rows carrying the vector inline.
+
+Ported to Format 6 (no product code changed):
+
+- `descriptor()` now requires `format_version = 6`, `quantization_layout =
+  "v2-tagless"`, and the descriptor's `options.quantization`; the manifest version
+  it records is 6.
+- `linear_neighbors()` emits one 4-byte native id per edge, and
+  `build_storage_fixture()` writes packed `node_key` rows where live rows carry
+  identity only and the frozen root is the only row with a vector — exactly the
+  two roles the Format 6 node-table CHECK constraints encode.
+- The synthetic `storage-linear` fixture is declared `quantization=none`, because
+  it writes no code slabs; a quantized declaration without a code header is
+  correctly rejected as corruption, so the declaration has to match the fixture.
+- `benchmark/test_diskann_benchmark_utils.py` and `benchmark/README.md` follow:
+  the unit tests assert the new slot width, packed keys, root role and the
+  quantization declaration, and the README describes the Format 6 fixture.
+
+Verification: `python -m unittest test_diskann_benchmark_utils` passes 15/15, and
+both CI smoke commands run clean locally against the Release artifact —
+`--count 128 --dim 16` production smoke reports `storage_format_version: 6` with
+`recall_at_k: 1.0`, and the `--fixture storage-linear --count 2048 --dim 128`
+storage smoke reports `storage_format_version: 6` with
+`fixture_nearest_prefix_coverage_at_k: 1.0`, which is the analytic invariant that
+proves the new 4-byte adjacency is traversed correctly.

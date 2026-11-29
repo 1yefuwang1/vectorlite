@@ -26,6 +26,8 @@ from typing import Iterable, Iterator, Sequence
 
 TABLE = "vectorbench"
 MANIFEST = "diskann_benchmark_manifest"
+STORAGE_FORMAT_VERSION = 6
+QUANTIZATION_LAYOUT = "v2-tagless"
 SQLITE_CACHE_BYTES = 8 * 1024 * 1024
 QUERY_SEED_XOR = 0x53A91D07
 UPDATE_SEED_XOR = 0xA78E241B
@@ -195,8 +197,9 @@ def read_manifest(connection: sqlite3.Connection) -> dict:
 
 def dataset_config(connection: sqlite3.Connection, runtime: dict) -> dict:
     saved = read_manifest(connection)
-    if "storage_descriptor" not in saved or saved.get("storage_format_version") != 5:
-        raise ValueError("benchmark manifest lacks a Format 5 descriptor")
+    if ("storage_descriptor" not in saved
+            or saved.get("storage_format_version") != STORAGE_FORMAT_VERSION):
+        raise ValueError("benchmark manifest lacks a Format 6 descriptor")
     descriptor(connection, saved)
     # An explicit extension can be changed to compare compatible implementations.
     return {**saved, **{key: runtime[key] for key in (
@@ -219,37 +222,49 @@ def linear_vector(coordinate: float, dimension: int) -> bytes:
     return struct.pack("<f", coordinate) + bytes((dimension - 1) * 4)
 
 
-def linear_neighbors(rowid: int, count: int, entries: dict[int, int]) -> bytes:
-    """Format 5 slots: 16-byte (native_local_id, entry_id) pairs.
+def linear_neighbors(rowid: int, count: int) -> bytes:
+    """Format 6 slots: one 4-byte native local id per edge.
 
-    Native IDs are dense 0..count-1, with the frozen root at count. The root has
-    no entry id, so its slot carries 0; every live target resolves through the
-    published current map.
+    Native IDs are dense 0..count-1, with the frozen root at count. The format
+    stores no per-edge entry id, so every live target resolves through the
+    published current map at read time.
     """
     node = rowid - 1
     neighbors = [count if node == 0 else node - 1]
     if rowid < count:
         neighbors.append(node + 1)
-    return b"".join(
-        struct.pack("<QQ", target, 0 if target == count else entries[target + 1])
-        for target in neighbors)
+    return b"".join(struct.pack("<I", target) for target in neighbors)
+
+
+def declared_quantization(config: dict) -> str:
+    """The quantization this benchmark's own build declares for the fixture.
+
+    The synthetic storage generation writes no code slabs, so it must be declared
+    as the exact-float32 route: a quantized declaration without a code header is
+    correctly rejected as corruption at read time.
+    """
+    return "none" if config["fixture"] == "storage-linear" else "auto"
 
 
 def descriptor(connection: sqlite3.Connection, config: dict) -> tuple[int, dict]:
     version, raw = connection.execute(
         f"SELECT format_version,descriptor FROM {TABLE}_diskann_meta WHERE singleton=1").fetchone()
     value = json.loads(raw)
-    if (version != 5 or value.get("format_version") != 5
-            or value.get("backend") != "diskann" or value.get("dimension") != config["dim"]
+    if (version != STORAGE_FORMAT_VERSION or value.get("format_version") != STORAGE_FORMAT_VERSION
+            or value.get("backend") != "diskann"
+            or value.get("quantization_layout") != QUANTIZATION_LAYOUT
+            or value.get("dimension") != config["dim"]
             or value.get("metric") != ("l2_squared" if config["metric"] == "l2" else "cosine")
             or value.get("maintenance") != "deferred-oneshot-v1"):
-        raise ValueError("unsupported or mismatched Format 5 storage descriptor")
+        raise ValueError("unsupported or mismatched Format 6 storage descriptor")
     options = value.get("options", {})
     for key in ("degree", "build_list_size", "search_list_size", "cache_bytes", "max_visits"):
         if options.get(key) != config[key]:
             raise ValueError(f"storage descriptor option mismatch: {key}")
     if options.get("alpha") != struct.unpack("<f", struct.pack("<f", config["alpha"]))[0]:
         raise ValueError("storage descriptor option mismatch: alpha")
+    if options.get("quantization") != declared_quantization(config):
+        raise ValueError("storage descriptor option mismatch: quantization")
     if "storage_descriptor" in config and (config.get("storage_format_version") != version
                                              or config["storage_descriptor"] != value):
         raise ValueError("benchmark manifest and storage descriptor differ")
@@ -324,7 +339,12 @@ def maintenance(config: dict, started_at: float | None = None) -> dict:
 
 
 def build_storage_fixture(connection: sqlite3.Connection, config: dict) -> None:
-    """Unsupported synthetic Format 5 generation, exclusively for storage tests."""
+    """Unsupported synthetic Format 6 generation, exclusively for storage tests.
+
+    Every row is keyed by the packed node key, live rows carry identity but no
+    vector, and the frozen root is the only row with a vector: exactly the two
+    roles the Format 6 node table's CHECK constraints encode.
+    """
     count, dimension = config["count"], config["dim"]
     descriptor(connection, config)
     if connection.execute(f"SELECT singleton,value FROM {TABLE}_diskann_txn ORDER BY singleton").fetchall() != [(1, 0), (2, 0)]:
@@ -345,11 +365,13 @@ def build_storage_fixture(connection: sqlite3.Connection, config: dict) -> None:
             seen += 1
             if rowid != seen:
                 raise ValueError("fixture requires contiguous canonical rowids")
-            graph.append((1, rowid - 1, entry, rowid, 0,
-                          linear_neighbors(rowid, count, entries), None))
-        write_batch(connection, f"INSERT INTO {TABLE}_diskann_graph_nodes VALUES(?,?,?,?,?,?,?)", graph)
-    connection.execute(f"INSERT INTO {TABLE}_diskann_graph_nodes VALUES(1,?,NULL,NULL,2,?,?)",
-                       (count, struct.pack("<QQ", 0, entries[1]), linear_vector(0, dimension)))
+            graph.append(((1 << 32) | (rowid - 1), 1, rowid - 1, entry, rowid, 0,
+                          linear_neighbors(rowid, count), None))
+        write_batch(connection,
+                    f"INSERT INTO {TABLE}_diskann_graph_nodes VALUES(?,?,?,?,?,?,?,?)", graph)
+    connection.execute(
+        f"INSERT INTO {TABLE}_diskann_graph_nodes VALUES(?,1,?,NULL,NULL,2,?,?)",
+        ((1 << 32) | count, count, struct.pack("<I", 0), linear_vector(0, dimension)))
     connection.execute(f"UPDATE {TABLE}_diskann_meta SET next_generation_id=2,next_job_id=2,published_generation=1")
 
 
@@ -360,6 +382,10 @@ def build_worker(config: dict) -> dict:
         connection.execute("PRAGMA wal_autocheckpoint=1000")
         options = ",".join(f"{name}={config[name]}" for name in (
             "degree", "build_list_size", "search_list_size", "alpha", "cache_bytes", "max_visits"))
+        if config["fixture"] == "storage-linear":
+            # The synthetic generation stores no code slabs, so the declaration has
+            # to be the exact-float32 route.
+            options += f",quantization={declared_quantization(config)}"
         connection.execute(f"CREATE VIRTUAL TABLE {TABLE} USING vectorlite("
                            f"embedding float32[{config['dim']}] {config['metric']},diskann({options}))")
         vectors = ((linear_vector(i, config["dim"]) for i in range(1, config["count"] + 1))
