@@ -335,6 +335,27 @@ fn used_bindings_match_native_sqlite_headers() {
             "sqlite3_api_routines.stmt_busy",
             offset!(sqlite3_api_routines, stmt_busy),
         ),
+        // Optional incremental-BLOB capability (absent under SQLITE_OMIT_INCRBLOB).
+        (
+            "sqlite3_api_routines.blob_open",
+            offset!(sqlite3_api_routines, blob_open),
+        ),
+        (
+            "sqlite3_api_routines.blob_reopen",
+            offset!(sqlite3_api_routines, blob_reopen),
+        ),
+        (
+            "sqlite3_api_routines.blob_read",
+            offset!(sqlite3_api_routines, blob_read),
+        ),
+        (
+            "sqlite3_api_routines.blob_bytes",
+            offset!(sqlite3_api_routines, blob_bytes),
+        ),
+        (
+            "sqlite3_api_routines.blob_close",
+            offset!(sqlite3_api_routines, blob_close),
+        ),
         ("SQLITE_TXN_NONE", SQLITE_TXN_NONE as usize),
         ("SQLITE_TXN_READ", SQLITE_TXN_READ as usize),
         ("SQLITE_TXN_WRITE", SQLITE_TXN_WRITE as usize),

@@ -51,7 +51,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::diskann_build::{BuildMetric, Cancellation, OwnedTopology};
 
-/// Maximum native nodes returned by one [CandidateSessions::copy_chunk] call.
+/// Maximum native nodes (or stored code rows) returned by one bounded chunk copy.
 pub const MAX_CHUNK_NODES: u32 = 256;
 /// Maximum distinct index bindings retained by one connection session.
 pub const MAX_INDEX_SLOTS: usize = 64;
@@ -685,24 +685,53 @@ pub struct CandidateManifest {
     pub config_digest: Digest32,
     pub topology_digest: Digest32,
     pub retained_bytes: u64,
+    /// Stored code rows for this generation (header + parameters + code slabs).
+    pub code_row_count: u32,
+    /// Effective quantizer tag: 0 = none/overflow fallback, 1 = SQ8, 2 = PQ.
+    pub effective_quantizer: u8,
 }
 
-/// One owned node copy. The immutable candidate remains in module ownership;
-/// this chunk carries no borrow and the SQL owner may run a transaction with a
-/// fresh SQLite cursor after the call returns.
+impl CandidateManifest {
+    /// Total imported rows for this candidate: every graph node plus every stored
+    /// code row. The import and validation cursors count exactly these units.
+    pub fn total_units(&self) -> u64 {
+        u64::from(self.node_count) + u64::from(self.code_row_count)
+    }
+}
+
+/// One owned Format-6 node copy in breadth-first local-id order.
+///
+/// The frozen root keeps local id population and carries no source ordinal, while
+/// every live node carries the original snapshot ordinal its metadata must be read
+/// with. Neighbors are the remapped 4-byte local ids, never snapshot ordinals.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ChunkNode {
-    pub ordinal: u32,
+pub struct Format6ChunkNode {
+    pub local_id: u32,
+    pub source_ordinal: Option<u32>,
     pub entry: Option<SnapshotNode>,
     pub offset_start: u64,
     pub offset_end: u64,
-    pub neighbors: Vec<(u64, u64)>,
+    pub neighbors: Vec<u32>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CandidateChunk {
+pub struct Format6CandidateChunk {
     pub start: u32,
-    pub nodes: Vec<ChunkNode>,
+    pub nodes: Vec<Format6ChunkNode>,
+    pub next: Option<u32>,
+}
+
+/// One owned code row, exactly as it is stored in the generation codes table.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CodeSlabRow {
+    pub slab_id: u32,
+    pub payload: Vec<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CodeChunk {
+    pub start_slab: u32,
+    pub rows: Vec<CodeSlabRow>,
     pub next: Option<u32>,
 }
 
@@ -1097,6 +1126,10 @@ impl CandidateSessions {
             u32::try_from(topology.node_count()).map_err(|_| WorkerError::InvalidTopology {
                 message: "native node_count does not fit u32".to_owned(),
             })?;
+        let code_row_count =
+            u32::try_from(topology.code_row_count()).map_err(|_| WorkerError::InvalidTopology {
+                message: "native code row count does not fit u32".to_owned(),
+            })?;
         Ok(CandidateManifest {
             population: topology.population(),
             node_count,
@@ -1111,18 +1144,23 @@ impl CandidateSessions {
             config_digest: Digest32::from_bytes(topology.config_digest()),
             topology_digest: Digest32::from_bytes(topology.topology_digest()),
             retained_bytes: candidate.retained_bytes,
+            code_row_count,
+            effective_quantizer: topology.effective_quantizer().tag(),
         })
     }
 
-    /// Copies one bounded immutable node range. This is the SQL owner's chunk
-    /// source: the call returns fully owned data and the caller runs its SQLite
-    /// transaction with a fresh cursor after the call, never inside this module.
-    pub fn copy_chunk(
+    /// Copies one bounded immutable node range in breadth-first local-id order.
+    ///
+    /// Each live node's entry metadata is indexed by its original snapshot ordinal,
+    /// never by its breadth-first local id; the frozen root has neither. The call
+    /// returns fully owned data, so the caller runs its SQLite transaction with a
+    /// fresh cursor after it returns, never inside this module.
+    pub fn copy_node_chunk(
         &self,
         handle: &CandidateHandle,
         start: u32,
         max_nodes: u32,
-    ) -> WorkerResult<CandidateChunk> {
+    ) -> WorkerResult<Format6CandidateChunk> {
         let candidate = self.ready_candidate(handle)?;
         let topology = &candidate.topology;
         let node_count =
@@ -1136,9 +1174,10 @@ impl CandidateSessions {
                 nodes: node_count,
             });
         }
+        let population = topology.population();
         let remaining = node_count - start;
         let count = remaining.min(max_nodes);
-        let mut nodes: Vec<ChunkNode> = Vec::new();
+        let mut nodes: Vec<Format6ChunkNode> = Vec::new();
         nodes
             .try_reserve_exact(usize::try_from(count).map_err(|_| WorkerError::Allocation {
                 what: "candidate chunk nodes",
@@ -1147,8 +1186,8 @@ impl CandidateSessions {
                 what: "candidate chunk nodes",
             })?;
         let offsets = topology.offsets();
-        for ordinal in start..start.saturating_add(count) {
-            let index = usize::try_from(ordinal).map_err(|_| WorkerError::Allocation {
+        for local_id in start..start.saturating_add(count) {
+            let index = usize::try_from(local_id).map_err(|_| WorkerError::Allocation {
                 what: "candidate chunk node ordinal",
             })?;
             let next = index.checked_add(1).ok_or(WorkerError::InvalidTopology {
@@ -1161,46 +1200,123 @@ impl CandidateSessions {
                 message: "native CSR offset is missing".to_owned(),
             })?;
             let neighbors = topology
-                .neighbors(ordinal)
+                .neighbors(local_id)
                 .ok_or(WorkerError::InvalidTopology {
                     message: "native adjacency node is missing".to_owned(),
                 })?;
-            let mut owned: Vec<(u64, u64)> = Vec::new();
+            let mut owned: Vec<u32> = Vec::new();
             owned
                 .try_reserve_exact(neighbors.len())
                 .map_err(|_| WorkerError::Allocation {
                     what: "candidate chunk adjacency",
                 })?;
-            for &id in neighbors {
-                let entry = if Some(id) == topology.root() {
-                    0
-                } else {
-                    candidate
-                        .meta
-                        .node(id)
-                        .ok_or(WorkerError::InvalidTopology {
-                            message: "native adjacency target metadata is missing".to_owned(),
-                        })?
-                        .entry
-                };
-                owned.push((u64::from(id), entry));
-            }
-            nodes.push(ChunkNode {
-                ordinal,
-                entry: candidate.meta.node(ordinal),
+            owned.extend_from_slice(neighbors);
+            let source_ordinal = topology.source_ordinal(local_id);
+            let entry = if local_id < population {
+                // CRITICAL: metadata is keyed by the original snapshot ordinal, not by
+                // the breadth-first local id this chunk is delivered under.
+                let source = source_ordinal.ok_or(WorkerError::InvalidTopology {
+                    message: "native live node is missing its source ordinal".to_owned(),
+                })?;
+                candidate.meta.node(source)
+            } else {
+                None
+            };
+            nodes.push(Format6ChunkNode {
+                local_id,
+                source_ordinal,
+                entry,
                 offset_start,
                 offset_end,
                 neighbors: owned,
             });
         }
         let next_ordinal = start.checked_add(count);
-        Ok(CandidateChunk {
+        Ok(Format6CandidateChunk {
             start,
             nodes,
             next: match next_ordinal {
                 Some(next) if next < node_count => Some(next),
                 _ => None,
             },
+        })
+    }
+
+    /// Copies one bounded run of stored code rows starting at slab id start_slab.
+    ///
+    /// A byte-limited step never silently stalls: when at least one row is in range
+    /// but the next row alone exceeds max_bytes, this returns BudgetExceeded instead of
+    /// an empty chunk that would leave the caller's import cursor stuck.
+    pub fn copy_code_chunk(
+        &self,
+        handle: &CandidateHandle,
+        start_slab: u32,
+        max_records: u32,
+        max_bytes: usize,
+    ) -> WorkerResult<CodeChunk> {
+        let candidate = self.ready_candidate(handle)?;
+        let topology = &candidate.topology;
+        let row_count =
+            u32::try_from(topology.code_row_count()).map_err(|_| WorkerError::InvalidTopology {
+                message: "native code row count does not fit u32".to_owned(),
+            })?;
+        if max_records == 0 || max_records > MAX_CHUNK_NODES || start_slab > row_count {
+            return Err(WorkerError::ChunkRange {
+                start: start_slab,
+                count: max_records,
+                nodes: row_count,
+            });
+        }
+        let available = row_count - start_slab;
+        let limit = available.min(max_records);
+        let mut rows: Vec<CodeSlabRow> = Vec::new();
+        rows.try_reserve_exact(usize::try_from(limit).map_err(|_| WorkerError::Allocation {
+            what: "candidate code rows",
+        })?)
+        .map_err(|_| WorkerError::Allocation {
+            what: "candidate code rows",
+        })?;
+        let artifact = topology.quantized();
+        let mut used: usize = 0;
+        let mut copied: u32 = 0;
+        while copied < limit {
+            let slab_id = start_slab + copied;
+            let payload = artifact
+                .and_then(|artifact| artifact.code_row(slab_id))
+                .ok_or(WorkerError::InvalidTopology {
+                    message: "native code row is missing".to_owned(),
+                })?;
+            let next = used.checked_add(payload.len());
+            if next.is_none_or(|next| next > max_bytes) {
+                if copied == 0 {
+                    return Err(WorkerError::BudgetExceeded {
+                        requested: payload.len() as u64,
+                        limit: max_bytes as u64,
+                    });
+                }
+                break;
+            }
+            let mut owned: Vec<u8> = Vec::new();
+            owned
+                .try_reserve_exact(payload.len())
+                .map_err(|_| WorkerError::Allocation {
+                    what: "candidate code row payload",
+                })?;
+            owned.extend_from_slice(payload);
+            rows.push(CodeSlabRow {
+                slab_id,
+                payload: owned,
+            });
+            used = next.unwrap_or(used);
+            copied += 1;
+        }
+        let next_slab = start_slab
+            .checked_add(copied)
+            .filter(|&next| next < row_count);
+        Ok(CodeChunk {
+            start_slab,
+            rows,
+            next: next_slab,
         })
     }
 

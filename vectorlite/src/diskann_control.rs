@@ -252,7 +252,7 @@ fn status(table: &DiskAnnTable) -> Result<String> {
                 "eligible exceeds canonical count",
             ));
         }
-        Ok(json!({"format":5,"index_uuid":format!("idx:{}",hex(&m.instance_id)),"canonical_count":m.canonical_count,
+        Ok(json!({"format":crate::diskann_store::FORMAT_VERSION,"index_uuid":format!("idx:{}",hex(&m.instance_id)),"canonical_count":m.canonical_count,
             "pending_count":m.canonical_count-eligible,"eligible_count":eligible,"retired_count":m.retired_count,"revision":m.revision,
             "published_generation":m.published_generation,"published_count":published.as_ref().map_or(0,|g|g.total_count),
             "published_source_count":published.as_ref().map_or(0,|g|g.total_count),"published_source_hash":published.as_ref().and_then(|g|g.source_hash).map(|h|hex(&h)),
@@ -277,7 +277,8 @@ fn manifest_json(
         .transpose()
         .map_err(|e| invalid(e.to_string()))?;
     Ok(json!({"candidate_token":handle.token().as_str(),"population":m.population,"node_count":m.node_count,"root":m.root,
-        "medoid_ordinal":m.medoid_ordinal,"edge_count":m.edge_count,"input_hash":hex(m.input_digest.as_bytes()),
+        "medoid_ordinal":m.medoid_ordinal,"edge_count":m.edge_count,"code_row_count":m.code_row_count,
+        "effective_quantizer":m.effective_quantizer,"total_units":m.total_units(),"input_hash":hex(m.input_digest.as_bytes()),
         "config_hash":hex(m.config_digest.as_bytes()),"candidate_hash":hex(m.topology_digest.as_bytes()),"retained_bytes":m.retained_bytes,"stats":statistics}).to_string())
 }
 fn build(
@@ -418,7 +419,8 @@ enum ActionKind {
     Claim,
     Import(import::CandidateInput),
     Validate(import::CandidateInput),
-    Publish(jobs::BuildBinding, [u8; 32]),
+    /// Binding, candidate topology digest and the trusted imported unit count.
+    Publish(jobs::BuildBinding, [u8; 32], u64),
     Cancel(bool),
     Restart(bool),
     Cleanup(jobs::StepOptions),
@@ -503,7 +505,7 @@ pub(crate) fn prepare_action(
             let sessions = registration.sessions(None)?;
             if operation == "index_publish" {
                 let m = sessions.manifest(&handle).map_err(worker_error)?;
-                ActionKind::Publish(b, *m.topology_digest.as_bytes())
+                ActionKind::Publish(b, *m.topology_digest.as_bytes(), m.total_units())
             } else {
                 let j = jobs::bound(table, &b)?;
                 let cursor = if operation == "index_import_step" {
@@ -569,9 +571,9 @@ pub(crate) fn execute_action(
             fence_check(table, a.job, a.fence, registration)?;
             import::validate_step(table, input)?;
         }
-        ActionKind::Publish(b, hash) => {
+        ActionKind::Publish(b, hash, total_units) => {
             fence_check(table, a.job, a.fence, registration)?;
-            import::publish(table, b, *hash)?;
+            import::publish(table, b, *hash, *total_units)?;
         }
         ActionKind::Cancel(force) => {
             let j = jobs::active(table, a.job)?;

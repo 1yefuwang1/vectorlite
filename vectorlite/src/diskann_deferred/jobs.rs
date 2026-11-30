@@ -156,6 +156,7 @@ pub(crate) fn build_config(table: &DiskAnnTable) -> BuildConfig {
         alpha: table.options().alpha,
         seed: 42,
         workers: 1,
+        quantization: table.options().quantization,
     }
 }
 /// Persist only a public digest output, never SHA implementation-private state.
@@ -186,6 +187,15 @@ pub(crate) fn chain_row(
     h.finalize().into()
 }
 
+/// A packed node/slab key shifts the generation id into the high 32 bits, so the
+/// allocator can never hand out an id a durable key could not represent.
+fn generation_allocator(next_generation_id: u64) -> Result<()> {
+    if next_generation_id > MAX_GENERATION_ID {
+        return Err(too_big("DiskANN generation allocator exhausted"));
+    }
+    Ok(())
+}
+
 pub(crate) fn prepare(table: &DiskAnnTable) -> Result<Job> {
     let m = metadata(table)?;
     if m.active_job.is_some() {
@@ -194,6 +204,7 @@ pub(crate) fn prepare(table: &DiskAnnTable) -> Result<Job> {
     if m.canonical_count > u64::from(u32::MAX - 1) {
         return Err(too_big("DiskANN native population exceeds capacity"));
     }
+    generation_allocator(m.next_generation_id)?;
     let next_job = checked_increment(m.next_job_id, "job allocator")?;
     let next_gen = checked_increment(m.next_generation_id, "generation allocator")?;
     let next_fence = checked_increment(m.next_fence, "fence allocator")?;
@@ -530,6 +541,15 @@ mod tests {
         assert!(LoopStatement::new(snapshot_map_sql(&names))
             .finish()
             .is_ok());
+    }
+    #[test]
+    fn generation_allocator_stops_at_the_packed_key_bound() {
+        assert!(generation_allocator(1).is_ok());
+        assert!(generation_allocator(MAX_GENERATION_ID).is_ok());
+        let error = generation_allocator(MAX_GENERATION_ID + 1).unwrap_err();
+        assert_eq!(error.code, ffi::SQLITE_TOOBIG as i32);
+        assert_eq!(error.message, "DiskANN generation allocator exhausted");
+        assert!(generation_allocator(u64::MAX).is_err());
     }
     #[test]
     fn step_bounds_are_explicit() {

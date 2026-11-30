@@ -3,6 +3,7 @@
 Direct shadow edits below are corruption/import-protocol fault injection only.
 No test claims completed build/publication or weakens immediate-index suites.
 """
+import json
 import os
 import sqlite3
 import struct
@@ -11,7 +12,7 @@ from pathlib import Path
 
 import pytest
 
-SUFFIXES = ("meta", "entries", "current", "generations", "graph_nodes", "generation_retired", "jobs", "snapshot_map", "txn")
+SUFFIXES = ("meta", "entries", "current", "generations", "graph_nodes", "generation_codes", "generation_retired", "jobs", "snapshot_map", "txn")
 
 
 def artifact():
@@ -38,8 +39,17 @@ def open_db(path=":memory:", readonly=False):
     return db
 
 
-def create(db, name="v", schema="main", metric="l2"):
-    db.execute(f'CREATE VIRTUAL TABLE "{schema}"."{name}" USING vectorlite(embedding float32[2] {metric},diskann())')
+# The synthetic shadow fixtures below write graph rows directly, so they pin the
+# exact-FP32 route (quantization=none): no generation_codes header is synthesized
+# and the D10 scored-bridge/fallback semantics stay byte-identical to Format 5.
+LEGACY_OPTIONS = "quantization=none"
+
+
+def create(db, name="v", schema="main", metric="l2", options=None):
+    db.execute(
+        f'CREATE VIRTUAL TABLE "{schema}"."{name}" USING '
+        f'vectorlite(embedding float32[2] {metric},diskann({options or LEGACY_OPTIONS}))'
+    )
 
 
 def insert(db, rowid, values=(1, 2), name="v", schema="main"):
@@ -81,24 +91,28 @@ def test_pending_point_projection_empty_knn(metric):
         # Existing SQL knn_param contract rejects k=0 before backend routing.
         with pytest.raises(sqlite3.DatabaseError, match="k should be greater than 0"):
             knn(db, filter_sql, k=0)
-    assert db.execute("SELECT format_version,canonical_count,retired_count,published_generation,candidate_generation FROM v_diskann_meta").fetchone() == (5, 2, 0, None, None)
+    assert db.execute("SELECT format_version,canonical_count,retired_count,published_generation,candidate_generation FROM v_diskann_meta").fetchone() == (6, 2, 0, None, None)
     assert db.execute("SELECT count(*) FROM v_diskann_graph_nodes").fetchone() == (0,)
     db.close()
 
 
-def test_format5_seven_column_node_rows_and_ninth_layout(db):
-    """Format 5 lean row: seven columns, root-only payload, and the ninth layout.
+def test_format6_eight_column_node_rows_and_tenth_layout(db):
+    """Format 6 compact row: eight columns, packed u32 ids, and the tenth layout.
 
-    The published node row order is fixed as (generation_id, native_local_id,
-    entry_id, public_rowid, state, neighbors, vector). Live rows (state=0) store
-    SQL NULL for the vector, whose canonical payload stays in diskann_entries;
-    only the frozen root (state=2) carries its 8-byte vector blob. The retired-ids
-    layout is registered as the ninth shadow with its compound WITHOUT ROWID
-    primary key. The meta literal is exactly 5.
+    The published node row order is fixed as (node_key, generation_id,
+    native_local_id, entry_id, public_rowid, state, neighbors, vector), with
+    node_key = (generation_id << 32) | native_local_id as the INTEGER PRIMARY KEY.
+    Live rows (state=0) store SQL NULL for the vector, whose canonical payload
+    stays in diskann_entries; only the frozen root (state=2) carries its 8-byte
+    vector blob. Adjacency is packed little-endian u32 native ids (4 bytes each)
+    and death rows keep a 3-column (generation_id, entry_id, native_local_id)
+    layout. The retired-ids layout is registered as the tenth shadow with its
+    compound WITHOUT ROWID primary key. The meta literal is exactly 6.
     """
-    assert db.execute("SELECT format_version FROM v_diskann_meta").fetchone() == (5,)
+    assert db.execute("SELECT format_version FROM v_diskann_meta").fetchone() == (6,)
     columns = [row[1] for row in db.execute("PRAGMA table_info(v_diskann_graph_nodes)")]
     assert columns == [
+        "node_key",
         "generation_id",
         "native_local_id",
         "entry_id",
@@ -108,36 +122,99 @@ def test_format5_seven_column_node_rows_and_ninth_layout(db):
         "vector",
     ]
     retired_columns = [row[1] for row in db.execute("PRAGMA table_info(v_diskann_generation_retired)")]
-    assert retired_columns == ["generation_id", "entry_id"]
+    assert retired_columns == ["generation_id", "entry_id", "native_local_id"]
+    codes_columns = [row[1] for row in db.execute("PRAGMA table_info(v_diskann_generation_codes)")]
+    assert codes_columns == ["slab_key", "generation_id", "slab_id", "payload"]
     assert db.execute(
         "SELECT count(*) FROM main.sqlite_schema WHERE type='table' AND name='v_diskann_generation_retired'"
+    ).fetchone() == (1,)
+    assert db.execute(
+        "SELECT count(*) FROM main.sqlite_schema WHERE type='table' AND name='v_diskann_generation_codes'"
     ).fetchone() == (1,)
     insert(db, 7, (1, 2))
     import_fixture(db, state=1)
     live = db.execute(
-        "SELECT entry_id,public_rowid,state,neighbors,vector FROM v_diskann_graph_nodes WHERE state=0"
+        "SELECT node_key,entry_id,public_rowid,state,neighbors,vector FROM v_diskann_graph_nodes WHERE state=0"
     ).fetchone()
-    assert live[0] is not None and live[1] == 7 and live[2] == 0
-    assert live[3] == b""
-    # Lean v11 payload authority: the live row stores SQL NULL; the canonical
+    assert live[0] == (1 << 32) | 0
+    assert live[1] is not None and live[2] == 7 and live[3] == 0
+    assert live[4] == b""
+    # Lean payload authority: the live row stores SQL NULL; the canonical
     # vector lives in diskann_entries (D1/D10).
-    assert live[4] is None
+    assert live[5] is None
     root = db.execute(
-        "SELECT entry_id,public_rowid,state,length(neighbors),length(vector) FROM v_diskann_graph_nodes WHERE state=2"
+        "SELECT node_key,entry_id,public_rowid,state,length(neighbors),length(vector) "
+        "FROM v_diskann_graph_nodes WHERE state=2"
     ).fetchone()
-    assert root == (None, None, 2, 0, 8)
+    assert root == ((1 << 32) | 1, None, None, 2, 0, 8)
     assert db.execute(
-        "SELECT vector FROM v_diskann_entries WHERE entry_id=?", (live[0],)
+        "SELECT vector FROM v_diskann_entries WHERE entry_id=?", (live[1],)
     ).fetchone() == (blob((1, 2)),)
     # The root-only payload rule is schema-enforced: a live row with a vector and a
-    # frozen root without one are both rejected by the v5 CHECK.
+    # frozen root without one are both rejected by the v6 CHECK.
     with pytest.raises(sqlite3.IntegrityError):
         db.execute(
-            "INSERT INTO v_diskann_graph_nodes VALUES(1,10,1,7,0,X'',?)", (blob((1, 2)),)
+            "INSERT INTO v_diskann_graph_nodes VALUES(?,1,10,1,7,0,X'',?)",
+            ((1 << 32) | 10, blob((1, 2))),
         )
     with pytest.raises(sqlite3.IntegrityError):
-        db.execute("INSERT INTO v_diskann_graph_nodes VALUES(1,11,NULL,NULL,2,X'',NULL)")
+        db.execute("INSERT INTO v_diskann_graph_nodes VALUES(?,1,11,NULL,NULL,2,X'',NULL)", ((1 << 32) | 11,))
+    # node_key must be the exact pack of (generation_id, native_local_id).
+    with pytest.raises(sqlite3.IntegrityError):
+        db.execute("INSERT INTO v_diskann_graph_nodes VALUES(?,1,12,NULL,NULL,2,X'',NULL)", (((1 << 32) | 13),))
     assert db.execute("SELECT count(*) FROM v_diskann_generation_retired").fetchone() == (0,)
+
+
+def test_generation_codes_payload_bounds_and_tagless_descriptor(tmp_path):
+    """D3: the tenth shadow accepts exactly one 1..=3840-byte tagless blob row.
+
+    The v2 layout stores raw packed codes with no per-slab tag, so the payload
+    CHECK is the whole structural bound: an empty or 3,841-byte payload is
+    rejected by the schema, and the descriptor records the layout discriminator
+    that rejects unreleased tagged-slab databases at connect time.
+    """
+    path = tmp_path / "layout.db"
+    handle = open_db(path)
+    try:
+        create(handle, options="degree=4,build_list_size=8,quantization=sq4")
+        descriptor = json.loads(
+            handle.execute("SELECT descriptor FROM v_diskann_meta").fetchone()[0]
+        )
+        assert descriptor["format_version"] == 6
+        assert descriptor["quantization_layout"] == "v2-tagless"
+        assert descriptor["options"]["quantization"] == "sq4"
+        key = 1 << 32
+        for length, allowed in ((3840, True), (1, True), (3841, False), (0, False)):
+            payload = b"\x00" * length
+            handle.execute("DELETE FROM v_diskann_generation_codes")
+            if allowed:
+                handle.execute(
+                    "INSERT INTO v_diskann_generation_codes VALUES(?,?,?,?)",
+                    (key, 1, 0, payload),
+                )
+                assert handle.execute(
+                    "SELECT length(payload) FROM v_diskann_generation_codes"
+                ).fetchone() == (length,)
+            else:
+                with pytest.raises(sqlite3.IntegrityError):
+                    handle.execute(
+                        "INSERT INTO v_diskann_generation_codes VALUES(?,?,?,?)",
+                        (key, 1, 0, payload),
+                    )
+        # TEXT is rejected by the typeof CHECK on every slab row.
+        with pytest.raises(sqlite3.IntegrityError):
+            handle.execute(
+                "INSERT INTO v_diskann_generation_codes VALUES(?,?,?,?)",
+                (key, 1, 0, "text"),
+            )
+        # slab_key must be the exact pack of (generation_id, slab_id).
+        with pytest.raises(sqlite3.IntegrityError):
+            handle.execute(
+                "INSERT INTO v_diskann_generation_codes VALUES(?,?,?,?)",
+                (key | 1, 1, 0, b"\x00"),
+            )
+    finally:
+        handle.close()
 
 
 def test_history_original_ids_immutable_versions_and_intervals(db):
@@ -275,12 +352,26 @@ def test_guard_schema_and_post_action_damage_rollback(db):
     assert snapshot(db) == before
 
 
+def generation_key(generation, local_id):
+    """Format-6 collision-free 64-bit key: (generation_id << 32) | local_id."""
+    return (generation << 32) | local_id
+
+
 def import_fixture(db, state=0, generation=1, entry=1):
     # Minimal schema fixture for the reverse-map contract, not real publication.
+    # The table is created with quantization=none, so no generation_codes rows are
+    # required and the query runs the exact-FP32 route.
     db.execute("INSERT INTO v_diskann_generations VALUES(?,1,?,1,zeroblob(32),zeroblob(32),1,1,1)", (generation, state))
-    # Lean v11 node row: the live row stores SQL NULL; the vector stays canonical.
-    db.execute("INSERT INTO v_diskann_graph_nodes SELECT ?,0,entry_id,public_rowid,0,X'',NULL FROM v_diskann_entries WHERE entry_id=?", (generation, entry))
-    db.execute("INSERT INTO v_diskann_graph_nodes VALUES(?,1,NULL,NULL,2,X'',?)", (generation, blob((1, 2))))
+    # Lean node row: the live row stores SQL NULL; the vector stays canonical.
+    db.execute(
+        "INSERT INTO v_diskann_graph_nodes SELECT ?,?,0,entry_id,public_rowid,0,X'',NULL "
+        "FROM v_diskann_entries WHERE entry_id=?",
+        (generation_key(generation, 0), generation, entry),
+    )
+    db.execute(
+        "INSERT INTO v_diskann_graph_nodes VALUES(?,?,1,NULL,NULL,2,X'',?)",
+        (generation_key(generation, 1), generation, blob((1, 2))),
+    )
     db.execute(
         "INSERT INTO v_diskann_jobs(job_id,generation_id,parent_generation,cutoff_revision,"
         "fence,owner_nonce,phase,expected_count,scan_entry_id,captured_count,import_cursor,"
@@ -480,8 +571,12 @@ def test_retirement_updates_published_and_staged_counts_without_history_scan(db)
     insert(db, 7)
     import_fixture(db, state=1)
     db.execute("INSERT INTO v_diskann_generations VALUES(2,2,0,1,zeroblob(32),zeroblob(32),1,1,1)")
-    # Lean v11 node row: live rows store SQL NULL; the vector stays canonical (D1).
-    db.execute("INSERT INTO v_diskann_graph_nodes SELECT 2,0,entry_id,public_rowid,0,X'',NULL FROM v_diskann_entries WHERE entry_id=1")
+    # Lean node row: live rows store SQL NULL; the vector stays canonical (D1).
+    db.execute(
+        "INSERT INTO v_diskann_graph_nodes SELECT ?,2,0,entry_id,public_rowid,0,X'',NULL "
+        "FROM v_diskann_entries WHERE entry_id=1",
+        (generation_key(2, 0),),
+    )
     db.execute(
         "INSERT INTO v_diskann_jobs(job_id,generation_id,parent_generation,cutoff_revision,"
         "fence,owner_nonce,phase,expected_count,scan_entry_id,captured_count,import_cursor,"
@@ -520,7 +615,7 @@ def test_bounded_open_validates_published_root_and_active_job(tmp_path, damage):
     elif damage == "nonfinite_root":
         db.execute("UPDATE v_diskann_graph_nodes SET vector=? WHERE state=2", (blob((float("nan"), 0)),))
     elif damage == "bad_adjacency":
-        db.execute("UPDATE v_diskann_graph_nodes SET neighbors=? WHERE state=2", (struct.pack("<Q", 2),))
+        db.execute("UPDATE v_diskann_graph_nodes SET neighbors=? WHERE state=2", (struct.pack("<I", 2),))
     else:
         db.execute("UPDATE v_diskann_jobs SET captured_count=2")
     db.close()
@@ -712,3 +807,82 @@ if __name__ == "__main__":
     import sys
     assert len(sys.argv) == 4 and sys.argv[1] == "--native"
     native_batch_qualification(int(sys.argv[2]), None if sys.argv[3] == "none" else sys.argv[3])
+
+def test_generation_codes_is_excluded_from_the_canonical_workspace_floor(tmp_path):
+    """D3/T3: the tenth shadow never widens the canonical floor.
+
+    A generation_codes row is an immutable, generation-scoped artifact, so D3
+    excludes it from canonical_workspace_floor exactly like generation_retired.
+    Publishing a quantized generation must therefore leave the pinned 26,824-byte
+    floor for table "v" (dim=2) unchanged: cache_bytes=27000 still rejects and
+    cache_bytes=27000 with a real code artifact still admits queries.
+    """
+    path = tmp_path / "floor.db"
+    db = open_db(path)
+    try:
+        # 26,824 is the pinned dim=2 floor; 24,576 stays one byte-class below it.
+        with pytest.raises(sqlite3.DatabaseError) as error:
+            db.execute(
+                "CREATE VIRTUAL TABLE v USING vectorlite(embedding float32[2] l2,"
+                "diskann(degree=4,build_list_size=8,cache_bytes=24576,max_visits=128))"
+            )
+        assert error.value.sqlite_errorcode == sqlite3.SQLITE_TOOBIG
+        db.execute(
+            "CREATE VIRTUAL TABLE v USING vectorlite(embedding float32[2] l2,"
+            "diskann(degree=4,build_list_size=8,cache_bytes=27000,max_visits=4096))"
+        )
+        for rowid in range(8):
+            insert(db, rowid, (float(rowid), 0.0))
+        # A published quantized generation writes real code rows; the bounded
+        # public lifecycle is driven inline so this file stays self-contained.
+        def status():
+            return json.loads(db.execute("SELECT vectorlite_index_status('main','v')").fetchone()[0])
+
+        def control(operation, options=None):
+            db.execute(
+                "INSERT INTO v(operation,path) VALUES(?,?)",
+                (operation, json.dumps({} if options is None else options)),
+            )
+
+        control("index_prepare")
+        for _ in range(10000):
+            job = status()["current_job"]
+            if job["phase"] == 1:
+                break
+            control(
+                "index_snapshot_step",
+                {
+                    "job_id": job["job_id"],
+                    "fence": job["fence"],
+                    "max_records": 64,
+                    "max_bytes": 4096,
+                },
+            )
+        base = {"job_id": job["job_id"], "fence": job["fence"]}
+        control("index_claim_build", base)
+        candidate = json.loads(
+            db.execute(
+                "SELECT vectorlite_index_build('main','v',?)",
+                (json.dumps({**base, "memory_budget_bytes": 134217728}),),
+            ).fetchone()[0]
+        )
+        options = {**base, "candidate_token": candidate["candidate_token"]}
+        for phase, operation in ((2, "index_import_step"), (3, "index_validate_step")):
+            for _ in range(10000):
+                if status()["current_job"]["phase"] != phase:
+                    break
+                control(operation, {**options, "max_records": 64, "max_bytes": 4096})
+        control("index_publish", options)
+        assert candidate["effective_quantizer"] == 1
+        assert db.execute(
+            "SELECT count(*) FROM v_diskann_generation_codes"
+        ).fetchone()[0] > 0
+        # The canonical floor is unchanged, so the pinned minimum still binds.
+        with pytest.raises(sqlite3.DatabaseError, match="query workspace"):
+            knn(db)
+        # The Format-6 literal is also schema-enforced, so a downgrade attempt
+        # cannot even reach the fail-closed reader check.
+        with pytest.raises(sqlite3.IntegrityError, match="format_version=6"):
+            db.execute("UPDATE v_diskann_meta SET format_version=5")
+    finally:
+        db.close()

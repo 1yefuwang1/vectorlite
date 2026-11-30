@@ -174,7 +174,7 @@ The work allowance is explicit (`--max-visits`, default 65536) and applies to an
 entire true chunk; a batch-32 run may need a larger setting than batch-8. Failed
 runs remain in their own result directory instead of being silently retried.
 
-## Deferred-backend measurements (Format 5)
+## Deferred-backend measurements (Format 6)
 
 The DiskANN backend is store-first: ordinary INSERT/UPDATE/DELETE commit canonical
 versions, and a separate fenced SQL maintenance job builds one global graph and
@@ -309,10 +309,11 @@ python benchmark/diskann_benchmark.py \
 ```
 
 **This is not a production ANN build or a general recall benchmark.** It uses a
-public canonical bootstrap, then writes a synthetic Format 5 published generation
-(bounded graph nodes plus the current mapping). The runtime descriptor is preserved
-and its format recorded; no descriptor is fabricated to bypass extension
-validation. Those writes are benchmark fixture construction, **not a supported
+public canonical bootstrap, then writes a synthetic Format 6 published generation
+(packed-key graph nodes with 4-byte native-id slots, a frozen root row, and the
+current mapping) declared as `quantization=none`, because the fixture writes no
+code slabs. The runtime descriptor is preserved and its format recorded; no
+descriptor is fabricated to bypass extension validation. Those writes are benchmark fixture construction, **not a supported
 import API**. The frozen root connects through a bidirectional chain of live
 nodes; vectors have their row ID in the first float32 coordinate and zeros
 elsewhere. Queries address only the reachable start prefix and verify analytic

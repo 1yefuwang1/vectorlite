@@ -49,6 +49,7 @@ fn toy_config(dimension: usize) -> BuildConfig {
         alpha: 1.2,
         seed: 42,
         workers: 1,
+        quantization: crate::index_options::QuantizationMode::Auto,
     }
 }
 
@@ -295,7 +296,7 @@ fn same_uuid_other_binding_and_invalidate() {
     assert_eq!(report.released_candidates, 1);
     assert_eq!(sessions.retained_bytes().expect("retained"), 0);
     let error = sessions
-        .copy_chunk(&handle, 0, 1)
+        .copy_node_chunk(&handle, 0, 1)
         .expect_err("released candidate");
     assert_eq!(error.kind(), WorkerErrorKind::RebuildNeeded);
     assert_eq!(error.rebuild_cause(), Some(RebuildCause::LostCandidate));
@@ -438,20 +439,21 @@ fn release_updates_retained_and_lost_handles_need_rebuild() {
 }
 
 #[test]
-fn chunk_and_root_vector_are_owned_and_bounded() {
+fn node_chunk_is_breadth_first_owned_and_bounded() {
     let sessions = sessions();
     let binding = binding();
     let topology = toy_topology(3, 2);
     let node_count = topology.node_count();
     assert_eq!(node_count, 4);
+    let population = topology.population();
     let expected_neighbors: Vec<Vec<u32>> = (0..node_count as u32)
-        .map(|ordinal| topology.neighbors(ordinal).expect("neighbors").to_vec())
+        .map(|local| topology.neighbors(local).expect("neighbors").to_vec())
         .collect();
     let expected_offsets: Vec<(u64, u64)> = (0..node_count as u32)
-        .map(|ordinal| {
+        .map(|local| {
             (
-                topology.offsets()[ordinal as usize],
-                topology.offsets()[ordinal as usize + 1],
+                topology.offsets()[local as usize],
+                topology.offsets()[local as usize + 1],
             )
         })
         .collect();
@@ -463,53 +465,59 @@ fn chunk_and_root_vector_are_owned_and_bounded() {
         .expect("candidate");
     assert_eq!(sessions.root_vector(&handle).expect("root"), expected_root);
 
-    let first = sessions.copy_chunk(&handle, 0, 2).expect("first chunk");
+    let first = sessions
+        .copy_node_chunk(&handle, 0, 2)
+        .expect("first chunk");
     assert_eq!(first.start, 0);
     assert_eq!(first.nodes.len(), 2);
     assert_eq!(first.next, Some(2));
     for (position, node) in first.nodes.iter().enumerate() {
-        assert_eq!(node.ordinal as usize, position);
-        let mapped: Vec<(u64, u64)> = expected_neighbors[position]
-            .iter()
-            .map(|&id| (u64::from(id), if id == 3 { 0 } else { u64::from(id) + 10 }))
-            .collect();
-        assert_eq!(node.neighbors, mapped);
+        assert_eq!(node.local_id as usize, position);
+        assert_eq!(node.neighbors, expected_neighbors[position]);
         assert_eq!(
             (node.offset_start, node.offset_end),
             expected_offsets[position]
         );
+        // The delivered entry must be the one the ORIGINAL ordinal carries, never the
+        // one the breadth-first local id would select.
+        let source = node.source_ordinal.expect("live node source ordinal");
+        assert!(source < population);
         assert_eq!(
             node.entry,
-            Some(SnapshotNode::new(u64::from(node.ordinal) + 10, 1))
+            Some(SnapshotNode::new(u64::from(source) + 10, 1))
         );
     }
-    let second = sessions.copy_chunk(&handle, 2, 2).expect("second chunk");
+    let second = sessions
+        .copy_node_chunk(&handle, 2, 2)
+        .expect("second chunk");
     assert_eq!(second.nodes.len(), 2);
     assert_eq!(second.next, None);
-    assert_eq!(second.nodes[1].ordinal, 3);
+    let root = &second.nodes[1];
+    assert_eq!(root.local_id, population);
     assert_eq!(
-        second.nodes[1].entry, None,
-        "frozen root has no source entry"
+        root.source_ordinal, None,
+        "frozen root has no source ordinal"
     );
+    assert_eq!(root.entry, None, "frozen root has no source entry");
 
     assert_eq!(
-        sessions.copy_chunk(&handle, 0, 0).unwrap_err().kind(),
+        sessions.copy_node_chunk(&handle, 0, 0).unwrap_err().kind(),
         WorkerErrorKind::ChunkRange
     );
     assert_eq!(
         sessions
-            .copy_chunk(&handle, 0, MAX_CHUNK_NODES + 1)
+            .copy_node_chunk(&handle, 0, MAX_CHUNK_NODES + 1)
             .unwrap_err()
             .kind(),
         WorkerErrorKind::ChunkRange
     );
     let tail = sessions
-        .copy_chunk(&handle, 4, 1)
+        .copy_node_chunk(&handle, node_count as u32, 1)
         .expect("empty tail chunk");
     assert!(tail.nodes.is_empty());
     assert_eq!(tail.next, None);
     assert_eq!(
-        sessions.copy_chunk(&handle, 5, 1).unwrap_err().kind(),
+        sessions.copy_node_chunk(&handle, 5, 1).unwrap_err().kind(),
         WorkerErrorKind::ChunkRange
     );
     sessions.release(&handle).expect("release");
@@ -528,15 +536,28 @@ fn empty_candidate_is_explicit_and_chunkable() {
     let manifest = sessions.manifest(&handle).expect("manifest");
     assert_eq!(manifest.population, 0);
     assert_eq!(manifest.node_count, 0);
+    assert_eq!(
+        manifest.code_row_count, 0,
+        "empty generation stores no codes"
+    );
+    assert_eq!(manifest.effective_quantizer, 0);
     assert_eq!(manifest.root, None);
     assert_eq!(manifest.medoid_ordinal, None);
+    assert!(manifest.total_units() == 0);
     assert_eq!(
         sessions.root_vector(&handle).expect("root"),
         Vec::<f32>::new()
     );
-    let chunk = sessions.copy_chunk(&handle, 0, 1).expect("empty chunk");
+    let chunk = sessions
+        .copy_node_chunk(&handle, 0, 1)
+        .expect("empty chunk");
     assert!(chunk.nodes.is_empty());
     assert_eq!(chunk.next, None);
+    let codes = sessions
+        .copy_code_chunk(&handle, 0, 1, 65_536)
+        .expect("empty code chunk");
+    assert!(codes.rows.is_empty());
+    assert_eq!(codes.next, None);
     sessions.release(&handle).expect("release");
 }
 
@@ -565,6 +586,9 @@ fn manifest_reflects_native_topology_and_digests() {
     assert_eq!(manifest.input_digest, expected_digests.0);
     assert_eq!(manifest.config_digest, expected_digests.1);
     assert_eq!(manifest.input_digest, identity.input_digest());
+    assert_eq!(manifest.effective_quantizer, 1, "auto maps to SQ8 at 2D");
+    assert_eq!(manifest.code_row_count, 3);
+    assert_eq!(manifest.total_units(), 4 + 3);
     sessions.release(&handle).expect("release");
 }
 
@@ -685,4 +709,148 @@ fn two_indexes_account_retained_independently() {
     assert_eq!(sessions.retained_bytes().expect("retained"), retained_b);
     sessions.release(&handle_b).expect("release b");
     assert_eq!(sessions.retained_bytes().expect("retained"), 0);
+}
+
+#[test]
+fn breadth_first_local_ids_index_original_snapshot_ordinals() {
+    let sessions = sessions();
+    let binding = binding();
+    let topology = toy_topology(3, 2);
+    let population = topology.population();
+    let snapshot = meta(3);
+    let permutation = topology.source_ordinals().to_vec();
+    assert_eq!(permutation.len() as u32, population);
+    assert_eq!(
+        topology.source_ordinal(0),
+        topology.medoid_ordinal(),
+        "breadth-first order starts at the native medoid"
+    );
+    let mut sorted = permutation.clone();
+    sorted.sort_unstable();
+    assert_eq!(sorted, (0..population).collect::<Vec<u32>>());
+    assert!(
+        permutation
+            .iter()
+            .enumerate()
+            .any(|(local, &source)| local as u32 != source),
+        "relabeling must actually reorder these nodes to exercise the lookup"
+    );
+    let expected_neighbors: Vec<Vec<u32>> = (0..=population)
+        .map(|local| topology.neighbors(local).expect("neighbors").to_vec())
+        .collect();
+    let identity = identity_for(&binding, "attempt-bfs", &topology);
+    let ticket = proceed(&sessions, identity);
+    let handle = sessions
+        .complete(ticket, topology, meta(3))
+        .expect("candidate");
+    let chunk = sessions
+        .copy_node_chunk(&handle, 0, MAX_CHUNK_NODES)
+        .expect("all nodes");
+    assert_eq!(chunk.nodes.len(), population as usize + 1);
+    for node in &chunk.nodes {
+        if node.local_id < population {
+            let source = permutation[node.local_id as usize];
+            assert_eq!(node.source_ordinal, Some(source));
+            // The ORIGINAL ordinal selects the metadata row.
+            assert_eq!(node.entry, snapshot.node(source));
+            assert_eq!(
+                node.neighbors, expected_neighbors[node.local_id as usize],
+                "neighbors stay in the remapped local numbering"
+            );
+        } else {
+            assert_eq!(node.source_ordinal, None);
+            assert_eq!(node.entry, None);
+        }
+    }
+    sessions.release(&handle).expect("release");
+}
+
+#[test]
+fn code_chunk_reports_a_budget_error_instead_of_stalling() {
+    let sessions = sessions();
+    let binding = binding();
+    let topology = toy_topology(3, 2);
+    let expected_rows: Vec<Vec<u8>> = (0..topology.code_row_count() as u32)
+        .map(|slab_id| {
+            topology
+                .quantized()
+                .expect("quantized toy")
+                .code_row(slab_id)
+                .expect("code row")
+                .to_vec()
+        })
+        .collect();
+    let identity = identity_for(&binding, "attempt-codes", &topology);
+    let ticket = proceed(&sessions, identity);
+    let handle = sessions
+        .complete(ticket, topology, meta(3))
+        .expect("candidate");
+    let manifest = sessions.manifest(&handle).expect("manifest");
+    // 3 x 2D SQ8: one 64-byte header, one 16-byte parameter chunk, one 6-byte
+    // tagless code slab (3 rows x 2 bytes, no per-slab checksum tag).
+    assert_eq!(manifest.effective_quantizer, 1);
+    assert_eq!(manifest.code_row_count, 3);
+    assert_eq!(manifest.total_units(), 4 + 3);
+
+    let header = sessions
+        .copy_code_chunk(&handle, 0, MAX_CHUNK_NODES, 64)
+        .expect("header row fits");
+    assert_eq!(header.start_slab, 0);
+    assert_eq!(header.rows.len(), 1);
+    assert_eq!(header.rows[0].slab_id, 0);
+    assert_eq!(header.rows[0].payload.len(), 64);
+    assert_eq!(header.next, Some(1));
+
+    // A byte limit below the next row's cost must fail closed, never return an empty
+    // chunk that would leave the caller's import cursor unmoved.
+    assert_eq!(
+        sessions
+            .copy_code_chunk(&handle, 0, MAX_CHUNK_NODES, 63)
+            .expect_err("byte limit below one row"),
+        WorkerError::BudgetExceeded {
+            requested: 64,
+            limit: 63
+        }
+    );
+
+    let all = sessions
+        .copy_code_chunk(&handle, 0, MAX_CHUNK_NODES, 8 * 3840)
+        .expect("all code rows");
+    assert_eq!(all.rows.len() as u32, manifest.code_row_count);
+    assert_eq!(all.next, None);
+    assert_eq!(all.rows.len(), expected_rows.len());
+    for (index, row) in all.rows.iter().enumerate() {
+        assert_eq!(row.slab_id as usize, index);
+        assert_eq!(row.payload, expected_rows[index]);
+    }
+    // v2-tagless: the code slab stores raw packed codes with no tag.
+    assert_eq!(all.rows[2].payload.len(), 6);
+
+    // A limit that covers exactly two rows copies two and reports the third.
+    let partial = sessions
+        .copy_code_chunk(&handle, 0, MAX_CHUNK_NODES, 80)
+        .expect("two rows");
+    assert_eq!(partial.rows.len(), 2);
+    assert_eq!(partial.next, Some(2));
+
+    let tail = sessions
+        .copy_code_chunk(&handle, manifest.code_row_count, 1, 1)
+        .expect("empty code tail");
+    assert!(tail.rows.is_empty());
+    assert_eq!(tail.next, None);
+
+    for (start, records) in [
+        (0, 0),
+        (0, MAX_CHUNK_NODES + 1),
+        (manifest.code_row_count + 1, 1),
+    ] {
+        assert_eq!(
+            sessions
+                .copy_code_chunk(&handle, start, records, 65_536)
+                .unwrap_err()
+                .kind(),
+            WorkerErrorKind::ChunkRange
+        );
+    }
+    sessions.release(&handle).expect("release");
 }

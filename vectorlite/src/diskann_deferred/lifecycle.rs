@@ -1,6 +1,7 @@
 //! Fenced SQL lifecycle and bounded reclamation, with no RAM side effects.
 use super::jobs::{self, StepOptions, ABANDONED};
 use super::*;
+use crate::index_options::SLAB_MAX_BYTES;
 
 /// Force is a root-validated explicit takeover decision, not an owner credential.
 /// This helper returns the OLD job with its NEW invalidating fence. The root must
@@ -64,6 +65,7 @@ pub(crate) fn restart(
 #[derive(Default, Debug)]
 pub(crate) struct CleanupResult {
     pub(crate) graph_nodes: u64,
+    pub(crate) code_rows: u64,
     pub(crate) snapshot_rows: u64,
     pub(crate) retired_rows: u64,
     pub(crate) generations: u64,
@@ -91,11 +93,48 @@ fn historical_bounds(m: &Metadata, active: Option<&Job>) -> [Option<u64>; 5] {
         m.active_job,
     ]
 }
+/// Worst-case bytes one reclaimed row consumes: a graph node (four-byte neighbor
+/// slots plus its payload vector) or one maximal code slab, plus per-row overhead.
 fn cleanup_record_bytes(vector_bytes: usize, physical_degree: usize) -> Result<usize> {
-    checked_product(physical_degree, 16, "cleanup adjacency")?
+    let node = checked_product(physical_degree, 4, "cleanup adjacency")?
         .checked_add(vector_bytes)
         .and_then(|n| n.checked_add(96))
-        .ok_or_else(|| too_big("cleanup budget overflow"))
+        .ok_or_else(|| too_big("cleanup budget overflow"))?;
+    let slab = SLAB_MAX_BYTES
+        .checked_add(96)
+        .ok_or_else(|| too_big("cleanup budget overflow"))?;
+    Ok(node.max(slab))
+}
+/// Bounded PK-in-SELECT-LIMIT delete of one generation's graph rows.
+///
+/// Portable at the SQLite floor without SQLITE_ENABLE_UPDATE_DELETE_LIMIT, and the
+/// inner SELECT is one INTEGER PRIMARY KEY range seek over the packed key space.
+fn graph_delete_sql(names: &StorageNames) -> String {
+    format!(
+        "DELETE FROM {tbl} WHERE node_key IN (SELECT node_key FROM {tbl} WHERE node_key BETWEEN ?1 AND ?2 ORDER BY node_key LIMIT ?3)",
+        tbl = names.graph_nodes
+    )
+}
+/// Bounded PK-in-SELECT-LIMIT delete of one generation's code slabs.
+fn code_delete_sql(names: &StorageNames) -> String {
+    format!(
+        "DELETE FROM {tbl} WHERE slab_key IN (SELECT slab_key FROM {tbl} WHERE slab_key BETWEEN ?1 AND ?2 ORDER BY slab_key LIMIT ?3)",
+        tbl = names.generation_codes
+    )
+}
+/// Delete the garbage generation only when nothing can reference it any more.
+///
+/// Both candidate-data probes are indexed packed-range seeks, so this guard never
+/// scans 'graph_nodes' or 'generation_codes' end to end.
+fn generation_delete_sql(names: &StorageNames) -> String {
+    format!(
+        "DELETE FROM {generations} WHERE generation_id=?1 AND state=2 AND NOT EXISTS(SELECT 1 FROM {nodes} WHERE node_key BETWEEN ?3 AND ?4 LIMIT 1) AND NOT EXISTS(SELECT 1 FROM {map} WHERE job_id=?2 LIMIT 1) AND NOT EXISTS(SELECT 1 FROM {codes} WHERE slab_key BETWEEN ?3 AND ?4 LIMIT 1) AND NOT EXISTS(SELECT 1 FROM {retired} WHERE generation_id=?1 LIMIT 1)",
+        generations = names.generations,
+        nodes = names.graph_nodes,
+        map = names.snapshot_map,
+        codes = names.generation_codes,
+        retired = names.generation_retired
+    )
 }
 /// Bounded PK-in-SELECT-LIMIT deletion works at SQLite floor without optional
 /// SQLITE_ENABLE_UPDATE_DELETE_LIMIT. Protect current, published/staged graph and active map references,
@@ -129,14 +168,33 @@ pub(crate) fn cleanup_step(table: &DiskAnnTable, opts: StepOptions) -> Result<Cl
         {
             return Err(corrupt("DiskANN garbage references active state"));
         }
-        let mut s=table.connection().prepare(&format!("DELETE FROM {} WHERE (generation_id,native_local_id) IN (SELECT generation_id,native_local_id FROM {} WHERE generation_id=?1 ORDER BY native_local_id LIMIT ?2)",table.names().graph_nodes,table.names().graph_nodes))?;
-        s.bind_i64(1, checked_id(generation)?)?;
-        s.bind_i64(2, checked_id(remaining)?)?;
+        // The packed key range covers exactly this generation, so the bounded
+        // SELECT is one INTEGER PRIMARY KEY seek plus at most 'remaining' rows.
+        let (generation_low, generation_high) = gen_key_bounds(generation)?;
+        let mut s = table
+            .connection()
+            .prepare(&graph_delete_sql(table.names()))?;
+        s.bind_i64(1, generation_low)?;
+        s.bind_i64(2, generation_high)?;
+        s.bind_i64(3, checked_id(remaining)?)?;
         done(s)?;
         result.graph_nodes = deletion_count(table)?;
         remaining = remaining
             .checked_sub(result.graph_nodes)
             .ok_or_else(|| corrupt("DiskANN GC graph delete count"))?;
+        if remaining > 0 {
+            let mut s = table
+                .connection()
+                .prepare(&code_delete_sql(table.names()))?;
+            s.bind_i64(1, generation_low)?;
+            s.bind_i64(2, generation_high)?;
+            s.bind_i64(3, checked_id(remaining)?)?;
+            done(s)?;
+            result.code_rows = deletion_count(table)?;
+            remaining = remaining
+                .checked_sub(result.code_rows)
+                .ok_or_else(|| corrupt("DiskANN GC code delete count"))?;
+        }
         if remaining > 0 {
             let mut s=table.connection().prepare(&format!("DELETE FROM {} WHERE (job_id,ordinal) IN (SELECT job_id,ordinal FROM {} WHERE job_id=?1 ORDER BY ordinal LIMIT ?2)",table.names().snapshot_map,table.names().snapshot_map))?;
             s.bind_i64(1, checked_id(job)?)?;
@@ -158,9 +216,15 @@ pub(crate) fn cleanup_step(table: &DiskAnnTable, opts: StepOptions) -> Result<Cl
                 .ok_or_else(|| corrupt("DiskANN GC retired delete count"))?;
         }
         if remaining >= 1 {
-            let mut s=table.connection().prepare(&format!("DELETE FROM {} WHERE generation_id=?1 AND state=2 AND NOT EXISTS(SELECT 1 FROM {} WHERE generation_id=?1 LIMIT 1) AND NOT EXISTS(SELECT 1 FROM {} WHERE job_id=?2 LIMIT 1) AND NOT EXISTS(SELECT 1 FROM {} WHERE generation_id=?1 LIMIT 1)",table.names().generations,table.names().graph_nodes,table.names().snapshot_map,table.names().generation_retired))?;
+            // Both data-table guards are indexed packed-range probes: no full scan
+            // of 'graph_nodes' or 'generation_codes' on any cleanup step.
+            let mut s = table
+                .connection()
+                .prepare(&generation_delete_sql(table.names()))?;
             s.bind_i64(1, checked_id(generation)?)?;
             s.bind_i64(2, checked_id(job)?)?;
+            s.bind_i64(3, generation_low)?;
+            s.bind_i64(4, generation_high)?;
             done(s)?;
             result.generations = deletion_count(table)?;
             // Generation/job bookkeeping is at most two fixed rows, independent
@@ -283,12 +347,44 @@ mod tests {
     }
 
     #[test]
-    fn cleanup_record_budget_accounts_for_sixteen_byte_slots() {
+    fn cleanup_record_budget_accounts_for_four_byte_slots_and_code_slabs() {
+        // 1,300 physical slots x 4 B + the vector + overhead dominates one slab.
         let per = cleanup_record_bytes(8, 1_300).unwrap();
-        assert_eq!(per, 8 + 1_300 * 16 + 96);
-        assert_eq!(65_536 / per, 3);
-        assert!(cleanup_record_bytes(8, 13_000).unwrap() > 65_536);
+        assert_eq!(per, 8 + 1_300 * 4 + 96);
+        assert_eq!(65_536 / per, 12);
+        assert!(cleanup_record_bytes(8, 20_000).unwrap() > 65_536);
         assert!(cleanup_record_bytes(8, usize::MAX).is_err());
+        // Even the smallest graph row must pay for one maximal code slab, so a
+        // bounded step always fits exactly one 'diskann_generation_codes' row.
+        assert_eq!(cleanup_record_bytes(0, 0).unwrap(), SLAB_MAX_BYTES + 96);
+        assert_eq!(cleanup_record_bytes(8, 1).unwrap(), SLAB_MAX_BYTES + 96);
+        assert_eq!(65_536 / cleanup_record_bytes(8, 1).unwrap(), 16);
+    }
+    #[test]
+    fn garbage_reclamation_uses_indexed_packed_ranges_only() {
+        let names = StorageNames::new("main", "v").unwrap();
+        // Bounded portable deletes: PK-IN-(SELECT ... LIMIT) over the packed keys.
+        assert_eq!(
+            graph_delete_sql(&names),
+            "DELETE FROM \"main\".\"v_diskann_graph_nodes\" WHERE node_key IN (SELECT node_key FROM \"main\".\"v_diskann_graph_nodes\" WHERE node_key BETWEEN ?1 AND ?2 ORDER BY node_key LIMIT ?3)"
+        );
+        assert_eq!(
+            code_delete_sql(&names),
+            "DELETE FROM \"main\".\"v_diskann_generation_codes\" WHERE slab_key IN (SELECT slab_key FROM \"main\".\"v_diskann_generation_codes\" WHERE slab_key BETWEEN ?1 AND ?2 ORDER BY slab_key LIMIT ?3)"
+        );
+        // The generation guard never scans either data table end to end.
+        let guard = generation_delete_sql(&names);
+        assert_eq!(
+            guard,
+            "DELETE FROM \"main\".\"v_diskann_generations\" WHERE generation_id=?1 AND state=2 AND NOT EXISTS(SELECT 1 FROM \"main\".\"v_diskann_graph_nodes\" WHERE node_key BETWEEN ?3 AND ?4 LIMIT 1) AND NOT EXISTS(SELECT 1 FROM \"main\".\"v_diskann_snapshot_map\" WHERE job_id=?2 LIMIT 1) AND NOT EXISTS(SELECT 1 FROM \"main\".\"v_diskann_generation_codes\" WHERE slab_key BETWEEN ?3 AND ?4 LIMIT 1) AND NOT EXISTS(SELECT 1 FROM \"main\".\"v_diskann_generation_retired\" WHERE generation_id=?1 LIMIT 1)"
+        );
+        assert!(!guard.contains("graph_nodes\" WHERE generation_id"));
+        assert!(!guard.contains("codes\" WHERE generation_id"));
+        // Both packed bounds describe exactly one generation.
+        let (low, high) = gen_key_bounds(9).unwrap();
+        assert_eq!(low, pack_gen_key(9, 0).unwrap());
+        assert_eq!(high, pack_gen_key(9, u32::MAX).unwrap());
+        assert!(low < high);
     }
     #[test]
     fn historical_reclamation_binds_one_metadata_snapshot_for_the_whole_cycle() {

@@ -18,21 +18,30 @@ published, ingested vectors are stored and readable by rowid but do not appear i
 
 Supported: `float32` storage, squared L2 and cosine distance, interactive
 inserts/updates/deletes, native pointer-based batch ingestion, one native OneShot
-build worker, and explicit publication. Not included: product quantization,
-half-precision storage, parallel native graph construction (`workers` must be 1),
-inner-product indexing, Merged/partitioned building, or background daemons.
+build worker, explicit publication, and **quantized navigation with exact FP32
+reranking** (`quantization=auto|none|sq8|sq4|pq`). Not included: quantized
+vector storage or quantized returned distances, half-precision storage, parallel
+native graph construction (`workers` must be 1), inner-product indexing,
+Merged/partitioned building, or background daemons.
 
 The DiskANN deferred layout is **experimental and has never shipped**; this
-build's on-disk layout (its metadata records `format_version` 5) is the only
-supported one. Because no earlier format was ever released, there is no
-migration path: connecting a database created by an older experimental build
-fails closed at connect time, before any mutation, and the index must be
-recreated (drop the table and rebuild it).
+build's on-disk layout (its metadata records `format_version` 6, reported as
+`"format": 6` by `vectorlite_index_status`) is the only supported one. Because no
+earlier format was ever released, there is no migration path: connecting a
+database created by an older experimental build - Format 1 through Format 5, or
+an unreleased Format-6 development build that wrote the v1 tagged-slab layout -
+fails closed at connect time with `SQLITE_CORRUPT`, before any mutation, and the
+index must be recreated (drop the table and rebuild it). Format 6 marks its
+descriptor with `"quantization_layout": "v2-tagless"`; a descriptor without that
+marker is rejected by `DiskAnnTable::open` before any row is read or written.
 
 The dependency is the published crates.io `diskann` / `diskann-providers` /
-`diskann-utils` / `diskann-vector` 0.60.0 packages, pinned exactly in
-`Cargo.lock`. No algorithm source is vendored or patched in this repository, and
-`DiskANNIndex::multi_insert` is not used.
+`diskann-utils` / `diskann-vector` / `diskann-quantization` 0.60.0 packages,
+pinned exactly in `Cargo.lock`. No algorithm source is vendored or patched in
+this repository, and `DiskANNIndex::multi_insert` is not used. Quantizer training
+and encoding run through the unmodified `diskann-quantization` crate
+(`=0.60.0`) with `Parallelism::Sequential`: the extension is single-threaded on
+that path and executes no Rayon work.
 
 ## Create a table
 
@@ -60,12 +69,37 @@ All options are optional; `diskann()` uses these defaults:
 | `alpha` | 1.2 | Finite pruning factor, at least 1. |
 | `cache_bytes` | 67108864 | Adapter/query workspace budget in bytes. |
 | `max_visits` | 65536 | Conservative per-operation/traversal work limit. |
+| `quantization` | `auto` | Navigation code policy: `auto`, `none`, `sq8`, `sq4` or `pq`. |
 
 Duplicate and unknown options are errors. Degree must be between 2 and 10000.
 List sizes must be positive and no greater than `max_visits`, which is at most
 `u32::MAX`. Cache values below 4096 are rejected. These options define the
 declaration descriptor; a graph built for one declaration is never published into
 a table with a different one.
+
+`quantization` chooses how the build stores **navigation** codes; it never changes
+stored vectors, eligibility, or the distance computed for a returned row - only
+which candidates navigation reaches. The default `auto` resolves
+per declaration to:
+
+* `sq8` for `dim <= 256` (one unsigned 8-bit code per dimension, plus a 4-byte
+  cosine compensation);
+* `sq4` for `dim >= 257` while one 3,840-byte slab still holds one whole code -
+  `dim <= 7680` for squared L2 and `dim <= 7672` for cosine;
+* `pq` above those ceilings, storing one product-quantization code byte per
+  4-dimensional subspace.
+
+An explicit `sq8` accepts at most 3,840 L2 / 3,836 cosine dimensions and an
+explicit `sq4` at most 7,680 / 7,672; a wider declaration is rejected when the
+table is declared. An explicit `pq` is accepted at any dimension; a generation
+with fewer than 256 vectors uses the smallest valid codebook and falls back to a
+scalar code when one fits in a slab. `quantization=none` disables navigation codes entirely: it
+traverses with exact canonical FP32 vectors and writes **zero** rows to the code
+table. If a build's numeric envelope cannot represent a valid quantizer (an
+extreme-norm L2 vector overflowing the scalar range, or a tiny positive cosine
+scale whose reciprocal overflows), the builder emits a one-row `effective_kind = 0`
+header instead of failing: the generation then traverses with exact FP32 vectors
+and stores no parameter or code slabs.
 
 There is no HNSW-style preallocated `max_elements`. Sparse public rowids are
 looked up through SQLite's index, and committed version identifiers are monotonic
@@ -82,7 +116,7 @@ and never reused.
 | Import | `index_import_step` (repeat) | Validates and stages bounded graph chunks into a candidate generation. |
 | Validate | `index_validate_step` (repeat) | Re-reads staged rows against the in-memory candidate. |
 | Publish | `index_publish` | One fenced metadata transition makes the candidate the published generation. |
-| Cleanup | `index_cleanup_step` (repeat) | Bounded reclamation of garbage generations and retired history. |
+| Cleanup | `index_cleanup_step` (repeat) | Bounded reclamation of garbage generations, graph nodes, code slabs and retired history. |
 
 Two invariants matter:
 
@@ -95,15 +129,26 @@ Two invariants matter:
 Everything remains inside your database file. There is no sidecar index file, no
 scratch directory, and no background thread started by the extension.
 
-### Published generations (Format 5)
+### Published generations (Format 6)
 
 Every published graph-node row is a single-table record:
-`<table>_diskann_graph_nodes` stores the generation id, the native node id, the
-canonical entry id, the public rowid, the node state, the adjacency and the vector.
-The adjacency column precedes the vector so expansion and identity reads never have
-to walk the payload tail (at large degrees or dimensions the adjacency blob can
-itself span overflow pages, so this is a payload-prefix decision, not a promise
-that every read is page-local).
+`<table>_diskann_graph_nodes` is an ordinary rowid table whose `node_key`
+`INTEGER PRIMARY KEY` packs the generation and the node -
+`(generation_id * 4294967296) + native_local_id` - and stores the canonical entry
+id, the public rowid, the node state, the adjacency and the vector. The adjacency
+column precedes the vector so expansion and identity reads never walk the payload
+tail. At `degree=32` the adjacency is at most 164 bytes, so a live node row is an
+identity prefix plus a small blob and stays inside one 4 KiB page; only the frozen
+start point also carries a `dim * 4`-byte inline vector.
+
+The build relabels nodes in **breadth-first order from the built medoid** in owned
+RAM - appending any unreachable live node in ascending original order - and
+publishes that permutation. Neighbour ids are therefore small, dense and
+locality-preserving: a query expands one node with one packed 4-byte-id adjacency
+blob. The permutation is part of the build's SHA-256 `topology_digest`, so staged
+import/validation can prove the published numbering byte for byte. On the delivery
+campaign's 10,000-node fixtures the table occupied 388-389 B-tree pages (1.59 MB)
+instead of Format 5's 1,433 pages (5.87 MB).
 
 Payload authority is split (see
 [Payload authority and unsupported shadow edits](#payload-authority-and-unsupported-shadow-edits)):
@@ -111,34 +156,35 @@ the node row is authoritative for `public_rowid`, `state` and adjacency, while a
 live node's vector stays canonical in `<table>_diskann_entries`. A live data node
 (`state=0`) therefore carries its entry id, its public rowid and an adjacency blob,
 and its vector column is SQL NULL; its vector is read from the canonical entries
-row by the entry id frozen in the adjacency slot. Only the frozen start point
-(`state=2`, native id equal to the generation's `total_count`) has no entry id or
-public rowid and keeps its vector inline as a bit-copy of the built medoid.
+row by the entry id the node row carries. Only the frozen start point (`state=2`,
+native id equal to the generation's `total_count`) has no entry id or public rowid
+and keeps its vector inline as a bit-copy of the built medoid.
 
 Keeping live vectors canonical is what makes the published node rows page-local:
-a row is a small identity prefix plus the adjacency blob, so the hot graph-route
-read is a single-table point read per expanded node and a single canonical
-`entries` point read per scored candidate, instead of a per-neighbour three-table
-join.
+a row is a small identity prefix plus a packed adjacency blob, so the hot graph-route
+read is a single-table point read per expanded node plus, per scored candidate,
+either one canonical `entries` point read (`quantization=none`) or one
+navigation-code read (quantized), instead of a per-neighbour three-table join.
 
-The adjacency is a blob of 16-byte little-endian slots `(native_local_id,
-entry_id)`. A slot's `entry_id` is zero **only** for the frozen start point; any
-other zero entry, or a non-zero entry on the start point's slot, is corruption.
-Import validates slot count, degree, duplicates, self edges, range and that
-sentinel, and the query path decodes the ids and returns every valid target
-unchanged, so retired nodes and the frozen root stay navigation bridges. The slot's
-`entry_id` is also the canonical scoring key: each expansion's streamed decode
-fills a bounded per-expansion native-to-entry pair cache, and a scored candidate
-reads its vector from `<table>_diskann_entries` by that key. Eligibility is still
-decided from the entries row actually read (the retire-maintained set plus the
-interval rules), never from the slot alone.
+The adjacency is a blob of packed little-endian 4-byte `u32` **native local ids**,
+in the order the builder pruned them; it carries no entry ids. Import validates
+blob length (`% 4 == 0`, at most `physical_degree * 4`), id range, duplicates and
+self edges, and the query path decodes every id and returns valid targets
+unchanged, so retired nodes and the frozen root stay navigation bridges. A scored
+candidate's canonical entry id comes from its own node row, so eligibility is
+still decided from the canonical `entries` row actually read (the retire-maintained
+set plus the interval rules), never from an adjacency id.
 
-A generation's retired versions are recorded in a ninth shadow table,
+A generation's retired versions are recorded in
 `<table>_diskann_generation_retired` (WITHOUT ROWID, primary key
-`(generation_id, entry_id)`). It is written in the same journaled transition that
-decrements the generation's `eligible_count` when a supported UPDATE/DELETE
-retires an already-imported version, and by import itself when a version was
-already retired before it was imported. For every staged or published generation:
+`(generation_id, entry_id)`), and each row also carries the retired version's
+`native_local_id`. The set is loaded with one indexed join to the published graph
+node on `(generation_id, entry_id)`, so a swapped or bogus stored native id fails
+closed with `SQLITE_CORRUPT` instead of silently re-labelling a bridge. It is
+written in the same journaled transition that decrements the generation's
+`eligible_count` when a supported UPDATE/DELETE retires an already-imported
+version, and by import itself when a version was already retired before it was
+imported. For every staged or published generation:
 
 ```
 COUNT(generation_retired rows for generation g) == total_count - eligible_count
@@ -147,16 +193,50 @@ COUNT(generation_retired rows for generation g) == total_count - eligible_count
 Import validation and publication assert that equality for the candidate, and the
 start of every graph-route query asserts it for the published generation;
 count-changing tampering with either side fails closed with `SQLITE_CORRUPT`.
-Bounded cleanup reclaims a garbage generation's retired rows and graph nodes in
-the same bounded steps, so the equality intentionally does not hold while a
-generation is being reclaimed.
+Bounded cleanup reclaims a garbage generation's retired rows, graph nodes and code
+slabs in the same bounded steps, so the equality intentionally does not hold while
+a generation is being reclaimed.
 
-Format 5 has nine shadow tables per index: `<table>_diskann_meta`,
+#### Quantized navigation codes
+
+A quantized generation also stores navigation codes in its tenth shadow table,
+`<table>_diskann_generation_codes` (rowid table, `slab_key INTEGER PRIMARY KEY` =
+`(generation_id * 4294967296) + slab_id`, `payload BLOB` of 1-3,840 bytes). The
+builder packs one generation as:
+
+* `slab_id = 0`: one fixed 64-byte little-endian `CodeHeader` - magic `VLQ6`,
+  `header_version = 2`, `effective_kind` (`0` none, `1` SQ8, `2` PQ, `3` SQ4),
+  metric tag, dimension, population, code stride, vectors per slab, parameter chunk
+  count, code slab count, PQ geometry, parameter byte length, the 64-bit
+  `params_hash64` parameter checksum, a reserved-zero `codes_hash64`, and the
+  trailing 64-bit `header_hash64`;
+* `slab_id = 1..=param_chunks`: the raw serialized quantizer parameters in
+  consecutive `<= 3,840`-byte chunks;
+* the remaining slabs: raw packed codes, exactly `slab_vec_count * code_stride`
+  bytes each, with no per-slab tag or checksum.
+
+This v2-tagless layout keeps query-time code integrity cheap. The header and the
+parameter chunks are authenticated by `vlq6_hash64`, while every code slab byte is
+committed to the build digest (SHA-256 over the topology, including the BFS
+permutation and every slab) and compared byte for byte against the owned candidate
+during staged validation before publication. At query time each read slab is
+checked for its exact expected byte length and, on the SQL routes, for
+`typeof(payload) = 'blob'`; a cosine generation also re-checks its compensation
+finiteness, a reduced-`K` PQ generation checks `code < K`, and every generation
+runs a one-seek check that no undeclared trailing slab exists. Section
+[Payload authority and unsupported shadow edits](#payload-authority-and-unsupported-shadow-edits)
+states exactly which post-publication code edits a query can and cannot observe.
+
+`quantization=none` stores no code rows at all, and a numeric-envelope fallback
+stores exactly one `effective_kind = 0` header row with no parameter or code
+slabs; both cases traverse with exact canonical FP32 vectors.
+
+Format 6 has ten shadow tables per index: `<table>_diskann_meta`,
 `_entries`, `_current`, `_generations`, `_graph_nodes`,
-`_generation_retired`, `_jobs`, `_snapshot_map` and `_txn`. Format 4 had the
-same layout without `_generation_retired` (eight tables). All nine are registered
-shadow-table suffixes of the virtual table (the module's `xShadowName` accepts
-each one), and none is an editing or import API — see
+`_generation_codes`, `_generation_retired`, `_jobs`, `_snapshot_map` and
+`_txn`. Format 5 had the same layout without `_generation_codes` (nine tables).
+All ten are registered shadow-table suffixes of the virtual table (the module's
+`xShadowName` accepts each one), and none is an editing or import API - see
 [Payload authority and unsupported shadow edits](#payload-authority-and-unsupported-shadow-edits).
 
 ### Visibility while a generation is pending
@@ -395,8 +475,11 @@ building/importing, 3 validating, 4 validated, 5 completed, 6 abandoned), and
   `active_job: null` and a `published_generation`. `pending_count` is NOT
   necessarily 0 - it counts canonical rows the published generation does not cover,
   which includes everything written after the captured cutoff. Import and validation
-  cursors count native graph nodes: the captured population plus the retained
-  frozen root.
+  cursors count **units**, where one unit is one staged row: `node_count`
+  (the captured population plus the retained frozen root) plus `code_row_count`
+  (the quantization header, parameter chunks and code slabs; zero on an
+  unquantized generation). Both cursors must reach `total_units` before
+  `index_publish` accepts the candidate.
 * A lost candidate (worker killed, connection closed, job superseded) needs
   `index_restart` with a fresh fence and a new build rather than reusing partial
   SQL progress. `index_cancel` abandons the job; `index_cleanup_step` reclaims
@@ -493,13 +576,19 @@ must be 1. The result is bounded JSON describing the candidate:
 
 ```json
 {"candidate_token":"cand:...","population":10000,"node_count":10001,"root":10000,
- "medoid_ordinal":123,"edge_count":320032,"input_hash":"...","config_hash":"...",
+ "medoid_ordinal":123,"edge_count":320032,"code_row_count":340,
+ "effective_quantizer":3,"total_units":10341,"input_hash":"...","config_hash":"...",
  "candidate_hash":"...","retained_bytes":409152,"stats":{...}}
 ```
 
 `root` is the native frozen start point (equal to the population), and native
 node IDs `0..population-1` are ordinary data. An empty population produces an
-explicit empty generation with no native constructor call.
+explicit empty generation with no native constructor call. `code_row_count` is
+the number of `diskann_generation_codes` rows this candidate staged (header,
+parameter chunks and code slabs; `0` for an unquantized generation),
+`effective_quantizer` is the stored code tag (`0` none or overflow fallback, `1`
+SQ8, `2` PQ, `3` SQ4), and `total_units` is `node_count + code_row_count`, the
+exact number of rows the import and validation cursors consume.
 
 ### Status
 
@@ -511,7 +600,7 @@ Read-only and bounded (no corpus count, no vector scan); it performs no recovery
 writes and can be called on a read-only connection:
 
 ```json
-{"format":5,"index_uuid":"idx:...","canonical_count":10100,
+{"format":6,"index_uuid":"idx:...","canonical_count":10100,
  "pending_count":100,"eligible_count":10000,"retired_count":3,"revision":412,
  "published_generation":7,"published_count":10000,"published_source_count":10000,
  "published_source_hash":"...","candidate_generation":null,"active_job":null,
@@ -526,9 +615,11 @@ writes and can be called on a read-only connection:
 
 `pending_count = canonical_count - eligible_count` is the number of stored rows
 that no published generation currently covers. It is the freshness backlog.
-`format` is the durable layout version (5 for this build). The deferred layout
+`format` is the durable layout version (`6` for this build). The deferred layout
 is experimental and has never shipped, so a database from an older experimental
-build fails closed at connect time and must be recreated.
+build (Format 1 through Format 5, or an unreleased v1-tagged Format-6 development
+build) fails closed at connect time with `SQLITE_CORRUPT` before any mutation and
+must be recreated.
 
 ## Query
 
@@ -567,26 +658,49 @@ fallback, so approximate and exact paths agree on eligibility. Navigation may
 read retired immutable vectors as bridges, but they cannot appear as results. An
 empty published population returns an empty result even when rows are pending.
 
-Format 5 changes how the traversal route proves liveness: it reads the published
-node row (identity, state, adjacency), decides eligibility from the per-generation
-retired table instead of joining `entries` and `current` for every neighbour and
-every scored candidate, and reads a scored live candidate's vector from canonical
-`entries` by the entry id its adjacency slot carries. On supported data this is
-strictly equivalent to the join rule - same rowids, order and distance bits, on
-every route and at every budget. The exact routes keep the indexed `current` join
-and read the canonical `entries` payload through it; the fallback route used when
-the retired set cannot be admitted still joins both tables and keeps HEAD's
-`current`-based classification. The unsupported states in which a direct shadow
-edit can make those routes disagree are enumerated in
+Format 6 changes how the graph route proves liveness and where a scored vector
+comes from. It reads the published node row (identity, state, adjacency), decides
+eligibility from the per-generation retired table instead of joining `entries` and
+`current` for every neighbour and every scored candidate, and reads a scored
+candidate's canonical vector from `entries` by the entry id its own node row
+carries.
+
+When the generation stores navigation codes (`quantization=auto|sq8|sq4|pq`),
+traversal scores the cheap quantized code and keeps only a bounded top-`R` set of
+candidate local ids - `R = (2*k).max(20)` for SQ8, `(3*k).max(24)` for SQ4,
+`(4*k).max(L)` for PQ, always capped at the eligible count. Exact FP32 **rerank**
+then re-reads those at most `R` canonical `entries` vectors with the same Highway
+kernel the exact routes use, and validates the full canonical rules (node
+identity, canonical interval, retirement-set agreement and `current` membership)
+on every reranked candidate before truncating to `k`; the accepted rows are
+projected and validated again. Returned distances are therefore canonical FP32 with zero ULP
+mismatch: a navigation code can never fabricate a rowid, return a retired row or
+emit an approximate or NaN distance. `quantization=none` - and every
+numeric-envelope fallback - skips codes entirely and scores canonical FP32 vectors
+on the traversal route through a two-table node/entries read.
+
+On supported data this is strictly equivalent to the join rule - same rowids,
+order and distance bits, on every route and at every budget. The exact routes keep
+the indexed `current` join and read the canonical `entries` payload through it;
+the fallback route used when the retired set cannot be admitted still joins both
+tables and keeps HEAD's `current`-based classification. Navigation codes are
+operation-local: a query bulk-loads them when they are small, memoizes touched
+slabs on demand for large generations, and degrades to uncached streaming - or to
+exact FP32 traversal when the workspace cannot fit the code slice - under tight
+`cache_bytes`; nothing code-related is cached across queries. The unsupported
+states in which a direct shadow edit can make those routes disagree are enumerated
+in
 [Payload authority and unsupported shadow edits](#payload-authority-and-unsupported-shadow-edits).
 
 Projected vector bytes are materialized from the canonical `entries` payload (the
 frozen start point from its node row) together with their distances, so a later
 same-connection update cannot mix an old distance with a changed vector. A query also verifies two stamps before it returns rows -
 SQLite's total-change counter and a shadow-schema `(count, sum(rootpage))` stamp
-over the nine shadow names - so a same-connection DML write, or a shadow-table
+over the ten shadow names - so a same-connection DML write, or a shadow-table
 rename/drop/CTAS-recreation, committed while the query runs fails closed with
-`SQLITE_BUSY` instead of returning a time-mixed answer. The guarantee covers
+`SQLITE_BUSY` instead of returning a time-mixed answer. Both stamps are read by
+one prepared statement that is reused across capture and verification, and that
+statement binds all ten shadow names once. The guarantee covers
 changes observed after both stamps are captured; a write that lands before the
 captures complete is absorbed into the operation's snapshot (an enumerated
 unsupported-state behaviour). Cursors retain a SQLite snapshot anchor; close them
@@ -595,63 +709,81 @@ isolation and `SQLITE_BUSY_SNAPSHOT` rules.
 
 ## Payload authority and unsupported shadow edits
 
-Format 5 splits payload authority by field, independently of the route:
+Format 6 splits payload authority by field, independently of the route:
 
 * **Query-time payload authority:** the published node row is authoritative for
   `public_rowid`, `state` and adjacency on every route (including the
   three-table fallback and the exact routes' identity checks), while **live
-  vectors are authoritative in canonical `entries`** and are read by the scored
-  candidate's entry id on every route. Only the frozen start point keeps its
-  vector inline and reads it from its node row. The traversal route scores a live
-  candidate with one canonical `entries` point read; the exact and projection
-  routes read canonical `e.vector` through their indexed join; the fallback
-  projects `e.vector` for live rows and `n.vector` for the frozen start point.
-  Authority is therefore route-independent, and `entries.vector` damage is
-  query-visible again exactly as it was in Format 4.
+  vectors are authoritative in canonical `entries`** and are read by the entry id
+  the node row carries on every route. Only the frozen start point keeps its
+  vector inline and reads it from its node row. On `quantization=none` the
+  traversal route scores a live candidate with one canonical `entries` point
+  read; the exact and projection routes read canonical `e.vector` through their
+  indexed join; the fallback projects `e.vector` for live rows and `n.vector` for
+  the frozen start point. Authority is therefore route-independent.
+* **Quantization codes are navigation hints, never payload authority.** No returned
+  distance, rowid or liveness decision is derived from a code byte. On a quantized
+  generation (`auto|sq8|sq4|pq`) canonical `entries`, its creation/retirement
+  interval and `generation_retired` agreement - plus the `current` mapping
+  (`c.entry_id == n.entry_id`) - are validated on **every top-`R` reranked
+  candidate before truncation to `k`** and again on all `k` projected rows. A
+  quantized query can therefore never return a retired row, fabricate a rowid, or
+  emit an approximate or NaN distance.
 * **Canonical `entries` and `current` are authoritative for ingest, build,
   snapshot/import validation and publication**, exactly as before. The frozen start
   point follows the same rule Format 4 already used for its frozen vector.
 
 A practical consequence is that query-time corruption detection covers both halves
 of the split: damaged published node `public_rowid`/`state`/adjacency payloads
-and every canonical vector read a query actually scores fail closed inside the
-query (every read keeps its type, length, role and interval guards), while
-canonical-row damage the query never scores is caught by the next
-snapshot/build/import validation - only for the versions that validation actually
-reads. Snapshot capture and import validation materialize a bounded, ordered window
-of versions and stop when the expected population is reached, so a trailing retired
+and every canonical vector read a query actually uses fail closed inside the query
+(every read keeps its type, length, role and interval guards), while canonical-row
+damage the query never reads is caught by the next snapshot/build/import
+validation - only for the versions that validation actually reads. On a quantized
+generation the canonical half narrows to the reranked top-`R` set and the returned
+`k` rows: a node that is only scored from its navigation code is never canonical
+authority, so damage there is recall-only and is covered by
+`quantization=none`, by the exact routes, and by the next build or validate.
+Snapshot capture and import validation materialize a bounded, ordered window of
+versions and stop when the expected population is reached, so a trailing retired
 version can be skipped; canonical edits that satisfy those identity/window checks
 are not errors, they change what a later build captures.
 
-**Supported states are strictly equivalent.** For every state reachable through
-the supported SQL surface - INSERT/UPDATE/DELETE (including statement and
-savepoint rollback), the native batch INSERT, and the control/build/publication
-calls - and for a connection with no write during the operation, every KNN query
-returns the same rowids, in the same order, with the same distance bits as the
-previous deferred backend, on every route and at every budget, including tight
-budgets that force the three-table fallback. Recall is unchanged, and
-`max_visits` outcomes are unchanged because owner visits for the same traversal
-are unchanged.
+**Supported states are strictly equivalent within one declaration.** For every
+state reachable through the supported SQL surface - INSERT/UPDATE/DELETE
+(including statement and savepoint rollback), the native batch INSERT, and the
+control/build/publication calls - and for a connection with no write during the
+operation, every KNN query returns the same rowids, in the same order, with the
+same distance bits on every route and at every budget, including tight budgets
+that force the three-table fallback or decline the quantizer slice.
+`quantization=none` additionally matches Format 5's results byte for byte, while a
+quantized declaration returns canonical FP32 distances for the rows it selects
+(never a retired or fabricated row) with recall tracked within the measured
+bounds. `max_visits` outcomes are unchanged because owner visits for the same
+traversal are accounted the same way.
 
 Everything below is reachable **only** by direct shadow-table writes,
 shadow-table DDL, or reentrant host callbacks. None of it is reachable through
 the supported API. The previous backend observed several of these through its
 per-read `entries`/`current` joins (typically by erroring or excluding a row);
-the rows below state what Format 5 does instead and where, if anywhere, the state
+the rows below state what Format 6 does instead and where, if anywhere, the state
 is caught.
 
-| Unsupported state | Format 5 behaviour | Limit / where caught |
+| Unsupported state | Format 6 behaviour | Limit / where caught |
 |---|---|---|
-| `entries.vector` damaged after publication (shadow UPDATE or `sqlite3_blob_write`) | query-visible `SQLITE_CORRUPT` on the scored canonical read, exactly like Format 4 and the baseline's per-read join: the traversal route scores every candidate from `entries`, and the exact, fallback and projection routes read canonical `e.vector` too | entries a query never scores are caught by the next snapshot/build/import validation, for the versions it reads; a same-length finite-byte rewrite is not detectable by type/length guards (the B1-accepted class) |
-| `entries.retired_revision` edited, with or without deleting or restoring the matching `current` row | **retire-direction** (an unbooked retirement revision on a live entry, or a booked entry whose revision is cleared): the traversal route fails closed with `SQLITE_CORRUPT` on a scored row - interval bounds first (creation inside the snapshot, retirement after creation and no later than the anchored metadata revision), then exact agreement between the entries revision and the retire-maintained set, where a present revision outside the set and a set member with a NULL revision are both corruption. The fallback fails closed for a still-current entry carrying any retirement revision and excludes a non-current entry as a deleted bridge (HEAD's classify asymmetry); the exact routes restore HEAD's `retired_revision IS NULL` interval rule, so a current entry carrying a revision is corruption. A correctly booked non-current bridge stays navigable and is never returned. **Un-retire variant with a restored `current` row:** the traversal route still fails closed, while the fallback and the exact point/small-`IN` shapes serve the stale row as HEAD's join would and the unfiltered exact shape fails its population/`eligible_count` guard exactly as HEAD does | **fail-closed on the traversal route; route-divergent where HEAD is permissive**, and never a wrong row for the traversal route; pinned per variant on all routes, including scored-but-not-returned cases |
-| `current` row deleted or repointed without retiring the version | the traversal route does not observe the edit and can accept the row, then fails closed with `SQLITE_CORRUPT` at the accepted-row projection, so the row is never returned; exact point/`IN` probes observe the edit and exclude the row; an unfiltered exact scan fails closed on its population/identity checks; the three-table fallback observes the edit | documented divergence: the traversal route no longer reads `current`, which is exactly the per-neighbour join this format removes |
-| Count-changing tamper with `generation_retired` or the generation counters | traversal-route queries fail closed with `SQLITE_CORRUPT` at the operation-start count invariant; exact routes keep their `current`/population behaviour | pinned per variant; a **count-preserving** substitution of one retired id for another passes the count - the substituted node is scored, so the fast-route retirement-bookkeeping rule fails closed at scoring time whenever it is scored (and the accepted-row projection fails closed otherwise), so stale bytes are not returned |
-| Published node row deleted, then traversed | `SQLITE_CORRUPT` on the actual adjacency/state/identity read (the start point's vector for the frozen root) | a deleted edge target the traversal never visits can go unobserved; import validated every slot. A live row's vector column is not query authority on the traversal route; the fallback's role check still requires it to be NULL |
-| Reentrant same-connection write, or shadow-object-relocating DDL (rename, drop, CTAS recreation) during an operation | fails closed with `SQLITE_BUSY` and no rows, from the two stamps: SQLite's total-change counter and a shadow-schema `(count, sum(rootpage))` stamp over the nine shadow names | the guarantee covers changes observed after both stamps are captured; a write that lands before the captures complete is absorbed (next row) |
+| `entries.vector` damaged after publication (shadow UPDATE or `sqlite3_blob_write`) | on a quantized generation every candidate that reaches top-`R` is reranked from its canonical `entries` vector under the usual type/length/identity/interval guards, so damage on a reranked or returned row fails closed with `SQLITE_CORRUPT`; a node that is only scored from its navigation code is never read canonically. `quantization=none`, the exact and fallback routes, and the accepted-row projection read canonical `e.vector` as before | entries a query never reranks or projects are caught by the next snapshot/build/import validation, for the versions it reads; a same-length finite-byte rewrite is not detectable by type/length guards (the B1-accepted class) and is recall-only on quantized navigation |
+| `entries.retired_revision` edited, with or without deleting or restoring the matching `current` row | **retire-direction** (an unbooked retirement revision on a live entry, or a booked entry whose revision is cleared): a reranked candidate fails closed with `SQLITE_CORRUPT` - interval bounds first (creation inside the snapshot, retirement after creation and no later than the anchored metadata revision), then exact agreement between the entries revision and the retire-maintained set, where a present revision outside the set and a set member with a NULL revision are both corruption. `quantization=none` keeps the Format-5 traversal rules; the exact routes keep HEAD's `retired_revision IS NULL` interval rule; the fallback keeps its classify asymmetry; a correctly booked non-current bridge stays navigable and is never returned because rerank keeps only live rows. **Un-retire variant with a restored `current` row:** a reranked candidate still fails closed, while the fallback and the exact point/small-`IN` shapes serve the stale row as HEAD's join would and the unfiltered exact shape fails its population/`eligible_count` guard exactly as HEAD does | **fail-closed on every reranked and returned row and on `quantization=none`; unobserved for a navigation-only node that never enters top-`R`**, route-divergent where HEAD is permissive, and never a wrong row for a quantized result; pinned per variant |
+| `current` row deleted or repointed without retiring the version | on a quantized generation all top-`R` reranked candidates validate `c.entry_id == n.entry_id` **before truncation to `k`**, so a deleted or repointed `current` row fails closed with `SQLITE_CORRUPT` even when the affected candidate is a runner-up that would not be returned; the `k` projected rows are validated again. `quantization=none` keeps Format-5's projection-time detection; exact point/`IN` probes observe the edit and exclude the row; an unfiltered exact scan fails closed on its population/identity checks; the three-table fallback observes the edit | documented divergence: the traversal route no longer joins `current` per neighbour, which is exactly the join this format removes; quantized generations additionally observe it on the whole top-`R` set |
+| Count-changing tamper with `generation_retired` or the generation counters | graph-route queries fail closed with `SQLITE_CORRUPT` at the operation-start count invariant. `load_retired` additionally joins `generation_retired` to the published node on `(generation_id, entry_id)` and fails closed on a swapped `native_local_id`, a missing node, a non-`state=0` node or an out-of-range id (this join costs nothing when `retired_count == 0`); exact routes keep their `current`/population behaviour | a **count-preserving** substitution of one retired id for another passes the count, but the substituted node's rerank validates its own set membership, so it is never returned; navigation-only misclassification of a bridge is recall-only |
+| Published node row deleted, then traversed | `SQLITE_CORRUPT` on the actual adjacency/state/identity read (the start point's vector for the frozen root); on a quantized generation a deleted row that reaches top-`R` also fails the rerank node read | a deleted edge target the traversal never visits or scores can go unobserved; import validated every adjacency id. A live row's vector column is not query authority on the traversal route; the fallback's role check still requires it to be NULL |
+| Reentrant same-connection write, or shadow-object-relocating DDL (rename, drop, CTAS recreation) during an operation | fails closed with `SQLITE_BUSY` and no rows, from the two stamps: SQLite's total-change counter and a shadow-schema `(count, sum(rootpage))` stamp over the ten shadow names | the guarantee covers changes observed after both stamps are captured; a write that lands before the captures complete is absorbed (next row) |
 | Write landing between the metadata anchor opening and the completed stamp captures | absorbed into the operation's snapshot: the query runs on a self-consistent post-write state instead of `SQLITE_BUSY`. The pinned fixture's outcome is the traversal route accepting a row whose accepted-row projection then fails closed | other collateral outcomes, including ordinary SQL errors, remain possible in this window |
-| Root-preserving shadow-definition change (column rename, `ADD COLUMN ... GENERATED ... VIRTUAL` substitution) | the stamps do not move; routes that read the altered column serve the substituted values - for example a generated substitution on `public_rowid` is served as altered labels by an unprojected graph query and fails closed at the accepted-row projection when projected, while a substitution on the no-longer-query-read live vector column changes no served row - so there is **no** wrong-rows guarantee for this class | enumerated undetected divergence; a fresh statement after the change fails closed through the schema validation |
+| Root-preserving shadow-definition change (column rename, `ADD COLUMN ... GENERATED ... VIRTUAL` substitution) | the stamps do not move; routes that read the altered column serve the substituted values, while a substitution on the no-longer-query-read live vector column changes no served row - so there is **no** wrong-rows guarantee for this class. In Format 6 both `NodeScore` (two-table) and `RerankPoint` (three-table) cross-check `e.public_rowid == n.public_rowid`, so a generated substitution on `graph_nodes.public_rowid` fails closed with `SQLITE_CORRUPT` during scoring/rerank even when the query is unprojected, not only at the accepted-row projection | enumerated undetected divergence for every other substituted column; a fresh statement after the change fails closed through the schema validation |
 | Permutation of shadow-table names that preserves the aggregate `rootpage` sum (for example an `entries`<->`current` swap) | for the pinned `entries`<->`current` swap the swapped `entries` name has no `vector`/`created_revision` column, so the vector-bearing exact-point, small-`IN`, unfiltered-exact and three-table fallback plans all fail closed at the collateral reprepare with an ordinary `no such column` SQL error and serve no rows (the pre-lean stale-row outcome required the inline-vector payload); a permutation that preserves every column a route reads can still compile and is not detected | enumerated undetected divergence; deterministic probes pin every documented outcome per route |
-| Reentrant `sqlite3_blob_write` or second-connection UPDATE on a scored canonical vector mid-operation | the in-flight statement keeps its SQLite snapshot (pre-mutation bytes); a fresh statement reads the rewritten bytes, and a same-length finite rewrite passes the type/length guards, so no query-time detection is promised for the second-connection case (the B1-accepted same-length-rewrite class). A same-connection write fails closed with `SQLITE_BUSY` through the change counter | pinned per class; the published node table is `WITHOUT ROWID`, so `sqlite3_blob_write` cannot open its payload either |
+| Published adjacency or node payload rewritten in place with the same length (shadow UPDATE or `sqlite3_blob_write`) | the expansion decoder validates `length % 4 == 0`, at most `physical_degree` entries, every id `<= root`, no self edge and no duplicate, and fails closed with `SQLITE_CORRUPT` otherwise. A rewrite that stays structurally valid changes which nodes the traversal visits - recall-only, exactly like a graph edit - while identity, state and `public_rowid` are re-read per node, so a relabelled node still fails the identity/role checks and cannot fabricate a returned rowid | structurally valid same-length adjacency rewrites are not detectable and are this row's B1 class; the node row is an ordinary rowid table in Format 6, so a host `sqlite3_blob_write` can open its payload (Format 5's `WITHOUT ROWID` node table could not) |
+| Reentrant `sqlite3_blob_write` or second-connection UPDATE on a scored canonical vector mid-operation | the in-flight statement keeps its SQLite snapshot (pre-mutation bytes); a fresh statement reads the rewritten bytes, and a same-length finite rewrite passes the type/length guards, so no query-time detection is promised for the second-connection case (the B1-accepted same-length-rewrite class). A same-connection write fails closed with `SQLITE_BUSY` through the change counter | pinned per class. On a quantized generation the rewrite is observed by the top-`R` rerank, which is canonical authority for every row the query can return |
+| `generation_codes` header or parameter chunk edited after publication | `SQLITE_CORRUPT` at query start: the 64-byte header is authenticated by `header_hash64` and every parameter chunk by `params_hash64`, and `header_version` must be `2` with a zero reserved `codes_hash64`; magic, version, reserved byte, geometry and population/dimension/metric mismatches all fail closed | header/parameter damage is always observed by a quantized query; the generation fails closed rather than silently losing navigation codes |
+| Structurally valid same-length rewrite of **code-slab bytes** after publication | **recall-only, like `entries.vector`**: a query verifies each slab's exact expected byte length, the SQL routes' `typeof(payload) = 'blob'`, cosine compensation finiteness, PQ `code < K` bounds and the one-seek trailing-slab absence, then scores navigation codes; changed bytes change only which candidates reach top-`R`, never a distance or rowid, because every returned row is reranked from canonical FP32 with the full canonical validation described above. Wrong length, non-blob storage on the SQL routes, a missing touched slab, a non-finite cosine compensation, an out-of-range PQ code or an undeclared trailing slab still fails closed with `SQLITE_CORRUPT` | same-length code-byte rewrites are explicitly not detectable (v2-tagless drops the per-slab tag); on `MemoizedBlob`/`BlobStreaming`/`SqlStreaming` a missing or short **untouched** slab is naturally unobserved until touched, and is caught on touch, on a later `InMemory` bulk load, or by the next build/validate. `quantization=none` stores no code rows and is unaffected |
+| Optional `sqlite3_blob_*` internal read path | when the host exposes it, the extension opens `generation_codes.payload` **read-only** (`flags = 0`) and only for internal slab reads; `diskann_entries` is never opened this way, so canonical eligibility SQL is never bypassed. `sqlite3_blob_open` does not fire SQLite's `SQLITE_READ` authorizer callback | a pure optimization: a `SQLITE_OMIT_INCRBLOB` host, or a host that denies the open, routes to bounded SQL slab reads with identical rows and distance bits. A failed `reopen` invalidates and closes the handle; ordinary host errors (`SQLITE_INTERRUPT`, I/O, `SQLITE_NOMEM`, busy/locked/full/auth) propagate verbatim, and only an ambiguous `SQLITE_ABORT`/`SQLITE_ERROR` runs one bounded guarded probe to confirm a missing or malformed slab (`SQLITE_CORRUPT`). Pinned by Debug counters (`blob_opens == blob_closes`) and by forced-error and fallback queries |
 
 These limitations are why the application-facing rule stays unchanged: write
 only through the virtual table. Direct shadow edits are not a supported API, and
@@ -683,24 +815,38 @@ error; nothing is silently truncated.
 
 A query admits its prepared readers from this workspace after the owner
 reservation and, on the graph route, the core scratch floor, with a 256 KiB
-aggregate reserve bound and 16 KiB reserved for transparent reprepare. There are
-five reader shapes: **NodeExpand** (published node identity plus adjacency, no
-vector), **NodeScore** (the canonical `entries` point read by the frozen slot
-entry id, carrying the interval columns and the vector), **NodeIdentity**
-(published node identity columns only - the smallest prefix, used for state/role
-checks, carry misses and decision reads), and the two indexed exact shapes that
-join canonical `entries` and `current`: **ExactUnfiltered** and the **ExactPoint**
-shape shared by point probes, `IN` probes and the accepted-row projection. Every
+aggregate reserve bound and 16 KiB reserved for transparent reprepare. The
+`MEMUSED` sample for a retained shape is taken once at admission and is
+**re-measured only when SQLite reports that the statement reprepared** (the
+statement's `reprepares` counter changed), so an unreprepared reader is never
+measured twice; a re-measure that cannot produce a sample finalizes the reader and
+demotes that shape to its scalar path.
+
+There are five reader shapes: **NodeExpand** (published node identity plus
+adjacency, no vector), **NodeIdentity** (published node identity columns only - the
+smallest prefix, used for state/role checks, carry misses and decision reads), the
+two indexed exact shapes that join canonical `entries` and `current` -
+**ExactUnfiltered** and the **ExactPoint** shape shared by point probes, `IN`
+probes and the accepted-row projection - and **Slot 1**, whose prepared form
+depends on the declared policy. With `quantization=none` Slot 1 is a 9-column
+two-table **NodeScore** read (published node left-joined to canonical `entries`,
+no `current` join), so exact-FP32 traversal scores a candidate in one statement.
+With `quantization != none` Slot 1 is a 10-column three-table **RerankPoint** read
+(node, canonical `entries`, `current`) used by the exact top-`R` rerank, and
+reused without the `current` requirement when a quantized generation declines its
+code slice or stores an `effective_kind = 0` fallback, so the exact-FP32 path
+keeps Format 5's projection-time semantics and never costs a second prepare. Every
 reader is retained only for the duration of one operation and finalized before it
 returns. When a shape cannot be prepared or admitted, that shape silently falls
 back to its scalar prepare/step/finalize path, so admission never changes results.
 
-The graph route admits three more operation-local shapes from the same allowance:
+The graph route admits two more operation-local shapes from the same allowance:
 
 * **The published generation's retired-entry set.** One indexed count, then the
-  sorted ids when the set is non-empty. The load and its validation charge no
-  owner visits. If the set cannot be admitted, the whole query switches to the
-  Format-5-aware three-table reader, which keeps `current`-based eligibility, the
+  sorted ids and native ids when the set is non-empty; a non-empty set is validated
+  against the published graph nodes as described above. The load and its
+  validation charge no owner visits. If the set cannot be admitted, the whole query
+  switches to the three-table reader, which keeps `current`-based eligibility, the
   root-only inline payload and canonical `e.vector` projection, so no eligibility
   rule weakens at any budget.
 * **A fixed-capacity carry of accepted-row rowids**, at most the effective search
@@ -709,18 +855,33 @@ The graph route admits three more operation-local shapes from the same allowance
   results. At tight budgets the allowance can decline it - declining never closes
   admission for anything else - and the final loop performs ordinary charged
   identity reads instead; correctness and visit totals are unchanged either way.
-* **A per-expansion native-to-entry pair cache**, fixed at one 16-byte pair per
-  physical-degree slot plus container slack and charged last with the same
-  non-closing decline. The streamed adjacency decoder fills it directly, so a
-  scored candidate resolves its canonical entry id without a second read; the
-  transient decode footprint stays at the owner's existing per-slot term (16-byte
-  slot copy plus an 8-byte streamed id). When the allowance declines it, or the
-  Debug-only hook forces it off, scoring takes one `NodeIdentity` read per scored
-  id at the same owner-visit charge (zero additional visits), so results, order
-  and `max_visits` outcomes are unchanged either way.
 
 None of these shapes is a cross-query cache: all are cleared at operation end, and
-no vector payload is retained between queries.
+no vector payload or code buffer is retained between queries.
+
+**The quantizer slice is admitted separately, after the readers.** The reader
+bound and policy above are unchanged; a quantized generation then uses its own
+post-reader surplus and admits, in order, the exact top-`R` rerank buffer, the
+scorer's retained state (a scalar scorer keeps only the encoded query code and a
+few floats after its temporary quantizer is dropped; a PQ scorer keeps only its
+lookup table) and the operation's code store:
+
+* **`InMemory`** - when the generation's packed codes total at most 1.5 MB, one
+  sequential scan verifies every slab's storage type and exact length and copies
+  all raw codes into one owned buffer.
+* **`MemoizedBlob`** - for larger generations, the slabs a query touches are read
+  on demand through a read-only incremental BLOB handle into one preallocated buffer,
+  at most once per touched slab, so untouched slabs cost no I/O and a
+  non-consecutive revisit costs no second read.
+* **`BlobStreaming` / `SqlStreaming`** - when the surplus cannot hold the whole
+  generation, one bounded slab scratch is reused, read either through the
+  incremental BLOB handle or through one bounded SQL statement.
+
+If even that does not fit, the generation **declines quantization and traverses
+exact canonical FP32**, so a tight query never fails merely because its navigation
+codes did not fit. The store choice follows only from size and budget; all four
+routes produce identical rows, order and distance bits. Every code structure is
+strictly operation-local and released before exact rerank reads a canonical row.
 
 The build has a separate, explicit `memory_budget_bytes` covering the owned
 snapshot copy, native provider storage (including the frozen dense buffer), graph
@@ -754,52 +915,87 @@ the host asserts the identity
 
 ```
 total statement executions == setup reads + expansions + scored candidates
-                            + decision reads + projection reads
+                            + decision reads + rerank reads + projection reads
 ```
 
-where
+for the route under test, where
 
 * **setup reads** are the fixed non-traversal executions (metadata, generation,
-  root node, retired count, root identity, root state, root decision, stamp
-  capture, stamp verification - nine on that fixture; other routes and
+  root node, retired count, root identity, root state, root decision, code header,
+  trailing-slab probe, stamp capture, stamp verification; other routes and
   scalar-only admissions keep their own counts);
 * **expansions** are adjacency reads, one per expanded node;
-* **scored candidates** are canonical `entries` point reads by the frozen slot
-  entry id (batch scoring charges its rowid and vector visits exactly as before;
-  the root is served from its node row);
+* **scored candidates** are candidate scoring reads: a canonical `entries` point
+  read per scored candidate on `quantization=none`, or a navigation-code read per
+  scored candidate on a quantized generation (the root is served from its node
+  row, and batch scoring charges its rowid and vector visits exactly as before);
 * **decision reads** are the post-processing `rowid()` resolutions, which equal
   the effective search list on that fixture;
+* **rerank reads** are the exact top-`R` rerank reads on a quantized generation -
+  at most `R = (2*k).max(20)` for SQ8, `(3*k).max(24)` for SQ4 and
+  `(4*k).max(L)` for PQ, capped at the eligible count - and zero on
+  `quantization=none`, on a declined quantizer slice and on an
+  `effective_kind = 0` fallback;
 * **projection reads** are the accepted-row projections. Every public
   `knn_search(embedding, ...)` references the vector column, so the adapter
   always materializes each accepted row and this term equals k.
 
-Admitting and loading the retired set, admitting the carry, and admitting the pair
-cache, charge no owner visits. The carry resolves the final top-k loop with zero
-SQL while its `rowid()` calls still charge the same owner visits as the previous
-adapter; a carry miss (reachable only when a tight budget disabled the carry)
-performs the ordinary charged identity read. A pair-cache miss (the start point,
-a distance-cache-hit path, or a tight-budget operation whose cache was declined)
-performs the same charged-scope `NodeIdentity` read, so owner-visit totals do not
-depend on the cache being admitted. Owner-visit totals therefore match the previous
-adapter for the same traversal, so `max_visits` outcomes are unchanged. On a
-completed query `prepares == finalizes` after the cursor closes, on success and on
-a deterministic forced-error query.
+Admitting and loading the retired set, admitting the carry, admitting the
+quantizer slice and loading or streaming codes charge no owner visits. The carry
+resolves the final top-k loop with zero SQL while its `rowid()` calls still charge
+the same owner visits; a carry miss (reachable only when a tight budget disabled
+the carry) performs the ordinary charged identity read. On a quantized generation
+an in-RAM liveness decision for an unfiltered query charges one decision visit and
+no SQL, and a filtered query resolves the same `public_rowid` through
+`NodeIdentity`, so owner-visit totals stay exact. The pinned owner-visit totals
+are therefore:
 
-### Optional host-owned pager tuning
-
-SQLite pager memory is separate from both budgets. For an index in `main`, this
-is an explicit application-owned example, not an extension default:
-
-```sql
-PRAGMA main.cache_size = -32768; -- suggested 32 MiB pager budget
+```
+quantization=none:  expansions + 2*scored + decision + 2*k
+quantized:          expansions + 2*scored + decision + rerank_reads
+                    + (project_vector ? k : 0)
 ```
 
-Negative `cache_size` uses KiB. It is a SQLite cache hint, not a hard RSS cap.
-The setting affects other tables in that database on the connection. For an
-attached database, use its schema instead of `main`, and budget concurrent
-connections separately. The extension never silently sets this or changes the
-application's journal, synchronous, spill or mmap policy. Keep durability settings
+where `scored` counts actual cache-miss scoring reads, `decision` is the number
+of post-processing decisions (`<= L` when the liveness hint is available), and
+`rerank_reads` is the number of exact rerank reads. Every visit is checked
+against `max_visits`, so a tight `max_visits` fixture still fails closed with
+`SQLITE_TOOBIG`. `MEMUSED` sampling is reprepare-gated: one sample at admission,
+then a re-measure only when a statement's `reprepares()` value changes, so an
+unchurned query performs a single sample per admitted shape (the native fixture
+asserts `1 <= memused_samples <= 16`). On a completed query
+`prepares == finalizes` and `blob_opens == blob_closes` after the cursor closes,
+on success, on a deterministic forced-error query and on every fallback query.
+
+### Performance tuning (SQLite PRAGMAs)
+
+SQLite pager memory is separate from both vectorlite budgets, and the extension
+**never** changes an application's PRAGMAs - journal, synchronous, spill, cache or
+mmap policy all stay host-owned. The Format-6 measurements in this document were
+taken with host defaults (`cache_size = -2000`, i.e. 2 MiB, and `mmap_size = 0`)
+precisely so they are reproducible without tuning. When the graph and code pages a
+query touches exceed that default cache, the cheapest application-side improvement
+is to raise one of them:
+
+```sql
+PRAGMA main.cache_size = -16384;    -- 16 MiB pager cache
+-- or, for a read-mostly database, let the OS map the file instead:
+PRAGMA main.mmap_size = 268435456;  -- 256 MiB mapping limit
+```
+
+Negative `cache_size` is KiB; both settings are hints, not hard RSS caps. They
+affect every table in that schema on that connection, so budget concurrent
+connections separately, use the attached schema name instead of `main`, and pick
+one setting: a larger `mmap_size` mostly removes page copies on the read path,
+while `cache_size` also helps writers and checkpoints. Keep durability settings
 fixed when comparing builds.
+
+As a sizing example from the delivery campaign at `10,000 x 768` with L=100
+(k=10, WAL/`synchronous=FULL`, `quantization=auto` resolving to SQ4), the default
+2 MiB cache measured **1.154 ms p50** - 4.46x faster than the frozen Format-5
+baseline - and a 16 MiB `cache_size` measured **0.75 ms p50 (6.90x)**. That
+supplementary measurement was diagnostic only: every gated run kept host defaults
+on both sides.
 
 ## Failure, recovery and cleanup
 
@@ -833,7 +1029,7 @@ these are not separate ANN index sidecars. The transaction guarantees above appl
 to DiskANN and ordinary SQLite tables, **not** to HNSW mutations in the same
 transaction.
 
-The nine internal shadow tables, journal-carrier rows, the private atomic function
+The ten internal shadow tables, journal-carrier rows, the private atomic function
 and the candidate token internals are **not a supported editing/import API**.
 Changing them directly can invalidate the index; attempted guard corruption or
 unexpected guard triggers are rejected before or within the mutation, and a
@@ -859,23 +1055,40 @@ DiskANN OneShot at matched inputs and settings; a database merely larger than th
 pager cache does not establish a physical beyond-RAM benchmark. Do not interpret
 the repository's historical HNSW figures as new DiskANN performance results.
 
-### Measured query latency (previous adapter revision, experimental, one host)
+### Measured query latency (Format 6, experimental, one host)
 
-On the release build (Apple M4, macOS arm64, file-backed WAL/FULL, 100 seeded
-queries, k=10, degree 32, build list 100, `cache_bytes` 64 MiB, five interleaved
-AB/BA runs) the SQL `knn_search` p50 fell from **14.276 ms to 1.903 ms** at
-10,000 x 128 with L=10 (7.50x) and from **77.667 ms to 10.749 ms** at L=100 (7.23x),
-with identical recall@10. At 10,000 x 768 the p50 is **2.078 / 6.974 / 12.637 ms**
-at L=10/50/100 (6.2-6.5x versus the previous adapter). The improvement comes from
-preparing a small set of readers once per operation and reusing them, and from
-reading a candidate's identity and vector in one statement.
+The Format-6 campaign (Apple M4, macOS arm64, Release build, file-backed
+WAL/`synchronous=FULL`, **host-default** `cache_size = -2000` and `mmap_size = 0`,
+100 seeded queries, k=10, degree 32, build list 100, `quantization=auto`, five
+interleaved AB/BA pairs, median of per-run p50) measured SQL `knn_search` p50 in
+milliseconds, with the speedup against the frozen Format-5 baseline measured in the
+same session:
 
-Those figures were measured on the adapter revision that introduced reader reuse
-and the merged identity+vector read. Format 5 additionally replaces the
-per-neighbour three-table joins on the traversal route with single-table
-published-node reads (identity/adjacency) plus one canonical `entries` point read
-per scored candidate; its own measurement campaign is recorded with the delivery's
-measurement artifacts, and the numbers above are not Format-5 results.
+| Cell | L=10 | L=50 | L=100 |
+|---|---:|---:|---:|
+| 3,000 x 128 | 0.265 (2.05x) | 0.361 (3.86x) | 0.470 (4.60x) |
+| 10,000 x 128 | 0.417 (1.90x) | 0.546 (4.11x) | 0.711 (5.23x) |
+| 10,000 x 768 | 0.461 (2.17x) | 0.874 (3.58x) | 1.154 (4.46x) |
+
+The baseline p50 was 0.794 / 2.243 / 3.721 ms at 10,000 x 128 and 1.000 / 3.126 /
+5.144 ms at 10,000 x 768. Across `auto`, `sq8`, `sq4`, `pq` and `none`, in both
+metrics and at all three dataset sizes, every one of 90,000 candidate distances
+(108,000 including the baseline rows) matched the extension's exact canonical
+FP32 route bit for bit (0 ULP). Recall@10 for the
+gated modes stayed inside the per-cell `-0.015` bound and their mean deltas were
+positive (`auto` +0.0023, `sq8` +0.0011, `sq4` +0.0005); `quantization=none`
+returned byte-identical results to Format 5 on every cell and wrote 0 code rows.
+
+The 128D cells keep their packed codes in memory (1.28 MB, under the bulk
+threshold), while the 768D cells resolve to SQ4 (3.84 MB) and read touched slabs
+on demand, which is where the L=50/L=100 cost comes from - hence the
+[PRAGMA](#performance-tuning-sqlite-pragmas) note above. The exact opt-out
+(`quantization=none`) runs at 0.79x-0.91x of Format 5's query speed, the accepted
+two-table trade-off for a graph that is now 3.7x smaller on disk
+(388-389 pages versus 1,433 at 10,000 nodes). Maintenance stays build-dominated:
+at 10,000 x 768 the `auto` build took 3.08 s, import 0.17 s, validate 0.11 s and
+publication under 1 ms; the 768D code payload adds about 3.8 MB of staged pages
+with no overflow pages (each slab is at most one page).
 
 These are single-host, warm-cache measurements, not a platform, cold-disk or
 beyond-RAM claim. The SQL surface, the supported-state eligibility rule (published

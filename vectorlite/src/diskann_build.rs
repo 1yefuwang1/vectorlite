@@ -52,6 +52,13 @@ use sha2::{Digest, Sha256};
 mod memory_reader;
 use memory_reader::MemoryStorage;
 
+use crate::{
+    diskann_quant::{
+        resolve_quantizer_plan, train_and_encode, EffectiveQuantizer, QuantizedArtifact,
+    },
+    index_options::QuantizationMode,
+};
+
 pub type BuildResult<T> = Result<T, BuildError>;
 /// Requested stack for the independent native coordinator; admission includes it.
 pub const COORDINATOR_STACK_BYTES: usize = 2 * 1024 * 1024;
@@ -141,10 +148,17 @@ impl BuildMetric {
             Self::CosineNormalized => Metric::CosineNormalized,
         }
     }
-    fn tag(self) -> u8 {
+    pub(crate) fn tag(self) -> u8 {
         match self {
             Self::L2Squared => 0,
             Self::CosineNormalized => 1,
+        }
+    }
+    pub(crate) fn from_tag(tag: u8) -> Option<Self> {
+        match tag {
+            0 => Some(Self::L2Squared),
+            1 => Some(Self::CosineNormalized),
+            _ => None,
         }
     }
 }
@@ -159,6 +173,8 @@ pub struct BuildConfig {
     pub seed: u64,
     /// Exactly one is supported. Zero/auto and parallel construction are rejected.
     pub workers: usize,
+    /// Navigation-code policy resolved once by the shared quantizer plan.
+    pub quantization: QuantizationMode,
 }
 impl BuildConfig {
     fn native_config(&self) -> BuildResult<diskann::graph::Config> {
@@ -188,6 +204,21 @@ impl BuildConfig {
                 "DiskANN owned build requires exactly one native worker".into(),
             ));
         }
+        // SQ8 and SQ4 codes have one fixed stride each, so a dimension above the
+        // tagless slab payload bound can only be declared by Auto/PQ. Fail here,
+        // before any native allocation.
+        if let Some(maximum) = self
+            .quantization
+            .max_dim(self.metric == BuildMetric::CosineNormalized)
+        {
+            if self.dimension > maximum {
+                return Err(BuildError::InvalidConfig(format!(
+                    "DiskANN quantization={} supports at most {maximum} dimensions on this metric; this build requests {}",
+                    self.quantization.as_str(),
+                    self.dimension
+                )));
+            }
+        }
         if !cfg!(target_endian = "little") {
             return Err(BuildError::InvalidConfig(
                 "native DiskANN build requires a little-endian platform".into(),
@@ -211,9 +242,11 @@ impl BuildConfig {
     }
     pub fn digest(&self) -> [u8; 32] {
         let mut hash = Sha256::new();
-        hash.update(b"vectorlite/native-oneshot/0.60.0/config/v1");
+        hash.update(b"vectorlite/native-oneshot/0.60.0/config/v2");
         hash.update((self.dimension as u64).to_le_bytes());
         hash.update([self.metric.tag()]);
+        hash.update(b"quantization=");
+        hash.update(self.quantization.as_str().as_bytes());
         hash.update((self.max_degree as u64).to_le_bytes());
         hash.update((self.construction_l as u64).to_le_bytes());
         hash.update(self.alpha.to_bits().to_le_bytes());
@@ -289,7 +322,15 @@ fn admit_capacity(
     let (_, end) = checked_population(population)?;
     let nodes = end as usize;
     let vector_bytes = mul(config.dimension, 4)?;
-    let retained_upper_bytes = add(
+    // One plan resolution feeds both the retained bound and the encode workspace, so
+    // the quantized artifact is charged exactly once and never double counted later.
+    let plan = resolve_quantizer_plan(
+        config.quantization,
+        config.dimension,
+        config.metric,
+        population as u64,
+    )?;
+    let mut retained_upper_bytes = add(
         size_of::<OwnedTopology>(),
         add(
             mul(add(nodes, 1)?, 8)?,
@@ -299,6 +340,8 @@ fn admit_capacity(
             )?,
         )?,
     )?;
+    retained_upper_bytes = add(retained_upper_bytes, mul(population, size_of::<u32>())?)?;
+    retained_upper_bytes = add(retained_upper_bytes, plan.artifact_retained_upper_bytes()?)?;
     // 0.60.0 aligned stores pad every row to 64 bytes and add 60 bytes per allocation.
     let (provider_vector_bytes, provider_graph_bytes, native_workspace_bytes, runtime_bytes) =
         if nodes == 0 {
@@ -337,6 +380,14 @@ fn admit_capacity(
             ] {
                 workspace = add(workspace, bytes)?;
             }
+            // BFS scratch (the inverse permutation) and the BFS-ordered vector copy
+            // exist only during construction, next to the quantizer's own peak.
+            let bfs = add(
+                mul(population, 4)?,
+                mul(mul(population, config.dimension)?, 4)?,
+            )?;
+            workspace = add(workspace, bfs)?;
+            workspace = add(workspace, plan.encode_workspace_bytes()?)?;
             // Explicit coordinator stack plus conservative runtime/container/allocator
             // allowance. Native infallible allocations still are not NOMEM-safe.
             (vectors, graph, workspace, 6 * 1024 * 1024)
@@ -464,12 +515,16 @@ impl Cancellation {
     pub fn is_cancelled(&self) -> bool {
         self.0.load(Ordering::Acquire)
     }
-    fn check(&self) -> BuildResult<()> {
+    pub(crate) fn check(&self) -> BuildResult<()> {
         if self.is_cancelled() {
             Err(BuildError::Cancelled)
         } else {
             Ok(())
         }
+    }
+    /// The shared flag, for the pinned upstream cancellation adapters.
+    pub(crate) fn as_atomic(&self) -> &AtomicBool {
+        &self.0
     }
 }
 
@@ -509,6 +564,10 @@ pub struct OwnedTopology {
     root_vector: Vec<f32>,
     offsets: Vec<u64>,
     neighbors: Vec<u32>,
+    /// Breadth-first permutation: new local id -> original snapshot ordinal.
+    source_ordinals: Vec<u32>,
+    /// Navigation codes in the same breadth-first order, when the policy wrote any.
+    quantized: Option<QuantizedArtifact>,
     snapshot_digest: [u8; 32],
     config_digest: [u8; 32],
     topology_digest: [u8; 32],
@@ -539,6 +598,32 @@ impl OwnedTopology {
     }
     pub fn adjacency(&self) -> &[u32] {
         &self.neighbors
+    }
+    /// Original snapshot ordinal for one breadth-first local id. The frozen root has
+    /// no source ordinal and reports None.
+    pub fn source_ordinal(&self, local_id: u32) -> Option<u32> {
+        if local_id >= self.population {
+            return None;
+        }
+        self.source_ordinals.get(local_id as usize).copied()
+    }
+    pub fn source_ordinals(&self) -> &[u32] {
+        &self.source_ordinals
+    }
+    pub fn quantized(&self) -> Option<&QuantizedArtifact> {
+        self.quantized.as_ref()
+    }
+    pub fn code_row_count(&self) -> usize {
+        self.quantized
+            .as_ref()
+            .map_or(0, QuantizedArtifact::code_row_count)
+    }
+    pub fn effective_quantizer(&self) -> EffectiveQuantizer {
+        self.quantized
+            .as_ref()
+            .map_or(EffectiveQuantizer::None, |artifact| {
+                artifact.header().effective_quantizer()
+            })
     }
     pub fn neighbors(&self, id: u32) -> Option<&[u32]> {
         let id = id as usize;
@@ -580,6 +665,8 @@ impl OwnedTopology {
                 || self.medoid_ordinal.is_some()
                 || !self.root_vector.is_empty()
                 || !self.neighbors.is_empty()
+                || !self.source_ordinals.is_empty()
+                || self.quantized.is_some()
             {
                 return Err(BuildError::InvalidTopology(
                     "invalid empty DiskANN topology".into(),
@@ -608,6 +695,7 @@ impl OwnedTopology {
                 validate_neighbors(id, end, self.config.max_degree, list, &mut unique)?;
             }
         }
+        self.validate_relabeling()?;
         if self.config_digest != self.config.digest()
             || self.topology_digest != self.calculate_topology_digest()
         {
@@ -617,9 +705,75 @@ impl OwnedTopology {
         }
         Ok(())
     }
+
+    /// The breadth-first permutation must be a bijection on the live ordinals and the
+    /// stored codes must match the one shared plan for this generation.
+    fn validate_relabeling(&self) -> BuildResult<()> {
+        let population = self.population as usize;
+        if self.source_ordinals.len() != population {
+            return Err(BuildError::InvalidTopology(
+                "DiskANN source ordinal permutation length mismatch".into(),
+            ));
+        }
+        let mut seen = reserved_vec::<bool>(population)?;
+        seen.resize(population, false);
+        for &ordinal in self.source_ordinals() {
+            let index = ordinal as usize;
+            if index >= population || std::mem::replace(&mut seen[index], true) {
+                return Err(BuildError::InvalidTopology(
+                    "DiskANN source ordinals are not a permutation".into(),
+                ));
+            }
+        }
+        let plan = resolve_quantizer_plan(
+            self.config.quantization,
+            self.config.dimension,
+            self.config.metric,
+            self.population as u64,
+        )?;
+        let expected = population > 0 && plan.is_quantized();
+        match (&self.quantized, expected) {
+            (None, false) => Ok(()),
+            (Some(artifact), true) => {
+                artifact.validate()?;
+                let header = artifact.header();
+                if header.dim as usize != self.config.dimension
+                    || header.population != self.population
+                    || header.metric != self.config.metric
+                {
+                    return Err(BuildError::InvalidTopology(
+                        "DiskANN code header disagrees with this generation".into(),
+                    ));
+                }
+                if header.effective_kind == EffectiveQuantizer::None {
+                    // The explicit 1-row overflow fallback is valid for any quantized
+                    // plan: the generation is valid but transparently unquantized.
+                    if artifact.code_row_count() != 1 {
+                        return Err(BuildError::InvalidTopology(
+                            "DiskANN overflow fallback artifact is not a single row".into(),
+                        ));
+                    }
+                    return Ok(());
+                }
+                if header.effective_kind != plan.effective
+                    || header.code_stride != plan.code_stride
+                    || header.vectors_per_slab != plan.vectors_per_slab
+                    || artifact.code_row_count() != plan.max_code_row_count as usize
+                {
+                    return Err(BuildError::InvalidTopology(
+                        "DiskANN code header disagrees with the shared quantizer plan".into(),
+                    ));
+                }
+                Ok(())
+            }
+            _ => Err(BuildError::InvalidTopology(
+                "DiskANN quantized artifact presence disagrees with the plan".into(),
+            )),
+        }
+    }
     fn calculate_topology_digest(&self) -> [u8; 32] {
         let mut hash = Sha256::new();
-        hash.update(b"vectorlite/native-oneshot/0.60.0/topology/v1");
+        hash.update(b"vectorlite/native-oneshot/0.60.0/topology/v2");
         hash.update(self.snapshot_digest);
         hash.update(self.config_digest);
         hash.update(self.population.to_le_bytes());
@@ -639,19 +793,36 @@ impl OwnedTopology {
         for neighbor in &self.neighbors {
             hash.update(neighbor.to_le_bytes());
         }
+        // Commit to the breadth-first permutation and to every stored code row, so a
+        // reordered graph or a reordered code slab is a different topology.
+        for ordinal in self.source_ordinals() {
+            hash.update(ordinal.to_le_bytes());
+        }
+        match &self.quantized {
+            None => hash.update([0u8]),
+            Some(artifact) => {
+                hash.update([1u8]);
+                hash.update(artifact.header().encode());
+                for row in artifact.param_rows() {
+                    hash.update(row);
+                }
+                for slab in artifact.code_slabs() {
+                    hash.update(slab);
+                }
+            }
+        }
         hash.finalize().into()
     }
     fn retained_bytes(&self) -> BuildResult<usize> {
-        add(
-            size_of::<Self>(),
-            add(
-                mul(self.root_vector.capacity(), 4)?,
-                add(
-                    mul(self.offsets.capacity(), 8)?,
-                    mul(self.neighbors.capacity(), 4)?,
-                )?,
-            )?,
-        )
+        let mut total = size_of::<Self>();
+        total = add(total, mul(self.root_vector.capacity(), 4)?)?;
+        total = add(total, mul(self.offsets.capacity(), 8)?)?;
+        total = add(total, mul(self.neighbors.capacity(), 4)?)?;
+        total = add(total, mul(self.source_ordinals.capacity(), 4)?)?;
+        if let Some(artifact) = &self.quantized {
+            total = add(total, artifact.retained_bytes()?)?;
+        }
+        Ok(total)
     }
 }
 fn validate_neighbors(
@@ -676,6 +847,159 @@ fn validate_neighbors(
     }
     Ok(())
 }
+fn adjacency_slice<'a>(offsets: &[u64], neighbors: &'a [u32], id: u32) -> BuildResult<&'a [u32]> {
+    let index = id as usize;
+    let next = index
+        .checked_add(1)
+        .ok_or_else(|| BuildError::InvalidTopology("DiskANN CSR offset overflow".into()))?;
+    let start = *offsets
+        .get(index)
+        .ok_or_else(|| BuildError::InvalidTopology("invalid DiskANN CSR offsets".into()))?;
+    let end = *offsets
+        .get(next)
+        .ok_or_else(|| BuildError::InvalidTopology("invalid DiskANN CSR offsets".into()))?;
+    let start = usize::try_from(start)
+        .map_err(|_| BuildError::InvalidTopology("invalid DiskANN CSR offsets".into()))?;
+    let end = usize::try_from(end)
+        .map_err(|_| BuildError::InvalidTopology("invalid DiskANN CSR offsets".into()))?;
+    neighbors
+        .get(start..end)
+        .ok_or_else(|| BuildError::InvalidTopology("invalid DiskANN CSR adjacency".into()))
+}
+
+/// Deterministic breadth-first relabeling from the native medoid.
+///
+/// Returns the bijection (new local id -> original snapshot ordinal) over the live
+/// ordinals, plus the CSR remapped into the new numbering. Unreachable live nodes are
+/// appended in ascending original ordinal order and the frozen root keeps ordinal
+/// population, so the permutation is total and reproducible for identical input.
+fn bfs_relabel(
+    population: u32,
+    medoid: u32,
+    offsets: &[u64],
+    neighbors: &[u32],
+) -> BuildResult<(Vec<u32>, Vec<u64>, Vec<u32>)> {
+    let live = population as usize;
+    if medoid >= population {
+        return Err(BuildError::InvalidTopology(
+            "DiskANN medoid ordinal is outside the live population".into(),
+        ));
+    }
+    let mut source_ordinals = reserved_vec::<u32>(live)?;
+    let mut old_to_new = reserved_vec::<u32>(live)?;
+    old_to_new.resize(live, u32::MAX);
+    let mut seen = reserved_vec::<bool>(live)?;
+    seen.resize(live, false);
+    let mut queue = reserved_vec::<u32>(live)?;
+    if live > 0 {
+        seen[medoid as usize] = true;
+        queue.push(medoid);
+        let mut cursor = 0;
+        while cursor < queue.len() {
+            let node = queue[cursor];
+            for &neighbor in adjacency_slice(offsets, neighbors, node)? {
+                let index = neighbor as usize;
+                if index < live && !seen[index] {
+                    seen[index] = true;
+                    queue.push(neighbor);
+                }
+            }
+            cursor += 1;
+        }
+        for (ordinal, visited) in seen.iter().enumerate() {
+            if !*visited {
+                queue.push(u32::try_from(ordinal).map_err(|_| overflow())?);
+            }
+        }
+        if queue.len() != live {
+            return Err(BuildError::InvalidTopology(
+                "DiskANN breadth-first order is not a live-node bijection".into(),
+            ));
+        }
+        for (new, &old) in queue.iter().enumerate() {
+            let slot = &mut old_to_new[old as usize];
+            if *slot != u32::MAX {
+                return Err(BuildError::InvalidTopology(
+                    "DiskANN breadth-first order repeats a live node".into(),
+                ));
+            }
+            *slot = u32::try_from(new).map_err(|_| overflow())?;
+        }
+        source_ordinals.extend_from_slice(&queue);
+    }
+    let nodes = add(live, 1)?;
+    let mut remapped_offsets = reserved_vec::<u64>(add(nodes, 1)?)?;
+    let mut remapped = reserved_vec::<u32>(neighbors.len())?;
+    remapped_offsets.push(0);
+    for (local, &source) in source_ordinals.iter().enumerate() {
+        let local = u32::try_from(local).map_err(|_| overflow())?;
+        remap_node(
+            local,
+            source,
+            population,
+            offsets,
+            neighbors,
+            &old_to_new,
+            &mut remapped,
+            &mut remapped_offsets,
+        )?;
+    }
+    // The frozen root keeps ordinal population and its own remapped adjacency.
+    remap_node(
+        population,
+        population,
+        population,
+        offsets,
+        neighbors,
+        &old_to_new,
+        &mut remapped,
+        &mut remapped_offsets,
+    )?;
+    if remapped_offsets.len() != add(nodes, 1)? {
+        return Err(BuildError::InvalidTopology(
+            "DiskANN relabeled CSR row count mismatch".into(),
+        ));
+    }
+    Ok((source_ordinals, remapped_offsets, remapped))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn remap_node(
+    local: u32,
+    source: u32,
+    population: u32,
+    offsets: &[u64],
+    neighbors: &[u32],
+    old_to_new: &[u32],
+    remapped: &mut Vec<u32>,
+    remapped_offsets: &mut Vec<u64>,
+) -> BuildResult<()> {
+    for &target in adjacency_slice(offsets, neighbors, source)? {
+        let value = if target == population {
+            population
+        } else {
+            let index = target as usize;
+            let mapped = *old_to_new.get(index).ok_or_else(|| {
+                BuildError::InvalidTopology("DiskANN adjacency target is outside live".into())
+            })?;
+            if mapped == u32::MAX {
+                return Err(BuildError::InvalidTopology(
+                    "DiskANN adjacency target was not relabeled".into(),
+                ));
+            }
+            mapped
+        };
+        if value == local {
+            return Err(BuildError::InvalidTopology(
+                "DiskANN relabeling produced a self edge".into(),
+            ));
+        }
+        remapped.push(value);
+    }
+    remapped_offsets.push(u64::try_from(remapped.len()).map_err(|_| overflow())?);
+    Ok(())
+}
+
 fn reachable(topology: &OwnedTopology) -> BuildResult<u32> {
     let Some(root) = topology.root else {
         return Ok(0);
@@ -752,6 +1076,8 @@ where
             root_vector: Vec::new(),
             offsets,
             neighbors: Vec::new(),
+            source_ordinals: Vec::new(),
+            quantized: None,
             snapshot_digest: snapshot.digest,
             topology_digest: [0; 32],
             admission,
@@ -959,18 +1285,40 @@ where
     stats.edge_count = neighbors.len();
     drop(unique);
     drop(list);
-    // Destroy native input/provider/scratch before returning the owned candidate.
+    // Destroy the native graph before relabeling; only owned CSR bytes remain.
     drop(index);
+    let medoid_ordinal = u32::try_from(medoid_id).map_err(|_| overflow())?;
+    // D8: deterministic breadth-first relabeling from the native medoid, then gather
+    // the snapshot in exactly that order for quantizer training and code encoding.
+    let (source_ordinals, offsets, neighbors) =
+        bfs_relabel(population, medoid_ordinal, &offsets, &neighbors)?;
+    let mut ordered = reserved_vec(mul(population as usize, config.dimension)?)?;
+    for &source in &source_ordinals {
+        let start = source as usize * config.dimension;
+        ordered.extend_from_slice(&input[start..start + config.dimension]);
+    }
+    let quantized = train_and_encode(
+        &ordered,
+        population as usize,
+        config.dimension,
+        config.metric,
+        config.quantization,
+        config.seed,
+        &cancellation,
+    )?;
+    drop(ordered);
     drop(input);
     let mut result = OwnedTopology {
         config_digest: config.digest(),
         config,
         population,
         root: Some(population),
-        medoid_ordinal: Some(u32::try_from(medoid_id).map_err(|_| overflow())?),
+        medoid_ordinal: Some(medoid_ordinal),
         root_vector,
         offsets,
         neighbors,
+        source_ordinals,
+        quantized,
         snapshot_digest: snapshot.digest,
         topology_digest: [0; 32],
         admission,

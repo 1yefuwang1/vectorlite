@@ -30,3 +30,4 @@ Other historical plans remain in [docs/plans](<../docs/plans/README.md>).
 | [2026-11-16 — DiskANN query latency](<2026-11-16-diskann-query-latency/plan.md>) | Completion evidence is recorded in the plan |
 | [2026-11-17 — DiskANN write-path statement elimination](<2026-11-17-diskann-write-path-statement-elimination/plan.md>) | Completion evidence is recorded in the plan |
 | [2026-11-18 — DiskANN knn query latency (Format 5)](<2026-11-18-knn-search-performance/plan.md>) | Gate evidence, review rounds and the failed-layout post-mortem are recorded in the plan |
+| [2026-11-25 — Further DiskANN search performance improvements](<2026-11-25-diskann-search-performance-roadmap/plan.md>) | [Phase 1 (superseded)](<2026-11-25-diskann-search-performance-roadmap/phase1.md>), [Phase 2 — Format 6 quantized search & compact graph (completed)](<2026-11-25-diskann-search-performance-roadmap/phase2.md>) |

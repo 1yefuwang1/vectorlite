@@ -165,6 +165,203 @@ impl<'db> Connection<'db> {
         };
         IndexError::with_code(code, message)
     }
+
+    /// Opens one read-only incremental BLOB on this connection.
+    ///
+    /// Returns `Ok(None)` rather than an error whenever the fast path simply is
+    /// not available: a host built with `SQLITE_OMIT_INCRBLOB` exposes no
+    /// `blob_*` routines at all, and a host that denies or rejects the open
+    /// (`SQLITE_AUTH`, `SQLITE_ERROR`, ...) is not a corrupt database. Every
+    /// caller must treat `None` as "fall back to a bounded SQL read".
+    ///
+    /// `flags` is always `0`: this extension never opens a writable BLOB, so the
+    /// canonical `diskann_entries` bytes are only ever read through SQL.
+    #[allow(dead_code)] // T5 opens this fast path for code slabs only.
+    pub(crate) fn open_blob_ro(
+        &self,
+        schema: &str,
+        table: &str,
+        column: &str,
+        rowid: i64,
+    ) -> Result<Option<BlobHandle<'db>>> {
+        let Some(api) = ffi::incrblob_api() else {
+            return Ok(None);
+        };
+        let schema = c_string(schema)?;
+        let table = c_string(table)?;
+        let column = c_string(column)?;
+        let mut handle = std::ptr::null_mut();
+        // SAFETY: the borrowed host connection is live and confined to its
+        // serialized callback; all three names are NUL-terminated CStrings that
+        // outlive the call and `handle` is a writable, unaliased out slot.
+        let status = unsafe {
+            api.open(
+                self.db.as_ptr(),
+                schema.as_ptr(),
+                table.as_ptr(),
+                column.as_ptr(),
+                rowid,
+                0,
+                &mut handle,
+            )
+        };
+        if status != ffi::SQLITE_OK as c_int {
+            if let Some(pointer) = NonNull::new(handle) {
+                // SAFETY: a failed open that still produced a handle transfers
+                // that unique allocation to exactly one close here.
+                unsafe { api.close(pointer.as_ptr()) };
+            }
+            return Ok(None);
+        }
+        Ok(NonNull::new(handle).map(|pointer| BlobHandle {
+            pointer: Some(pointer),
+            api,
+            connection: self.clone(),
+            invalidated: false,
+        }))
+    }
+}
+
+/// Conversion of one SQL identifier fragment into a NUL-terminated C string.
+#[allow(dead_code)] // T5 opens read-only BLOBs through this helper.
+fn c_string(value: &str) -> Result<CString> {
+    CString::new(value).map_err(|_| {
+        IndexError::with_code(
+            ffi::SQLITE_MISUSE as c_int,
+            "SQLite name contains a NUL byte",
+        )
+    })
+}
+
+/// One connection-local, read-only incremental BLOB handle.
+///
+/// The handle lives only inside the Rust callback that opened it: `Connection`
+/// carries a `PhantomData<Rc<()>>` marker, so neither this type nor anything
+/// holding it is `Send` or `Sync`. It is used exclusively for immutable
+/// `diskann_generation_codes.payload` slabs, never for the canonical
+/// `diskann_entries` rows whose interval and retirement validation must stay on
+/// the SQL path.
+#[allow(dead_code)] // T5 owns the only live handles; guards are unit-tested here.
+pub(crate) struct BlobHandle<'db> {
+    pointer: Option<NonNull<ffi::sqlite3_blob>>,
+    api: ffi::IncrBlobApi,
+    connection: Connection<'db>,
+    /// Set by every failed `reopen`; a poisoned handle can never be reused.
+    invalidated: bool,
+}
+
+#[allow(dead_code)] // T5 owns the only live handles; guards are unit-tested here.
+impl<'db> BlobHandle<'db> {
+    fn misuse(message: &'static str) -> IndexError {
+        IndexError::with_code(ffi::SQLITE_MISUSE as c_int, message)
+    }
+
+    /// Repoints this open handle at another row of the same table and column.
+    ///
+    /// On `SQLITE_OK` the handle stays usable. On ANY other return the handle is
+    /// marked invalidated so no caller can read through a stale or ambiguous
+    /// row binding, and the original SQLite status is returned unchanged so the
+    /// caller can preserve `SQLITE_INTERRUPT`/`SQLITE_IOERR`/`SQLITE_NOMEM`
+    /// verbatim instead of misreporting them as corruption.
+    pub(crate) fn reopen(&mut self, rowid: i64) -> Result<()> {
+        if self.invalidated {
+            return Err(Self::misuse("DiskANN BLOB handle is invalidated"));
+        }
+        let Some(pointer) = self.pointer else {
+            self.invalidated = true;
+            return Err(Self::misuse("DiskANN BLOB handle is already closed"));
+        };
+        // SAFETY: `pointer` is this handle's live, uniquely owned blob handle on
+        // the borrowed connection, and the handle is not aliased during the call.
+        let status = unsafe { self.api.reopen(pointer.as_ptr(), rowid) };
+        if status != ffi::SQLITE_OK as c_int {
+            self.invalidated = true;
+            return Err(IndexError::with_code(
+                status,
+                "reopen DiskANN BLOB handle failed",
+            ));
+        }
+        Ok(())
+    }
+
+    /// The exact byte length of the row this handle is currently bound to.
+    pub(crate) fn bytes(&self) -> Result<usize> {
+        if self.invalidated {
+            return Err(Self::misuse("DiskANN BLOB handle is invalidated"));
+        }
+        let Some(pointer) = self.pointer else {
+            return Err(Self::misuse("DiskANN BLOB handle is already closed"));
+        };
+        // SAFETY: `pointer` is this handle's live, uniquely owned blob handle.
+        let length = unsafe { self.api.bytes(pointer.as_ptr()) };
+        // A negative length is SQLite's own failure report for an unusable
+        // handle, not an on-disk length.
+        usize::try_from(length)
+            .map_err(|_| IndexError::with_code(length, "read DiskANN BLOB length failed"))
+    }
+
+    /// Reads `dst.len()` bytes starting at `offset` into `dst`.
+    ///
+    /// An empty destination returns `Ok(())` before any host call: SQLite
+    /// rejects a zero-length read as `SQLITE_MISUSE`, and a zero-byte slab body
+    /// is a legitimate no-op for the caller.
+    pub(crate) fn read(&self, offset: usize, dst: &mut [u8]) -> Result<()> {
+        if self.invalidated {
+            return Err(Self::misuse("DiskANN BLOB handle is invalidated"));
+        }
+        if dst.is_empty() {
+            return Ok(());
+        }
+        let Some(pointer) = self.pointer else {
+            return Err(Self::misuse("DiskANN BLOB handle is already closed"));
+        };
+        let offset = c_int::try_from(offset).map_err(|_| {
+            IndexError::with_code(ffi::SQLITE_RANGE as c_int, "DiskANN BLOB offset overflow")
+        })?;
+        let length = c_int::try_from(dst.len()).map_err(|_| {
+            IndexError::with_code(ffi::SQLITE_TOOBIG as c_int, "DiskANN BLOB read too large")
+        })?;
+        // SAFETY: `pointer` is this handle's live, uniquely owned blob handle and
+        // `dst` is exclusively borrowed for exactly `length` writable bytes, so
+        // SQLite's copy stays inside the caller's slice.
+        let status = unsafe {
+            self.api
+                .read(pointer.as_ptr(), dst.as_mut_ptr().cast(), length, offset)
+        };
+        if status != ffi::SQLITE_OK as c_int {
+            return Err(self.connection.error(status, "read DiskANN BLOB bytes"));
+        }
+        Ok(())
+    }
+
+    /// Closes the handle explicitly so a deferred SQLite error is reportable.
+    pub(crate) fn close(mut self) -> Result<()> {
+        self.finish_blob()
+    }
+
+    /// Takes the handle exactly once. A second call sees no pointer and is a
+    /// no-op, so `close` and `Drop` can never double-close or double-count.
+    fn finish_blob(&mut self) -> Result<()> {
+        let Some(pointer) = self.pointer.take() else {
+            return Ok(());
+        };
+        // SAFETY: take() transferred this handle's unique blob allocation here,
+        // and the field is now empty so Drop cannot close it a second time.
+        let status = unsafe { self.api.close(pointer.as_ptr()) };
+        if status != ffi::SQLITE_OK as c_int {
+            return Err(self.connection.error(status, "close DiskANN BLOB handle"));
+        }
+        Ok(())
+    }
+}
+
+impl Drop for BlobHandle<'_> {
+    fn drop(&mut self) {
+        // Defensive: an early error return or a dropped streaming code store must
+        // still release the host's read lock. A finalize error is unreportable
+        // here and must never mask the primary failure the caller is unwinding.
+        let _ = self.finish_blob();
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -770,6 +967,24 @@ mod tests {
         ffi::SQLITE_ERROR as c_int
     }
 
+    /// Stands in for a host that denies an incremental-BLOB open (`SQLITE_AUTH`).
+    ///
+    /// SQLite's contract on a failed open is a NULL out-handle, so no closable
+    /// handle exists and every other blob stub must stay undispatched.
+    unsafe extern "C" fn fixture_blob_denied(
+        _db: *mut ffi::sqlite3,
+        _schema: *const c_char,
+        _table: *const c_char,
+        _column: *const c_char,
+        _rowid: ffi::sqlite3_int64,
+        _flags: c_int,
+        handle: *mut *mut ffi::sqlite3_blob,
+    ) -> c_int {
+        // SAFETY: open_blob_ro supplies this writable out slot and reads it once.
+        unsafe { handle.write(std::ptr::null_mut()) };
+        ffi::SQLITE_AUTH as c_int
+    }
+
     unsafe extern "C" fn fixture_errmsg(_db: *mut ffi::sqlite3) -> *const c_char {
         std::ptr::null()
     }
@@ -843,6 +1058,25 @@ mod tests {
         table.stmt_status = Some(fixture_stmt_status);
         table.extended_errcode = Some(fixture_extended_errcode);
         table.errmsg = Some(fixture_errmsg);
+        // The incremental-BLOB capability is one optional set: the open is
+        // denied, and every other routine aborts if a handle ever existed.
+        table.blob_open = Some(fixture_blob_denied);
+        macro_rules! absent_handle_routine {
+            ($field:ident) => {
+                // SAFETY: the fixture only needs a correctly typed non-null slot
+                // for capability discovery. The open is denied, so no handle can
+                // ever exist and this placeholder can never be dispatched.
+                table.$field = Some(unsafe {
+                    std::mem::transmute::<unsafe extern "C" fn(), _>(
+                        fixture_unused as unsafe extern "C" fn(),
+                    )
+                });
+            };
+        }
+        absent_handle_routine!(blob_reopen);
+        absent_handle_routine!(blob_read);
+        absent_handle_routine!(blob_bytes);
+        absent_handle_routine!(blob_close);
         table
     }
 
@@ -876,6 +1110,84 @@ mod tests {
             connection: fixture_connection(),
             state,
         }
+    }
+
+    #[test]
+    fn blob_handle_falls_back_on_host_denial_and_guards_poisoned_handles() {
+        install_fixture_api();
+        let connection = fixture_connection();
+        // A host that denies the read-only open is a routing decision, never an
+        // on-disk error: the caller must fall back to bounded SQL slab reads.
+        assert!(connection
+            .open_blob_ro("main", "v_diskann_generation_codes", "payload", 1)
+            .expect("a host denial is not a failure")
+            .is_none());
+        let api = ffi::incrblob_api().expect("the fixture installs the capability");
+
+        // A closed handle owns no host allocation, so every guard must reject
+        // before any FFI dispatch. An empty read is the one legal no-op: SQLite
+        // reports a zero-length `blob_read` as SQLITE_MISUSE.
+        let handle = BlobHandle {
+            pointer: None,
+            api,
+            connection: connection.clone(),
+            invalidated: false,
+        };
+        handle.read(0, &mut []).expect("empty reads are a no-op");
+        assert_eq!(
+            handle.bytes().unwrap_err().code,
+            ffi::SQLITE_MISUSE as c_int
+        );
+        assert_eq!(
+            handle.read(0, &mut [0u8]).unwrap_err().code,
+            ffi::SQLITE_MISUSE as c_int
+        );
+        handle.close().expect("a closed handle closes as a no-op");
+
+        // `reopen` poisons a handle on any non-SQLITE_OK status; a poisoned
+        // handle must be refused forever, including for a zero-byte read.
+        let mut poisoned = BlobHandle {
+            pointer: None,
+            api,
+            connection,
+            invalidated: true,
+        };
+        assert_eq!(
+            poisoned.read(0, &mut []).unwrap_err().code,
+            ffi::SQLITE_MISUSE as c_int
+        );
+        assert_eq!(
+            poisoned.bytes().unwrap_err().code,
+            ffi::SQLITE_MISUSE as c_int
+        );
+        assert_eq!(
+            poisoned.reopen(2).unwrap_err().code,
+            ffi::SQLITE_MISUSE as c_int
+        );
+        // Drop runs the defensive finish here without a host call.
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn debug_blob_counters_count_only_closable_opens() {
+        install_fixture_api();
+        let connection = fixture_connection();
+        let before_opens = ffi::instrumentation::vectorlite_test_blob_opens();
+        let before_closes = ffi::instrumentation::vectorlite_test_blob_closes();
+        // A denied open produces no handle, so it must never inflate the pair a
+        // native host checks for `blob_opens == blob_closes`.
+        assert!(connection
+            .open_blob_ro("main", "v_diskann_generation_codes", "payload", 7)
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            ffi::instrumentation::vectorlite_test_blob_opens(),
+            before_opens
+        );
+        assert_eq!(
+            ffi::instrumentation::vectorlite_test_blob_closes(),
+            before_closes
+        );
     }
 
     #[test]

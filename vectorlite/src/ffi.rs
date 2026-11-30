@@ -455,6 +455,10 @@ pub(crate) mod instrumentation {
     static PREPARE_ATTEMPTS: AtomicU64 = AtomicU64::new(0);
     /// `sqlite3_finalize` dispatches since the last reset.
     static FINALIZES: AtomicU64 = AtomicU64::new(0);
+    /// Successful `sqlite3_blob_open` dispatches that produced a live handle.
+    static BLOB_OPENS: AtomicU64 = AtomicU64::new(0);
+    /// `sqlite3_blob_close` dispatches since the last reset.
+    static BLOB_CLOSES: AtomicU64 = AtomicU64::new(0);
 
     /// Counts one prepare dispatch attempt before SQLite reports its status, so a
     /// forced or failing preparation appears here but not in `PREPARES`.
@@ -474,7 +478,20 @@ pub(crate) mod instrumentation {
         FINALIZES.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Resets all Debug-only statement counters to zero.
+    /// Counts one incremental-BLOB open that actually produced a live handle.
+    ///
+    /// Only a `SQLITE_OK` status with a non-null out-handle is an open a caller
+    /// can later close, so refusals and host denials never inflate the count.
+    pub(crate) fn note_blob_open() {
+        BLOB_OPENS.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Counts one `sqlite3_blob_close` dispatch, whatever it returned.
+    pub(crate) fn note_blob_close() {
+        BLOB_CLOSES.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Resets all Debug-only statement and BLOB counters to zero.
     ///
     /// Exported only by Debug builds so a native test host can measure one query.
     #[no_mangle]
@@ -482,6 +499,29 @@ pub(crate) mod instrumentation {
         PREPARES.store(0, Ordering::Relaxed);
         PREPARE_ATTEMPTS.store(0, Ordering::Relaxed);
         FINALIZES.store(0, Ordering::Relaxed);
+        BLOB_OPENS.store(0, Ordering::Relaxed);
+        BLOB_CLOSES.store(0, Ordering::Relaxed);
+        // The query adapter owns the reprepare-gated MEMUSED sample counter and
+        // the Format-6 code-slab/rerank counters; resetting them here keeps one
+        // native call authoritative for a single query.
+        crate::diskann_query::reset_query_counters();
+    }
+
+    /// Reports successful incremental-BLOB opens since the last reset.
+    ///
+    /// Debug builds only; release artifacts export no instrumentation. A host
+    /// must observe `blob_closes == blob_opens` after every cursor closes.
+    #[no_mangle]
+    pub extern "C" fn vectorlite_test_blob_opens() -> u64 {
+        BLOB_OPENS.load(Ordering::Relaxed)
+    }
+
+    /// Reports incremental-BLOB closes since the last reset.
+    ///
+    /// Debug builds only, matching every other `vectorlite_test_*` symbol.
+    #[no_mangle]
+    pub extern "C" fn vectorlite_test_blob_closes() -> u64 {
+        BLOB_CLOSES.load(Ordering::Relaxed)
     }
 
     /// Writes `[prepares, finalizes]` into `out` for a Debug-only native test host.
@@ -611,6 +651,166 @@ pub(crate) fn build_state_api() -> Result<BuildStateApi, &'static str> {
     // SAFETY: set_api stores only a live host table whose lifetime covers every
     // callback; from_table also rejects NULL before inspecting any field.
     unsafe { BuildStateApi::from_table(table) }
+}
+
+// --- optional incremental-BLOB capability (SQLITE_OMIT_INCRBLOB) ---
+
+/// The five `sqlite3_blob_*` routines as ONE optional capability.
+///
+/// A host built with `SQLITE_OMIT_INCRBLOB` leaves every one of these slots
+/// NULL. They are deliberately absent from `set_api`'s `require!` list so such
+/// a host still loads this extension for both HNSW and DiskANN: the quantized
+/// slab reader then transparently routes to bounded SQL reads instead.
+/// `from_table` is all-or-nothing, so a partially populated table can never be
+/// observed as a usable capability.
+#[derive(Clone, Copy)]
+pub(crate) struct IncrBlobApi {
+    open: unsafe extern "C" fn(
+        *mut sqlite3,
+        *const c_char,
+        *const c_char,
+        *const c_char,
+        sqlite3_int64,
+        c_int,
+        *mut *mut sqlite3_blob,
+    ) -> c_int,
+    reopen: unsafe extern "C" fn(*mut sqlite3_blob, sqlite3_int64) -> c_int,
+    read: unsafe extern "C" fn(*mut sqlite3_blob, *mut c_void, c_int, c_int) -> c_int,
+    bytes: unsafe extern "C" fn(*mut sqlite3_blob) -> c_int,
+    close: unsafe extern "C" fn(*mut sqlite3_blob) -> c_int,
+}
+
+impl IncrBlobApi {
+    /// Discovers the capability from the host table, or reports it unavailable.
+    ///
+    /// `None` means at least one of the five routines is absent, which is what
+    /// `SQLITE_OMIT_INCRBLOB` produces. Validation never calls a routine.
+    ///
+    /// # Safety
+    /// `table` must be null or readable for the prefix appropriate to its
+    /// reported version. The returned value does not borrow `table`; the host
+    /// runtime that owns the function pointers must stay live for every call.
+    pub(crate) unsafe fn from_table(table: *const sqlite3_api_routines) -> Option<Self> {
+        if table.is_null() {
+            return None;
+        }
+        Some(Self {
+            // SAFETY: these five slots belong to the original loadable-extension
+            // prefix (SQLite 3.7.4), so they exist in every supported host table.
+            // addr_of! projects only each field, never a whole-table reference.
+            open: unsafe { std::ptr::addr_of!((*table).blob_open).read() }?,
+            // SAFETY: as above for blob_reopen.
+            reopen: unsafe { std::ptr::addr_of!((*table).blob_reopen).read() }?,
+            // SAFETY: as above for blob_read.
+            read: unsafe { std::ptr::addr_of!((*table).blob_read).read() }?,
+            // SAFETY: as above for blob_bytes.
+            bytes: unsafe { std::ptr::addr_of!((*table).blob_bytes).read() }?,
+            // SAFETY: as above for blob_close.
+            close: unsafe { std::ptr::addr_of!((*table).blob_close).read() }?,
+        })
+    }
+
+    /// Opens one read-only incremental BLOB and writes its handle to `handle`.
+    ///
+    /// `flags` is the caller's access mode; this crate only ever passes `0` for
+    /// read-only. Counts a Debug open only when SQLite reported success AND
+    /// produced a non-null handle, so the counter always matches closable opens.
+    ///
+    /// # Safety
+    /// `db` must be a live callback-confined connection; the three name
+    /// arguments must be NUL-terminated and readable for this call; `handle`
+    /// must be a writable out slot that is not aliased during the call.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn open(
+        self,
+        db: *mut sqlite3,
+        schema: *const c_char,
+        table: *const c_char,
+        column: *const c_char,
+        rowid: sqlite3_int64,
+        flags: c_int,
+        handle: *mut *mut sqlite3_blob,
+    ) -> c_int {
+        // SAFETY: the caller supplies the connection, name strings and out slot.
+        let status = unsafe { (self.open)(db, schema, table, column, rowid, flags, handle) };
+        if status == SQLITE_OK as c_int && !handle.is_null() {
+            // SAFETY: a successful open wrote the live handle into the caller's
+            // out slot; it is only read here, never retained.
+            if !unsafe { handle.read() }.is_null() {
+                #[cfg(debug_assertions)]
+                instrumentation::note_blob_open();
+            }
+        }
+        status
+    }
+
+    /// Repoints one open read-only handle at a different row of the same table.
+    ///
+    /// # Safety
+    /// `blob` must be a live handle from this same host and table, and must not
+    /// be accessed through another alias during the call.
+    pub(crate) unsafe fn reopen(self, blob: *mut sqlite3_blob, rowid: sqlite3_int64) -> c_int {
+        // SAFETY: the caller supplies the live handle and its row id.
+        unsafe { (self.reopen)(blob, rowid) }
+    }
+
+    /// Reads `length` bytes at `offset` from one open handle into `output`.
+    ///
+    /// # Safety
+    /// `blob` must be a live handle from this same host and table; `output` must
+    /// be writable for `length` bytes and must not be aliased during the call.
+    pub(crate) unsafe fn read(
+        self,
+        blob: *mut sqlite3_blob,
+        output: *mut c_void,
+        length: c_int,
+        offset: c_int,
+    ) -> c_int {
+        // SAFETY: the caller supplies the live handle and its output buffer.
+        unsafe { (self.read)(blob, output, length, offset) }
+    }
+
+    /// Returns the byte length of the one row an open handle is bound to.
+    ///
+    /// # Safety
+    /// `blob` must be a live handle from this same host and table.
+    pub(crate) unsafe fn bytes(self, blob: *mut sqlite3_blob) -> c_int {
+        // SAFETY: the caller supplies the live handle.
+        unsafe { (self.bytes)(blob) }
+    }
+
+    /// Closes one open handle, releasing its read lock.
+    ///
+    /// # Safety
+    /// `blob` must be a live handle from this same host and table, and must not
+    /// be used again after this call, whatever it returns.
+    pub(crate) unsafe fn close(self, blob: *mut sqlite3_blob) -> c_int {
+        #[cfg(debug_assertions)]
+        instrumentation::note_blob_close();
+        // SAFETY: the caller transfers its unique handle to this close.
+        unsafe { (self.close)(blob) }
+    }
+}
+
+/// The host's incremental-BLOB capability, or `None` when any slot is absent.
+///
+/// Read through the installed API table only; a host that never loaded this
+/// extension (or one built with `SQLITE_OMIT_INCRBLOB`) simply reports `None`.
+pub(crate) fn incrblob_api() -> Option<IncrBlobApi> {
+    let table = API.load(Ordering::Acquire);
+    // SAFETY: set_api stores only a live host table whose lifetime covers every
+    // callback; from_table explicitly rejects NULL before inspecting any field.
+    unsafe { IncrBlobApi::from_table(table) }
+}
+
+/// Whether this host provides read-only `sqlite3_blob_*` support.
+///
+/// The query path itself probes through `Connection::open_blob_ro`, which returns
+/// `None` when the capability is absent, so this predicate is the contract check
+/// the Debug ABI tests use to prove both host shapes initialize identically.
+#[allow(dead_code)] // Exercised by the SQLITE_OMIT_INCRBLOB contract test.
+pub(crate) fn has_incrblob() -> bool {
+    incrblob_api().is_some()
 }
 
 // --- schema / module / functions ---
@@ -958,8 +1158,22 @@ mod tests {
             vtab_in,
             vtab_in_first,
             vtab_in_next,
+            blob_open,
+            blob_reopen,
+            blob_read,
+            blob_bytes,
+            blob_close,
         );
         match case {
+            // SQLITE_OMIT_INCRBLOB: the host owns no incremental-BLOB routines.
+            // set_api must still succeed, and the capability must report absent.
+            "338-omit-incrblob" => {
+                table.blob_open = None;
+                table.blob_reopen = None;
+                table.blob_read = None;
+                table.blob_bytes = None;
+                table.blob_close = None;
+            }
             "320-missing-prepare" => table.prepare_v2 = None,
             "320-missing-reset" => table.reset = None,
             "320-missing-clear-bindings" => table.clear_bindings = None,
@@ -1111,6 +1325,83 @@ mod tests {
         pub(super) unsafe fn release(address: *mut c_void, _length: usize) {
             // SAFETY: caller supplies the owned base; MEM_RELEASE requires size0.
             unsafe { virtual_free(address, 0, 0x8000) };
+        }
+    }
+
+    const INCRBLOB_CASE_ENV: &str = "VECTORLITE_INCRBLOB_CASE";
+
+    #[test]
+    fn incrblob_capability_is_all_or_nothing_and_never_required() {
+        // SAFETY: null is rejected before any field is inspected.
+        assert!(unsafe { IncrBlobApi::from_table(std::ptr::null()) }.is_none());
+        // SAFETY: every field of the generated table is an optional function
+        // pointer, so zero is the valid `None` representation for all of them.
+        let empty: sqlite3_api_routines = unsafe { std::mem::zeroed() };
+        // SAFETY: this zeroed table is readable during validation; a host built
+        // with SQLITE_OMIT_INCRBLOB presents exactly this shape for blob_*.
+        assert!(unsafe { IncrBlobApi::from_table(&empty) }.is_none());
+        // A partially populated table is never reported as usable either.
+        for missing in 0..5 {
+            let mut partial = fixture("338");
+            match missing {
+                0 => partial.blob_open = None,
+                1 => partial.blob_reopen = None,
+                2 => partial.blob_read = None,
+                3 => partial.blob_bytes = None,
+                _ => partial.blob_close = None,
+            }
+            // SAFETY: the fully initialized fixture is readable for validation
+            // and validation never dispatches any of its function pointers.
+            let capability = unsafe { IncrBlobApi::from_table(&partial) };
+            assert!(
+                capability.is_none(),
+                "missing slot {missing} must disable the whole capability"
+            );
+        }
+        // SAFETY: as above; this fixture provides all five routines.
+        assert!(unsafe { IncrBlobApi::from_table(&fixture("338")) }.is_some());
+    }
+
+    #[test]
+    fn host_incrblob_capability_subprocess() {
+        if let Ok(case) = std::env::var(INCRBLOB_CASE_ENV) {
+            let source = fixture(&case);
+            let memory = GuardPrefix::new(
+                &source,
+                std::mem::offset_of!(sqlite3_api_routines, deserialize),
+            );
+            // SAFETY: the fixture owns this host-version prefix, including a
+            // genuine libversion_number entry. A successful installation below
+            // retains the mapping until this isolated subprocess exits.
+            let result = unsafe { set_api(memory.table) };
+            assert_eq!(
+                result,
+                Ok(()),
+                "a SQLITE_OMIT_INCRBLOB host must still initialize cleanly"
+            );
+            // The five routines are one optional capability, never a startup
+            // requirement, so absence must not raise the HNSW/DiskANN minimum.
+            assert_eq!(has_incrblob(), case == "338-with-incrblob");
+            assert_eq!(incrblob_api().is_some(), case == "338-with-incrblob");
+            std::mem::forget(memory);
+            return;
+        }
+        for case in ["338-omit-incrblob", "338-with-incrblob"] {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "ffi::tests::host_incrblob_capability_subprocess",
+                    "--nocapture",
+                ])
+                .env(INCRBLOB_CASE_ENV, case)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "incrblob case {case} failed: {}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
         }
     }
 

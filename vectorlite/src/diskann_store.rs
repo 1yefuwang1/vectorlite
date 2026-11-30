@@ -1,4 +1,4 @@
-//! SQLite-authoritative deferred DiskANN canonical/version storage (Format5).
+//! SQLite-authoritative deferred DiskANN canonical/version storage (Format6).
 //! Mutations remain inside the ordinary two-row journal carrier. No constructor,
 //! graph traversal, runtime, background work, recovery write, or GC is performed
 //! by canonical DML or open. All names refer to the borrowed host connection.
@@ -14,7 +14,7 @@ use crate::vector_space::{DistanceType, NamedVectorSpace, VectorType};
 use std::cell::RefCell;
 use std::mem::size_of;
 type Result<T> = std::result::Result<T, IndexError>;
-pub(crate) const FORMAT_VERSION: i64 = 5;
+pub(crate) const FORMAT_VERSION: i64 = 6;
 pub(crate) const MAX_DESCRIPTOR_BYTES: usize = 16 * 1024;
 const MAX_ID: u64 = i64::MAX as u64;
 const MAX_INSERT_BATCH: usize = 32;
@@ -46,6 +46,7 @@ pub(crate) struct StorageNames {
     pub(crate) current: String,
     pub(crate) generations: String,
     pub(crate) graph_nodes: String,
+    pub(crate) generation_codes: String,
     pub(crate) generation_retired: String,
     pub(crate) jobs: String,
     pub(crate) snapshot_map: String,
@@ -55,7 +56,7 @@ impl StorageNames {
     pub(crate) fn base(&self, suffix: &str) -> String {
         format!("{}_{}", self.table, suffix)
     }
-    /// The nine shadow-table base names in layout order, exactly as SQLite
+    /// The ten shadow-table base names in layout order, exactly as SQLite
     /// stores them in `sqlite_schema.name`. The query-side mutation stamp binds
     /// only these names, never the catalog version or unrelated tables.
     pub(crate) fn shadow_bases(&self) -> Vec<String> {
@@ -77,6 +78,7 @@ impl StorageNames {
             current: name("diskann_current")?,
             generations: name("diskann_generations")?,
             graph_nodes: name("diskann_graph_nodes")?,
+            generation_codes: name("diskann_generation_codes")?,
             generation_retired: name("diskann_generation_retired")?,
             jobs: name("diskann_jobs")?,
             snapshot_map: name("diskann_snapshot_map")?,
@@ -156,7 +158,8 @@ pub(crate) struct GraphNodeRecord {
     pub(crate) native_local_id: u64,
     pub(crate) entry_id: Option<u64>,
     pub(crate) frozen_vector: Option<Vec<u8>>,
-    pub(crate) neighbors: Vec<u64>,
+    /// Four-byte `native_local_id` slots in stored order (Format 6 adjacency).
+    pub(crate) neighbors: Vec<u32>,
 }
 /// Durable progress is authoritative; no state here survives a callback.
 #[allow(dead_code)] // Snapshot/control registration is integrated by the lead.
@@ -476,7 +479,15 @@ fn job_sql(table: &DiskAnnTable) -> String {
 }
 /// The one graph-node projection read by scalar and retained callers alike.
 fn graph_node_sql(table: &DiskAnnTable) -> String {
-    format!("SELECT entry_id,state,{},{},vector IS NULL FROM {} WHERE generation_id=?1 AND native_local_id=?2",blob_projection("vector",table.vector_bytes,true),blob_projection("neighbors",table.adjacency_bytes,false),table.names.graph_nodes)
+    // Format 6 addresses a node by its packed `node_key` INTEGER PRIMARY KEY, so
+    // this is `SEARCH ... USING INTEGER PRIMARY KEY (rowid=?)` with no index and
+    // no `generation_id` prefix scan.
+    format!(
+        "SELECT entry_id,state,{},{},vector IS NULL FROM {} WHERE node_key=?1",
+        blob_projection("vector", table.vector_bytes, true),
+        blob_projection("neighbors", table.adjacency_bytes, false),
+        table.names.graph_nodes
+    )
 }
 /// The one generation projection read by both scalar and retained callers.
 fn generation_sql(table: &DiskAnnTable) -> String {
@@ -495,9 +506,20 @@ fn resume_writer(statement: &mut Statement<'static>) -> Result<()> {
 fn canonical_workspace_floor(names: &StorageNames, vector_bytes: usize) -> Result<usize> {
     // The per-use, non-retained retired writer fits the fixed 24 KiB slack;
     // query-side retired reads are admitted separately from the query budget.
+    //
+    // `diskann_generation_codes` is excluded alongside the retired table for the
+    // same reason: its slab readers are admitted from the separate post-reader
+    // quantizer slice, never from this canonical floor. Excluding both keeps the
+    // short-name ("v") floor at exactly 26,824 B, so the pinned `cache_bytes`
+    // 27,000 boundary is unchanged by the tenth shadow table.
     let name_bytes = schema::LAYOUTS
         .iter()
-        .filter(|l| l.suffix != "diskann_generation_retired")
+        .filter(|l| {
+            !matches!(
+                l.suffix,
+                "diskann_generation_retired" | "diskann_generation_codes"
+            )
+        })
         .try_fold(0usize, |sum, l| {
             sum.checked_add(names.base(l.suffix).len())
                 .ok_or_else(|| too_big("DiskANN SQL identifier workspace overflow"))
@@ -526,11 +548,29 @@ impl DiskAnnTable {
                 "DiskANN supports only positive-dimension float32 squared L2 or cosine",
             ));
         }
+        // SQ8 and SQ4 codes each have a fixed stride (`dim`/`dim + 4` and
+        // `dim.div_ceil(2)`/`dim.div_ceil(2) + 4`), so a declaration asking for
+        // either above the tagless slab payload bound must fail here, before any
+        // shadow table or graph exists.
+        if let Some(maximum) = options
+            .quantization
+            .max_dim(space.distance_type == DistanceType::Cosine)
+        {
+            if space.dim > maximum {
+                return Err(IndexError::new(format!(
+                    "DiskANN quantization={} supports at most {maximum} dimensions on this metric; this table requests {}",
+                    options.quantization.as_str(),
+                    space.dim
+                )));
+            }
+        }
         let vector_bytes = checked_product(space.dim, 4, "vector")?;
         if vector_bytes > i32::MAX as usize {
             return Err(too_big("DiskANN vector exceeds SQLite BLOB length limit"));
         }
-        let adjacency_bytes = checked_product(options.physical_degree(), 16, "adjacency")?;
+        // Format 6 stores four-byte `native_local_id` slots, so the whole-row
+        // adjacency cap is a quarter of the Format-5 (id, entry) pair list.
+        let adjacency_bytes = checked_product(options.physical_degree(), 4, "adjacency")?;
         let descriptor = descriptor(&space, &options);
         let handle = Self {
             connection,
@@ -876,12 +916,15 @@ impl DiskAnnTable {
         if id > g.total_count || g.total_count == 0 {
             return Err(corrupt("DiskANN local node ID exceeds generation"));
         }
+        // `native_local_id` is a u32 on disk, so the packed key needs the same
+        // bounded integer cast the schema CHECK enforces.
+        let local_id =
+            u32::try_from(id).map_err(|_| corrupt("DiskANN local node ID exceeds generation"))?;
         self.with_writer(
             SLOT_GRAPH_NODE,
             || graph_node_sql(self),
             |s| {
-                s.bind_i64(1, checked_id(g.generation_id)?)?;
-                s.bind_i64(2, checked_id(id)?)?;
+                s.bind_i64(1, pack_gen_key(g.generation_id, local_id)?)?;
                 self.graph_node_row(g, id, s)
             },
         )
@@ -914,17 +957,18 @@ impl DiskAnnTable {
         } else {
             None
         };
-        let neighbors = decode_ids(
+        // Format 6 slots carry only the four-byte `native_local_id`; the frozen
+        // root is the ordinary id `total_count`, and the owner may never appear.
+        let local_id =
+            u32::try_from(id).map_err(|_| corrupt("DiskANN local node ID exceeds generation"))?;
+        let root = u32::try_from(g.total_count)
+            .map_err(|_| corrupt("DiskANN generation root exceeds the local ID range"))?;
+        let neighbors = decode_u32_ids(
             &bounded_blob(s, 4, 5, self.adjacency_bytes, false, "neighbors")?,
             self.options.physical_degree(),
-            Some(id),
-            g.total_count,
+            Some(local_id),
+            root,
         )?;
-        if neighbors.iter().any(|n| *n > g.total_count) {
-            return Err(corrupt(
-                "DiskANN adjacency exceeds generation local ID range",
-            ));
-        }
         if s.step()? != Step::Done {
             return Err(corrupt("DiskANN graph node is not unique"));
         }
@@ -1005,8 +1049,13 @@ impl DiskAnnTable {
                 Some(s.column_i64(22)?)
             },
         };
+        // Every graph node plus the one shared quantizer plan's maximum stored code
+        // rows bound both staged cursors; the 1-row overflow fallback only shrinks
+        // the real unit count below this trusted upper bound.
+        let max_units = import::max_units(self, j.expected_count)?;
         if j.job_id == 0
             || j.generation_id == 0
+            || j.generation_id > MAX_GENERATION_ID
             || j.parent_generation == Some(0)
             || j.fence == 0
             || j.phase > 6
@@ -1014,8 +1063,8 @@ impl DiskAnnTable {
             || j.expected_count > j.cutoff_entry_id
             || j.scan_entry_id > j.cutoff_entry_id
             || j.captured_count > j.expected_count
-            || j.import_cursor > j.expected_count + 1
-            || j.validation_cursor > j.expected_count + 1
+            || j.import_cursor > max_units
+            || j.validation_cursor > max_units
         {
             return Err(corrupt("DiskANN durable job counters/identity invalid"));
         }
@@ -1267,7 +1316,11 @@ impl DiskAnnTable {
             .into_iter()
             .flatten()
         {
-            let exists = self.with_writer(
+            // The already-selected `native_local_id` is captured here rather than
+            // discarded: `generation_retired` records it so the query-side
+            // `load_retired` join can reject a swapped or bogus id with
+            // SQLITE_CORRUPT instead of trusting an unverified mapping.
+            let native_local_id = self.with_writer(
                 SLOT_RETIRE_NODE,
                 || {
                     format!(
@@ -1278,19 +1331,21 @@ impl DiskAnnTable {
                 |lookup| {
                     lookup.bind_i64(1, checked_id(generation)?)?;
                     lookup.bind_i64(2, checked_id(id)?)?;
-                    let exists = lookup.step()? == Step::Row;
-                    if exists {
-                        nonnegative(lookup, 0, "native local ID")?;
+                    let row = if lookup.step()? == Step::Row {
+                        let local_id = nonnegative(lookup, 0, "native local ID")?;
                         if nonnegative(lookup, 1, "graph node state")? != 0
                             || lookup.step()? != Step::Done
                         {
                             return Err(corrupt("DiskANN reverse version mapping invalid"));
                         }
-                    }
-                    Ok(exists)
+                        Some(local_id)
+                    } else {
+                        None
+                    };
+                    Ok(row)
                 },
             )?;
-            if exists {
+            if let Some(native_local_id) = native_local_id {
                 let g = self.read_generation(generation)?;
                 let count = g
                     .eligible_count
@@ -1318,13 +1373,14 @@ impl DiskAnnTable {
                     SLOT_RETIRE_RETIRED,
                     || {
                         format!(
-                            "INSERT INTO {} VALUES(?1,?2)",
+                            "INSERT INTO {} VALUES(?1,?2,?3)",
                             self.names.generation_retired
                         )
                     },
                     |insert| {
                         insert.bind_i64(1, checked_id(generation)?)?;
                         insert.bind_i64(2, checked_id(id)?)?;
+                        insert.bind_i64(3, checked_id(native_local_id)?)?;
                         drain(insert)
                     },
                 )?;
@@ -1796,6 +1852,87 @@ impl DiskAnnTable {
                 Ok(())
             },
         )
+    }
+}
+
+#[cfg(test)]
+mod quant_cap_tests {
+    use super::*;
+    use crate::index_options::{
+        QuantizationMode, SQ4_MAX_DIM_COSINE, SQ4_MAX_DIM_L2, SQ8_MAX_DIM_COSINE, SQ8_MAX_DIM_L2,
+    };
+
+    fn space(dim: usize, distance_type: DistanceType) -> NamedVectorSpace {
+        NamedVectorSpace {
+            vector_name: "embedding".into(),
+            dim,
+            distance_type,
+            vector_type: VectorType::Float32,
+        }
+    }
+
+    #[test]
+    fn scalar_dimension_caps_reject_oversized_tables_before_any_sql() {
+        assert_eq!(SQ8_MAX_DIM_L2, 3840);
+        assert_eq!(SQ8_MAX_DIM_COSINE, 3836);
+        assert_eq!(SQ4_MAX_DIM_L2, 7680);
+        assert_eq!(SQ4_MAX_DIM_COSINE, 7672);
+        for (mode, cap_l2, cap_cosine) in [
+            (QuantizationMode::Sq8, SQ8_MAX_DIM_L2, SQ8_MAX_DIM_COSINE),
+            (QuantizationMode::Sq4, SQ4_MAX_DIM_L2, SQ4_MAX_DIM_COSINE),
+        ] {
+            let options = DiskAnnOptions {
+                quantization: mode,
+                ..DiskAnnOptions::default()
+            };
+            for (dim, distance_type, maximum) in [
+                (cap_l2 + 1, DistanceType::L2, cap_l2),
+                (cap_cosine + 1, DistanceType::Cosine, cap_cosine),
+                // Cosine pays four extra compensation bytes, so the L2 bound alone
+                // would still overflow one slab.
+                (cap_l2, DistanceType::Cosine, cap_cosine),
+            ] {
+                // SAFETY: the scalar dimension bound rejects the declaration before
+                // the constructor performs any SQL, so this dangling borrow is never
+                // dereferenced by SQLite.
+                let connection =
+                    unsafe { Connection::borrow(std::ptr::NonNull::dangling().as_ptr()) }.unwrap();
+                let error = DiskAnnTable::open(
+                    connection,
+                    "main",
+                    "v",
+                    space(dim, distance_type),
+                    options.clone(),
+                    false,
+                )
+                .err()
+                .expect("an oversized scalar table must fail closed");
+                assert!(
+                    error
+                        .message
+                        .contains(&format!("at most {maximum} dimensions")),
+                    "{}",
+                    error.message
+                );
+            }
+        }
+        // `none`, `auto` and `pq` derive their geometry from the population, so
+        // the same dimensions stay declarable for them.
+        for mode in [
+            QuantizationMode::Auto,
+            QuantizationMode::None,
+            QuantizationMode::Pq,
+        ] {
+            let options = DiskAnnOptions {
+                quantization: mode,
+                ..DiskAnnOptions::default()
+            };
+            assert_eq!(
+                options.quantization.max_dim(true),
+                None,
+                "{mode:?} has no fixed scalar stride"
+            );
+        }
     }
 }
 

@@ -894,6 +894,7 @@ dependencies = [
  "cc",
  "diskann",
  "diskann-providers",
+ "diskann-quantization",
  "diskann-utils",
  "diskann-vector",
  "serde",
