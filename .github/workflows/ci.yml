@@ -46,7 +46,10 @@ jobs:
         include:
           - os: ubuntu-latest
             rust_target: x86_64-unknown-linux-gnu
-            vcpkg_triplet: x64-linux
+            # The shipped -release triplet builds only the Release half of every
+            # native port; nothing links the Debug half, so the default triplet's
+            # dbg+rel pair doubles both the cold port build and every cache miss.
+            vcpkg_triplet: x64-linux-release
           - os: windows-latest
             rust_target: x86_64-pc-windows-msvc
             vcpkg_triplet: x64-windows-static-md-release
@@ -71,13 +74,30 @@ jobs:
       - name: Create vcpkg binary cache directory
         run: mkdir -p "$VCPKG_DEFAULT_BINARY_CACHE"
 
+      # vcpkg addresses its binary cache by a package ABI hash that folds in the
+      # compiler identity, while actions/cache only sees this key. Fingerprint the
+      # runner image and compiler into the key so an image roll invalidates the
+      # archive instead of restoring entries whose ABI directories are unreachable
+      # (vcpkg then rebuilds every port and, because the key still hit, can never
+      # save the fresh ones).
+      - name: Fingerprint the vcpkg ABI inputs
+        id: vcpkg_abi
+        shell: bash
+        run: |
+          compiler=unknown
+          if command -v cc >/dev/null 2>&1; then
+            compiler=$(cc --version 2>&1 | head -1)
+          fi
+          # Cache keys reject commas and cannot carry arbitrary punctuation, so keep
+          # only [A-Za-z0-9._-]; the Windows runner's cc banner contains commas.
+          fingerprint=$(printf '%s' "${ImageOS:-unknown}-${ImageVersion:-unknown}-${compiler}" | tr -cs 'A-Za-z0-9._-' '-')
+          echo "id=${fingerprint}" >> "$GITHUB_OUTPUT"
+
       - name: Cache native vcpkg binary packages
         uses: actions/cache@v6
         with:
           path: ${{ github.workspace }}/vcpkg-binary-cache
-          key: vcpkg-native-${{ matrix.os }}-${{ matrix.vcpkg_triplet }}-${{ hashFiles('vcpkg.json', 'cmake/triplets/*.cmake') }}
-          restore-keys: |
-            vcpkg-native-${{ matrix.os }}-${{ matrix.vcpkg_triplet }}-
+          key: vcpkg-native-${{ matrix.os }}-${{ matrix.vcpkg_triplet }}-${{ steps.vcpkg_abi.outputs.id }}-${{ hashFiles('vcpkg.json', 'cmake/triplets/*.cmake') }}
 
       - uses: actions/setup-python@v7
         with:
@@ -230,13 +250,30 @@ jobs:
           mkdir -p "$VCPKG_DEFAULT_BINARY_CACHE"
           printf 'VCPKG_DEFAULT_BINARY_CACHE=%s\n' "$VCPKG_DEFAULT_BINARY_CACHE" >> "$GITHUB_ENV"
 
+      # vcpkg addresses its binary cache by a package ABI hash that folds in the
+      # compiler identity, while actions/cache only sees this key. Fingerprint the
+      # runner image and compiler into the key so an image roll invalidates the
+      # archive instead of restoring entries whose ABI directories are unreachable
+      # (vcpkg then rebuilds every port and, because the key still hit, can never
+      # save the fresh ones).
+      - name: Fingerprint the vcpkg ABI inputs
+        id: vcpkg_abi
+        shell: bash
+        run: |
+          compiler=unknown
+          if command -v cc >/dev/null 2>&1; then
+            compiler=$(cc --version 2>&1 | head -1)
+          fi
+          # Cache keys reject commas and cannot carry arbitrary punctuation, so keep
+          # only [A-Za-z0-9._-]; the Windows runner's cc banner contains commas.
+          fingerprint=$(printf '%s' "${ImageOS:-unknown}-${ImageVersion:-unknown}-${compiler}" | tr -cs 'A-Za-z0-9._-' '-')
+          echo "id=${fingerprint}" >> "$GITHUB_OUTPUT"
+
       - name: Cache vcpkg binary packages
         uses: actions/cache@v6
         with:
           path: ${{ env.VCPKG_DEFAULT_BINARY_CACHE }}
-          key: vcpkg-wheel-${{ matrix.os }}-${{ matrix.wheel_arch }}-${{ hashFiles('vcpkg.json', 'pyproject.toml', 'cmake/triplets/*.cmake') }}
-          restore-keys: |
-            vcpkg-wheel-${{ matrix.os }}-${{ matrix.wheel_arch }}-
+          key: vcpkg-wheel-${{ matrix.os }}-${{ matrix.wheel_arch }}-${{ steps.vcpkg_abi.outputs.id }}-${{ hashFiles('vcpkg.json', 'pyproject.toml', 'cmake/triplets/*.cmake') }}
 
       # Used to host cibuildwheel
       - uses: actions/setup-python@v7
