@@ -126,6 +126,23 @@ impl<'db> Connection<'db> {
         unsafe { ffi::changes(self.db.as_ptr()) }
     }
 
+    /// The maximum transaction state across all schemas of this connection.
+    ///
+    /// Returns SQLite's own code (SQLITE_TXN_NONE, SQLITE_TXN_READ,
+    /// SQLITE_TXN_WRITE) or a negative value when the host does not expose the
+    /// 3.38 build API at all. Callers must treat anything that is neither NONE nor
+    /// READ - including every negative value - as "do not trust uncommitted
+    /// state", so a missing capability always fails closed.
+    pub(crate) fn txn_state(&self) -> c_int {
+        ffi::build_state_api()
+            .map(|api| {
+                // SAFETY: the constructor's contract keeps the host connection
+                // live and confines calls to its serialized callback thread.
+                unsafe { api.txn_state(self.db.as_ptr()) }
+            })
+            .unwrap_or(-1)
+    }
+
     /// Monotonic connection-wide change counter read for the D3 mutation
     /// detector. This is a pure in-memory field read during which no host
     /// callback can fire.
@@ -176,7 +193,6 @@ impl<'db> Connection<'db> {
     ///
     /// `flags` is always `0`: this extension never opens a writable BLOB, so the
     /// canonical `diskann_entries` bytes are only ever read through SQL.
-    #[allow(dead_code)] // T5 opens this fast path for code slabs only.
     pub(crate) fn open_blob_ro(
         &self,
         schema: &str,
@@ -223,7 +239,6 @@ impl<'db> Connection<'db> {
 }
 
 /// Conversion of one SQL identifier fragment into a NUL-terminated C string.
-#[allow(dead_code)] // T5 opens read-only BLOBs through this helper.
 fn c_string(value: &str) -> Result<CString> {
     CString::new(value).map_err(|_| {
         IndexError::with_code(
@@ -241,7 +256,6 @@ fn c_string(value: &str) -> Result<CString> {
 /// `diskann_generation_codes.payload` slabs, never for the canonical
 /// `diskann_entries` rows whose interval and retirement validation must stay on
 /// the SQL path.
-#[allow(dead_code)] // T5 owns the only live handles; guards are unit-tested here.
 pub(crate) struct BlobHandle<'db> {
     pointer: Option<NonNull<ffi::sqlite3_blob>>,
     api: ffi::IncrBlobApi,
@@ -250,7 +264,6 @@ pub(crate) struct BlobHandle<'db> {
     invalidated: bool,
 }
 
-#[allow(dead_code)] // T5 owns the only live handles; guards are unit-tested here.
 impl<'db> BlobHandle<'db> {
     fn misuse(message: &'static str) -> IndexError {
         IndexError::with_code(ffi::SQLITE_MISUSE as c_int, message)

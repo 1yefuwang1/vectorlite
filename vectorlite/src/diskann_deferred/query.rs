@@ -11,6 +11,7 @@
 //! slice and the three-table fallback all keep the exact FP32 traversal.
 use std::collections::HashSet;
 use std::mem::size_of;
+use std::os::raw::c_int;
 
 use crate::core::{SearchFilter, SearchResult};
 use crate::diskann_build::BuildMetric;
@@ -18,20 +19,26 @@ use crate::diskann_core::{
     self, GraphConfig, GraphStore, NodeState, ResourceLimits, StoredVector, VectorBatchAction,
 };
 use crate::diskann_quant::{
-    param_hash64, setup_peak_bytes, CodeHeader, EffectiveQuantizer, QuantCorrupt, QuantScorer,
-    QUANT_SETUP_STMT_OVERHEAD, SLAB_MAX_BYTES,
+    param_hash64, setup_peak_bytes, CachedQuantParams, CodeHeader, EffectiveQuantizer,
+    QuantCorrupt, QuantScorer, QUANT_SETUP_STMT_OVERHEAD, SLAB_MAX_BYTES,
 };
 use crate::diskann_store::codec::{
     blob_projection, bounded_blob, checked_id, checked_product, corrupt, decode_u32_ids,
     decode_vector_into, gen_key_bounds, nonnegative, normalize_input, pack_gen_key, reserve,
     too_big, with_decoded_vector,
 };
-use crate::diskann_store::{DiskAnnTable, Generation, QueryRows, StorageNames};
+// The navigation cache owns the one canonical definition of both geometry types
+// and of the mutation stamp, so `CacheKey`/`NavCache` and this adapter can never
+// drift apart (D2/D3).
+use crate::diskann_store::nav_cache::{
+    CacheKey, CodeSlabs, NavCache, ShadowStamp, ADJ_ENTRY_OVERHEAD, SLAB_ENTRY_OVERHEAD,
+};
+use crate::diskann_store::{DiskAnnTable, Generation, NavCacheLease, QueryRows, StorageNames};
 use crate::ffi;
 use crate::index_error::IndexError;
 use crate::index_options::QuantizationMode;
 use crate::ops;
-use crate::sqlite::{qualified_name, BlobHandle, Statement, Step};
+use crate::sqlite::{qualified_name, quote_identifier, BlobHandle, Statement, Step};
 use crate::vector_space::DistanceType;
 
 type Result<T> = std::result::Result<T, IndexError>;
@@ -154,6 +161,26 @@ mod instrumentation {
     /// SQLite MEMUSED samples taken by this operation: admission plus every
     /// reprepare-gated re-measure. A non-reprepared reader is never re-sampled.
     static MEMUSED_SAMPLES: AtomicU64 = AtomicU64::new(0);
+    /// Navigation-cache operations that served from a matching warm entry.
+    static NAV_CACHE_HITS: AtomicU64 = AtomicU64::new(0);
+    /// Navigation-cache operations that had to take the cold/uncached path.
+    static NAV_CACHE_MISSES: AtomicU64 = AtomicU64::new(0);
+    /// Navigation-cache entries dropped stale, over budget or on a write path.
+    static NAV_CACHE_EVICTIONS: AtomicU64 = AtomicU64::new(0);
+    /// Batch slab lookups answered by the cached packed codes.
+    static NAV_CACHE_SLAB_HITS: AtomicU64 = AtomicU64::new(0);
+    /// Batch slab lookups that had to read and validate a slab from storage.
+    static NAV_CACHE_SLAB_MISSES: AtomicU64 = AtomicU64::new(0);
+    /// Neighbour expansions answered by the cached four-byte adjacency lists.
+    static NAV_CACHE_ADJ_HITS: AtomicU64 = AtomicU64::new(0);
+    /// Neighbour expansions that had to execute one NodeExpand read.
+    static NAV_CACHE_ADJ_MISSES: AtomicU64 = AtomicU64::new(0);
+    /// Retained bytes of the cache entry last committed or released.
+    static NAV_CACHE_BYTES: AtomicU64 = AtomicU64::new(0);
+    /// One-shot request used by Debug-only contract tests to disable the
+    /// navigation cache for the next query, exercising exactly the uncached
+    /// Format 6 path; consumed at operation start.
+    static FORCE_NAV_CACHE_OFF: AtomicBool = AtomicBool::new(false);
 
     pub(super) fn set_search_l(l: usize) {
         LAST_SEARCH_L.store(u64::try_from(l).unwrap_or(u64::MAX), Ordering::Relaxed);
@@ -172,6 +199,26 @@ mod instrumentation {
     }
     pub(super) fn take_force_blob_open_fail() -> bool {
         FORCE_BLOB_OPEN_FAIL.swap(false, Ordering::Relaxed)
+    }
+    pub(super) fn take_force_nav_cache_off() -> bool {
+        FORCE_NAV_CACHE_OFF.swap(false, Ordering::Relaxed)
+    }
+    pub(super) fn note_nav_cache_eviction() {
+        NAV_CACHE_EVICTIONS.fetch_add(1, Ordering::Relaxed);
+    }
+    pub(super) fn note_nav_cache_bytes(bytes: usize) {
+        NAV_CACHE_BYTES.store(u64::try_from(bytes).unwrap_or(u64::MAX), Ordering::Relaxed);
+    }
+    /// Zeroes all eight navigation-cache counters for one measured operation.
+    pub(super) fn reset_nav_cache_counters() {
+        NAV_CACHE_HITS.store(0, Ordering::Relaxed);
+        NAV_CACHE_MISSES.store(0, Ordering::Relaxed);
+        NAV_CACHE_EVICTIONS.store(0, Ordering::Relaxed);
+        NAV_CACHE_SLAB_HITS.store(0, Ordering::Relaxed);
+        NAV_CACHE_SLAB_MISSES.store(0, Ordering::Relaxed);
+        NAV_CACHE_ADJ_HITS.store(0, Ordering::Relaxed);
+        NAV_CACHE_ADJ_MISSES.store(0, Ordering::Relaxed);
+        NAV_CACHE_BYTES.store(0, Ordering::Relaxed);
     }
     pub(super) fn note_code_bulk_load() {
         CODE_BULK_LOADS.fetch_add(1, Ordering::Relaxed);
@@ -229,6 +276,13 @@ mod instrumentation {
             super::Verb::CarryHit => &CARRY_HITS,
             super::Verb::CarryMiss => &CARRY_MISSES,
             super::Verb::Rerank => &RERANK_READS,
+            super::Verb::NavCacheHit => &NAV_CACHE_HITS,
+            super::Verb::NavCacheMiss => &NAV_CACHE_MISSES,
+            super::Verb::NavCacheEviction => &NAV_CACHE_EVICTIONS,
+            super::Verb::NavCacheSlabHit => &NAV_CACHE_SLAB_HITS,
+            super::Verb::NavCacheSlabMiss => &NAV_CACHE_SLAB_MISSES,
+            super::Verb::NavCacheAdjHit => &NAV_CACHE_ADJ_HITS,
+            super::Verb::NavCacheAdjMiss => &NAV_CACHE_ADJ_MISSES,
         };
         counter.fetch_add(1, Ordering::Relaxed);
     }
@@ -501,6 +555,74 @@ mod instrumentation {
     pub extern "C" fn vectorlite_test_force_blob_open_fail() {
         FORCE_BLOB_OPEN_FAIL.store(true, Ordering::Relaxed);
     }
+    /// Reports operations that served from a matching warm navigation cache.
+    ///
+    /// Debug builds only; release artifacts export no instrumentation.
+    #[no_mangle]
+    pub extern "C" fn vectorlite_test_nav_cache_hits() -> u64 {
+        NAV_CACHE_HITS.load(Ordering::Relaxed)
+    }
+    /// Reports operations that took the cold or uncached navigation path.
+    ///
+    /// Debug builds only; release artifacts export no instrumentation.
+    #[no_mangle]
+    pub extern "C" fn vectorlite_test_nav_cache_misses() -> u64 {
+        NAV_CACHE_MISSES.load(Ordering::Relaxed)
+    }
+    /// Reports navigation-cache entries dropped by eviction.
+    ///
+    /// Debug builds only; release artifacts export no instrumentation.
+    #[no_mangle]
+    pub extern "C" fn vectorlite_test_nav_cache_evictions() -> u64 {
+        NAV_CACHE_EVICTIONS.load(Ordering::Relaxed)
+    }
+    /// Reports batch slab lookups answered from cached packed codes.
+    ///
+    /// Debug builds only; release artifacts export no instrumentation.
+    #[no_mangle]
+    pub extern "C" fn vectorlite_test_nav_cache_slab_hits() -> u64 {
+        NAV_CACHE_SLAB_HITS.load(Ordering::Relaxed)
+    }
+    /// Reports batch slab lookups that read and validated a stored slab.
+    ///
+    /// Debug builds only; release artifacts export no instrumentation.
+    #[no_mangle]
+    pub extern "C" fn vectorlite_test_nav_cache_slab_misses() -> u64 {
+        NAV_CACHE_SLAB_MISSES.load(Ordering::Relaxed)
+    }
+    /// Reports neighbour expansions answered by cached adjacency lists.
+    ///
+    /// Debug builds only; release artifacts export no instrumentation.
+    #[no_mangle]
+    pub extern "C" fn vectorlite_test_nav_cache_adj_hits() -> u64 {
+        NAV_CACHE_ADJ_HITS.load(Ordering::Relaxed)
+    }
+    /// Reports neighbour expansions that executed one NodeExpand read.
+    ///
+    /// Debug builds only; release artifacts export no instrumentation.
+    #[no_mangle]
+    pub extern "C" fn vectorlite_test_nav_cache_adj_misses() -> u64 {
+        NAV_CACHE_ADJ_MISSES.load(Ordering::Relaxed)
+    }
+    /// Reports the retained bytes of the navigation cache entry last committed
+    /// or released; zero means no entry is retained.
+    ///
+    /// Debug builds only; release artifacts export no instrumentation.
+    #[no_mangle]
+    pub extern "C" fn vectorlite_test_nav_cache_bytes() -> u64 {
+        NAV_CACHE_BYTES.load(Ordering::Relaxed)
+    }
+    /// Disables the navigation cache for the next knn operation.
+    ///
+    /// The hook is one-shot, consumed at operation start even on an early route,
+    /// and Debug builds only. It exercises exactly the uncached Format 6 path
+    /// (bulk code load, memoized/streaming slabs, NodeExpand seeks) with results,
+    /// budget and visit charges identical to the cached path. Release artifacts
+    /// export no instrumentation.
+    #[no_mangle]
+    pub extern "C" fn vectorlite_test_force_nav_cache_off() {
+        FORCE_NAV_CACHE_OFF.store(true, Ordering::Relaxed);
+    }
     /// Reports SQLite MEMUSED samples taken since the last counter reset.
     ///
     /// One sample per admitted reader plus one per reprepare-gated re-measure:
@@ -581,6 +703,36 @@ fn take_force_blob_open_fail() -> bool {
         false
     }
 }
+fn take_force_nav_cache_off() -> bool {
+    #[cfg(debug_assertions)]
+    {
+        instrumentation::take_force_nav_cache_off()
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        false
+    }
+}
+/// Records navigation-cache entries dropped by eviction, stale, over budget or
+/// on a write path; a no-op in release builds.
+///
+/// Exposed to the store so DiskAnnTable::evict_nav_cache reports through the
+/// same counter as the query path (D2.4).
+pub(crate) fn note_nav_cache_eviction() {
+    #[cfg(debug_assertions)]
+    instrumentation::note_nav_cache_eviction();
+}
+/// Records the retained bytes of the cache entry last committed or released.
+///
+/// Zero means no entry is retained, so a host can prove a failed or write-path
+/// operation left nothing behind. Exposed to the store for the same reason as
+/// note_nav_cache_eviction; a no-op in release builds.
+pub(crate) fn note_nav_cache_bytes(bytes: usize) {
+    #[cfg(debug_assertions)]
+    instrumentation::note_nav_cache_bytes(bytes);
+    #[cfg(not(debug_assertions))]
+    let _ = bytes;
+}
 fn note_code_bulk_load() {
     #[cfg(debug_assertions)]
     instrumentation::note_code_bulk_load();
@@ -622,6 +774,20 @@ enum Verb {
     CarryMiss,
     /// Noted once per exact FP32 rerank read of a collected top-R candidate.
     Rerank,
+    /// Noted when a matching warm navigation-cache entry served the operation.
+    NavCacheHit,
+    /// Noted when the operation had to take the cold or uncached navigation path.
+    NavCacheMiss,
+    /// Noted when a navigation-cache entry was dropped.
+    NavCacheEviction,
+    /// Noted per batch slab lookup answered from the cached packed codes.
+    NavCacheSlabHit,
+    /// Noted per batch slab lookup that read and validated a stored slab.
+    NavCacheSlabMiss,
+    /// Noted per neighbour expansion answered from cached adjacency lists.
+    NavCacheAdjHit,
+    /// Noted per neighbour expansion that executed one NodeExpand read.
+    NavCacheAdjMiss,
 }
 
 /// Records one Debug-only counter event; a no-op in release builds.
@@ -664,6 +830,9 @@ fn note_point_slot(with_current: bool) {
 pub(crate) fn reset_query_counters() {
     instrumentation::reset_memused_samples();
     instrumentation::reset_quant_counters();
+    // All eight D7 navigation-cache counters, so one native measurement covers
+    // exactly one operation (D7).
+    instrumentation::reset_nav_cache_counters();
 }
 
 /// The single query-side SQLite MEMUSED sample.
@@ -1606,7 +1775,13 @@ fn node_vector_of(
     decode: &mut Vec<f32>,
     action: &mut dyn FnMut(StoredVector<'_>) -> Result<()>,
 ) -> Result<()> {
-    check_blob(statement, length, payload, table.vector_bytes())?;
+    check_blob(
+        statement,
+        length,
+        payload,
+        table.vector_bytes(),
+        "query vector",
+    )?;
     statement.with_column_blob(payload, |bytes| {
         with_decoded_vector(bytes, table.space().dim, decode, action)
     })?;
@@ -1966,6 +2141,7 @@ fn rerank_point_of(
         columns.length,
         columns.payload,
         table.vector_bytes(),
+        "query vector",
     )?;
     let dimension = table.space().dim;
     statement.with_column_blob(columns.payload, |bytes| {
@@ -2136,18 +2312,25 @@ fn fallback_vector_scalar(
     )
 }
 
+/// Proves one projected BLOB column carries exactly the expected byte count.
+///
+/// The projection exposes the typeof/length guard in its first column and the
+/// payload in its second, so both the exact length and the BLOB storage type are
+/// checked before any bytes are lent or copied. The sqlite3_column_bytes typed
+/// accessor is the last word, so a length that changed mid-row still fails closed.
 fn check_blob(
     statement: &Statement<'_>,
     length: usize,
     payload: usize,
     expected: usize,
+    name: &str,
 ) -> Result<()> {
-    if nonnegative(statement, length, "query vector length")? != expected as u64
+    if nonnegative(statement, length, name)? != expected as u64
         || statement.column_type(payload)? != ffi::SQLITE_BLOB as i32
     {
-        return Err(corrupt(
-            "DiskANN query vector has an invalid byte length/type",
-        ));
+        return Err(corrupt(format!(
+            "DiskANN {name} has an invalid byte length/type"
+        )));
     }
     Ok(())
 }
@@ -2258,9 +2441,16 @@ struct PublishedGraph<'a, 'f> {
     /// Resolved-rowid carry; None when the D6 allowance could not cover it.
     carry: Option<CarryRing>,
     /// Active quantized traversal: the code-slab scorer plus the bounded top-R
-    /// collector. None on every exact FP32 route (`quantization=none`, a declined
+    /// collector. None on every exact FP32 route (quantization=none, a declined
     /// quantizer slice, or the three-table fallback).
     quant: Option<QuantTraversal<'a>>,
+    /// This operation's navigation-cache entry, if any (D1). It is owned here
+    /// while the traversal runs so both the cached slab scoring and the cached
+    /// adjacency lookups can reach it through disjoint field borrows, and it
+    /// leaves through take() so only a verified operation commits it back.
+    nav_cache: Option<NavCache>,
+    /// Byte ceiling this entry was shrunk to; every lazy admission honours it.
+    nav_cap: usize,
     /// The SQL filter set the quantized traversal serves. With a set, both the
     /// scored batch and `rowid()` resolve the real public rowid so core's
     /// `filter.contains` decision stays exact; without one, liveness is decided in
@@ -2652,7 +2842,7 @@ impl<'a, 'f> PublishedGraph<'a, 'f> {
                 return Err(corrupt("DiskANN eligible count/rowid uniqueness mismatch"));
             }
             let (_, label) = exact_identity(&self.generation, statement)?;
-            check_blob(statement, 6, 7, self.table.vector_bytes())?;
+            check_blob(statement, 6, 7, self.table.vector_bytes(), "query vector")?;
             let metric = self.table.space().distance_type;
             let dimension = self.table.space().dim;
             let mut distance = 0.0;
@@ -2743,13 +2933,531 @@ impl<'a, 'f> PublishedGraph<'a, 'f> {
             None => Ok(()),
         }
     }
+    /// Runs Format 6's exact FP32 traversal plus its shortfall fallback.
+    ///
+    /// Used by every route that serves exact vectors instead of code slabs: the
+    /// three-table fallback, quantization=none, a valid kind-0 header, a declined
+    /// quantizer slice, and a warm entry that caches adjacency only.
+    fn search_exact(
+        &mut self,
+        config: &GraphConfig,
+        normalized: &[f32],
+        count: usize,
+        override_l: Option<usize>,
+        filter: &SearchFilter<'_>,
+    ) -> Result<Vec<SearchResult>> {
+        let set = match filter {
+            SearchFilter::In(ids) => Some(*ids),
+            _ => None,
+        };
+        let found = diskann_core::search(self, config, normalized, count, override_l, set)?;
+        if found.len() < count {
+            // Same owner budget; never reset visits or search raw current rows.
+            self.exact(normalized, count, filter)
+        } else {
+            Ok(found)
+        }
+    }
+    /// Format 6's operation-local navigation for one graph route (D5/D6.1).
+    ///
+    /// Builds the per-operation quantizer slice and traverses it, or traverses
+    /// exact FP32 vectors when the slice is not admitted. An already validated
+    /// header is handed in by a declined cold navigation cache, so the header and
+    /// trailing-slab reads happen at most once per operation.
+    #[allow(clippy::too_many_arguments)]
+    fn search_operation_local(
+        &mut self,
+        config: &mut GraphConfig,
+        normalized: &[f32],
+        count: usize,
+        effective_l: usize,
+        core_floor: Option<usize>,
+        force_blob_open_fail: bool,
+        header: Option<&CodeHeader>,
+        override_l: Option<usize>,
+        filter: &SearchFilter<'_>,
+        root_payload: Option<&[u8]>,
+    ) -> Result<Vec<SearchResult>> {
+        // Without a valid whole-core floor there is no quantizer slice at all.
+        let Some(core_floor) = core_floor else {
+            return self.search_exact(config, normalized, count, override_l, filter);
+        };
+        let quantized = if self.fallback {
+            None
+        } else {
+            match header {
+                Some(header) => self.setup_quantizer_with_header(
+                    header,
+                    normalized,
+                    root_payload,
+                    count,
+                    effective_l,
+                    core_floor,
+                    force_blob_open_fail,
+                )?,
+                None => self.setup_quantizer(
+                    normalized,
+                    root_payload,
+                    count,
+                    effective_l,
+                    core_floor,
+                    force_blob_open_fail,
+                )?,
+            }
+        };
+        let Some((traversal, max_vector_bytes)) = quantized else {
+            return self.search_exact(config, normalized, count, override_l, filter);
+        };
+        // The traversal owns the whole quantizer slice, so the core receives
+        // exactly the remainder (>= the reserved floor).
+        config.limits.max_vector_bytes = max_vector_bytes;
+        self.quant = Some(traversal);
+        let set = match filter {
+            SearchFilter::In(ids) => Some(*ids),
+            _ => None,
+        };
+        let search =
+            diskann_core::search_candidates(self, config, normalized, count, override_l, set);
+        // Explicit cleanup on BOTH paths: the BLOB handle, the SQL slab
+        // statement and every resident code byte are released before the rerank
+        // reads any canonical row.
+        let cleanup = self.release_code_store();
+        let found = match search {
+            Ok(found) => {
+                cleanup?;
+                found
+            }
+            Err(error) => {
+                let _ = cleanup;
+                return Err(error);
+            }
+        };
+        self.rerank(&found, count, normalized, filter)
+    }
+    /// Applies the deferred navigation-cache decision to this operation (D6.1).
+    ///
+    /// Every precondition is checked before either cache-key pragma is prepared,
+    /// so a budget with no post-reader surplus, the Debug hook, a nested lease and
+    /// an uncommitted write transaction each execute zero pragma prepares. A warm
+    /// entry returns a traversal built from cached parameters alone; a cold route
+    /// reads the root exactly once and admits the entry only when every D5 gate
+    /// holds, handing the already validated header back otherwise.
+    #[allow(clippy::too_many_arguments)]
+    fn open_navigation(
+        &mut self,
+        taken: Option<NavCache>,
+        allowed: bool,
+        identity: &NavIdentity,
+        query: &[f32],
+        count: usize,
+        effective_l: usize,
+        eligible: usize,
+        surplus: usize,
+        core_floor: usize,
+        force_blob_open_fail: bool,
+    ) -> Result<NavRoute<'a>> {
+        let mut taken = taken;
+        if !allowed {
+            // No probe at all: zero pragma prepares, and any taken entry is
+            // released so no unverified navigation state survives.
+            evict_nav_cache(taken.take());
+            return Ok(NavRoute::Local(
+                None,
+                read_root(self.table, &self.generation)?,
+            ));
+        }
+        // The two cache-key probes run once, inside the open anchor. Only a
+        // primary SQLITE_AUTH degrades; every other status propagates verbatim
+        // after the taken entry is released.
+        let data_version = match read_data_version(self.table) {
+            Ok(value) => value,
+            Err(error) => {
+                evict_nav_cache(taken.take());
+                return Err(error);
+            }
+        };
+        let schema_version = match read_schema_version(self.table) {
+            Ok(value) => value,
+            Err(error) => {
+                evict_nav_cache(taken.take());
+                return Err(error);
+            }
+        };
+        let (Some(data_version), Some(schema_version)) = (data_version, schema_version) else {
+            // A host authorizer denied a probe: cross-query caching is off for
+            // this operation, which still succeeds through Format 6.
+            evict_nav_cache(taken.take());
+            return Ok(NavRoute::Local(
+                None,
+                read_root(self.table, &self.generation)?,
+            ));
+        };
+        let current_key = CacheKey {
+            instance_id: identity.instance_id,
+            generation_id: self.generation.generation_id,
+            source_revision: self.generation.source_revision,
+            // A published generation always stores its source hash: the schema
+            // requires it for state 1 and read_generation validates it.
+            source_hash: self.generation.source_hash.unwrap_or_default(),
+            config_hash: self.generation.config_hash,
+            total_count: self.generation.total_count,
+            root_local_id: self.generation.root_local_id.unwrap_or_default(),
+            total_changes: identity.total_changes,
+            shadow_stamp: identity.shadow_stamp,
+            data_version,
+            schema_version,
+        };
+        let unquantized_table = self.table.options().quantization == QuantizationMode::None;
+        // Warm hit: the key, the cache mode and the byte budget must all hold, and
+        // the entry must survive the shrink to this query's ceiling.
+        let warm = warm_entry(
+            &mut taken,
+            &current_key,
+            unquantized_table,
+            surplus,
+            count,
+            effective_l,
+            eligible,
+        )?;
+        if let Some((nav_cap, r_cap)) = warm {
+            note(Verb::NavCacheHit);
+            let cache = taken.take().expect("a warm hit takes the entry");
+            // A quantized entry rebuilds only the per-query scorer: the frozen
+            // root encoding and the parsed parameters come from the cache, and no
+            // root, header or parameter read happens at all.
+            let traversal = match cache.quant_params() {
+                Some((header, _, layout, params)) => {
+                    let (scorer, root_distance) =
+                        QuantScorer::from_cached(params, query).map_err(quant_corrupt)?;
+                    let mut top_r: Vec<(f32, u32)> = Vec::new();
+                    reserve(&mut top_r, r_cap.saturating_add(1))?;
+                    let store = open_cached_lazy_codes(
+                        self.table,
+                        &self.generation,
+                        header,
+                        layout,
+                        force_blob_open_fail,
+                    )?;
+                    Some(QuantTraversal {
+                        scorer,
+                        store,
+                        root_distance,
+                        top_r,
+                        r_cap,
+                        distances: Vec::new(),
+                        order: Vec::new(),
+                        slab_of: Vec::new(),
+                    })
+                }
+                None => None,
+            };
+            self.nav_cache = Some(cache);
+            self.nav_cap = nav_cap;
+            // An adjacency-only entry keeps the exact FP32 traversal but still
+            // hands the core exactly the floor its cache does not occupy.
+            return Ok(NavRoute::Cached(traversal, core_floor));
+        }
+        // Cold: the entry is stale or cannot represent this budget.
+        evict_nav_cache(taken.take());
+        note(Verb::NavCacheMiss);
+        let root_payload = read_root(self.table, &self.generation)?;
+        if unquantized_table {
+            // quantization=none stores no codes at all: adjacency only.
+            return Ok(self.cold_unquantized_cache(current_key, surplus, core_floor, root_payload));
+        }
+        // A quantized table validates the header and the trailing-slab geometry
+        // exactly once, then decides from the header alone (D5).
+        let header = read_code_header(self.table, &self.generation)?;
+        check_trailing_slabs(self.table, &self.generation, &header)?;
+        if header.effective_kind == EffectiveQuantizer::None {
+            // A valid one-row kind-0 overflow fallback: adjacency only, and
+            // Format 6 never reads a code slab for it either. The validated header
+            // still travels on so the operation-local path never re-reads it.
+            let route = self.cold_unquantized_cache(current_key, surplus, core_floor, root_payload);
+            return Ok(match route {
+                NavRoute::Local(None, payload) => NavRoute::Local(Some(header), payload),
+                other => other,
+            });
+        }
+        let Some(payload) = root_payload.as_deref() else {
+            return Ok(NavRoute::Local(Some(header), root_payload));
+        };
+        let r_cap = rerank_capacity(header.effective_kind, count, effective_l, eligible)?;
+        if r_cap == 0 {
+            return Ok(NavRoute::Local(Some(header), root_payload));
+        }
+        let metric = build_metric(self.table.space().distance_type)?;
+        let dimension = self.table.space().dim;
+        let query_fixed = quant_lut_bytes(&header)?
+            .saturating_add(top_r_bytes(r_cap)?)
+            .saturating_add(STREAMING_RETAINED_BYTES);
+        let nav_cap = surplus.saturating_sub(query_fixed);
+        let setup_peak =
+            setup_peak_bytes(&header, r_cap).map_err(|error| too_big(error.to_string()))?;
+        let build_peak = CachedQuantParams::build_peak_bytes(&header, r_cap)
+            .map_err(|error| too_big(error.to_string()))?;
+        let base = NavCache::estimated_quantized_base_bytes(&header)
+            .map_err(|error| too_big(error.to_string()))?;
+        // Every cold gate is decided BEFORE the parameter block is read, and the
+        // validated header travels on so the operation-local setup never repeats
+        // the header or trailing-slab reads.
+        if setup_peak > surplus
+            || build_peak > surplus
+            || base
+                .saturating_add(SLAB_MAX_BYTES)
+                .saturating_add(SLAB_ENTRY_OVERHEAD)
+                > nav_cap
+        {
+            return Ok(NavRoute::Local(Some(header), root_payload));
+        }
+        let param_bytes = read_param_bytes(self.table, &self.generation, &header)?;
+        if param_hash64(&param_bytes) != header.params_hash64 {
+            return Err(corrupt("DiskANN quantized parameter checksum mismatch"));
+        }
+        let mut root_vector: Vec<f32> = Vec::new();
+        decode_vector_into(payload, dimension, &mut root_vector)?;
+        let params = CachedQuantParams::from_params(&header, &param_bytes, metric, &root_vector)
+            .map_err(quant_corrupt)?;
+        // Only the parsed parameters and the frozen root encoding survive.
+        drop(param_bytes);
+        drop(root_vector);
+        let layout = CodeSlabs {
+            stride: usize::try_from(header.code_stride)
+                .map_err(|_| too_big("DiskANN code stride overflow"))?,
+            per_slab: usize::try_from(header.vectors_per_slab)
+                .map_err(|_| too_big("DiskANN vectors-per-slab overflow"))?,
+            population: usize::try_from(header.population)
+                .map_err(|_| too_big("DiskANN code population overflow"))?,
+            code_slabs: header.code_slabs,
+        };
+        let first_code_slab = 1u32
+            .checked_add(header.param_chunks)
+            .ok_or_else(|| corrupt("DiskANN code slab key overflow"))?;
+        let cache = NavCache::new_quantized(current_key, header, first_code_slab, layout, params);
+        // Defense in depth: the retained base must still fit the slice it was
+        // admitted against before anything is attached to the traversal.
+        if cache
+            .base_bytes()
+            .saturating_add(SLAB_MAX_BYTES)
+            .saturating_add(SLAB_ENTRY_OVERHEAD)
+            > nav_cap
+        {
+            return Ok(NavRoute::Local(Some(header), root_payload));
+        }
+        let Some((_, _, _, params)) = cache.quant_params() else {
+            return Ok(NavRoute::Local(Some(header), root_payload));
+        };
+        let (scorer, root_distance) =
+            QuantScorer::from_cached(params, query).map_err(quant_corrupt)?;
+        drop(root_payload);
+        let mut top_r: Vec<(f32, u32)> = Vec::new();
+        reserve(&mut top_r, r_cap.saturating_add(1))?;
+        let store = open_cached_lazy_codes(
+            self.table,
+            &self.generation,
+            &header,
+            layout,
+            force_blob_open_fail,
+        )?;
+        let traversal = QuantTraversal {
+            scorer,
+            store,
+            root_distance,
+            top_r,
+            r_cap,
+            distances: Vec::new(),
+            order: Vec::new(),
+            slab_of: Vec::new(),
+        };
+        self.nav_cache = Some(cache);
+        self.nav_cap = nav_cap;
+        Ok(NavRoute::Cached(Some(traversal), core_floor))
+    }
+    /// Scores one batch from the warm navigation cache's slabs (D6.2).
+    ///
+    /// The steady-state path is the fast one, and it is a single optimistic pass:
+    /// every candidate is scored in caller order from the resident slab it lands
+    /// in, with one map lookup per candidate, and the pass stops at the first slab
+    /// the cache does not hold. A fully warm batch therefore allocates no
+    /// permutation, fills no slab table and returns without sorting anything.
+    ///
+    /// Only a batch with at least one miss plans its tail: those slots are sorted
+    /// by (slab, index) so batched misses still coalesce into one validated read
+    /// and one admission per slab, while the prefix's hits keep costing zero
+    /// SQLite calls and zero extra lookups.
+    fn score_batch_cached(&mut self, ids: &[u64], root_id: u64) -> Result<()> {
+        let len = ids.len();
+        let Self {
+            quant,
+            nav_cache,
+            nav_cap,
+            ..
+        } = self;
+        let Some(quant) = quant.as_mut() else {
+            return Ok(());
+        };
+        let Some(cache) = nav_cache.as_mut() else {
+            return Ok(());
+        };
+        let cap = *nav_cap;
+        let stride = quant.store.layout.stride;
+        let per_slab = quant.store.layout.per_slab;
+        quant.distances.clear();
+        reserve(&mut quant.distances, len)?;
+        quant.distances.resize(len, 0.0);
+        let mut first_miss: Option<usize> = None;
+        for (index, &id) in ids.iter().enumerate() {
+            if id == root_id {
+                // The frozen root is scored from its setup-time code distance
+                // and never touches a slab.
+                quant.distances[index] = quant.root_distance;
+                continue;
+            }
+            let slab = quant.store.layout.slab_of(id).ok_or_else(|| {
+                corrupt("DiskANN scored candidate is outside the code population")
+            })?;
+            let Some(codes) = cache.get_slab(slab) else {
+                first_miss = Some(index);
+                break;
+            };
+            note(Verb::NavCacheSlabHit);
+            let offset = (id as usize - slab as usize * per_slab) * stride;
+            quant.distances[index] = quant
+                .scorer
+                .score_code(&codes[offset..offset + stride])
+                .map_err(quant_corrupt)?;
+        }
+        let Some(start_miss) = first_miss else {
+            // Fully warm: nothing was allocated for an ordering that would only
+            // permute hits.
+            return Ok(());
+        };
+        // Plan only the unplanned tail: the prefix is already scored and resident.
+        quant.order.clear();
+        reserve(&mut quant.order, len - start_miss)?;
+        quant.order.extend(start_miss..len);
+        quant.slab_of.clear();
+        reserve(&mut quant.slab_of, len - start_miss)?;
+        for (offset, &id) in ids[start_miss..].iter().enumerate() {
+            if id == root_id {
+                quant.slab_of.push(u32::MAX);
+                quant.distances[start_miss + offset] = quant.root_distance;
+                continue;
+            }
+            let slab = quant.store.layout.slab_of(id).ok_or_else(|| {
+                corrupt("DiskANN scored candidate is outside the code population")
+            })?;
+            quant.slab_of.push(slab);
+        }
+        {
+            let slab_of = &quant.slab_of;
+            quant
+                .order
+                .sort_unstable_by_key(|&index| (slab_of[index - start_miss], index));
+        }
+        let planned = quant.order.len();
+        let mut at = 0usize;
+        while at < planned {
+            let slab = quant.slab_of[quant.order[at] - start_miss];
+            if slab == u32::MAX {
+                at += 1;
+                continue;
+            }
+            let mut end = at + 1;
+            while end < planned && quant.slab_of[quant.order[end] - start_miss] == slab {
+                end += 1;
+            }
+            let base = slab as usize * per_slab;
+            if let Some(codes) = cache.get_slab(slab) {
+                note(Verb::NavCacheSlabHit);
+                for &index in &quant.order[at..end] {
+                    let offset = (ids[index] as usize - base) * stride;
+                    quant.distances[index] = quant
+                        .scorer
+                        .score_code(&codes[offset..offset + stride])
+                        .map_err(quant_corrupt)?;
+                }
+            } else {
+                let stored = quant
+                    .store
+                    .layout
+                    .stored_len(slab)
+                    .ok_or_else(|| corrupt("DiskANN quantized code slab length overflow"))?;
+                note(Verb::NavCacheSlabMiss);
+                // One read per missed slab. When the cache can still take this
+                // slab, the bytes are read straight into the box that is admitted,
+                // so the buffer is never copied a second time; a declined
+                // admission hands that same box back and is scored from directly.
+                let mut spare: Option<Box<[u8]>> = None;
+                let mut admitted = false;
+                if cache.can_admit_slab(stored, cap) {
+                    let mut buf: Vec<u8> = Vec::new();
+                    reserve(&mut buf, stored)?;
+                    buf.resize(stored, 0);
+                    quant.store.read_into(slab, &mut buf)?;
+                    match cache.try_insert_slab_boxed(slab, buf.into_boxed_slice(), cap) {
+                        Ok(()) => admitted = true,
+                        Err(boxed) => spare = Some(boxed),
+                    }
+                }
+                let codes: &[u8] = match spare.as_deref() {
+                    Some(spare) => spare,
+                    None if admitted => cache
+                        .get_slab(slab)
+                        .ok_or_else(|| corrupt("DiskANN cached code slab disappeared"))?,
+                    None => {
+                        // The cache cannot take this slab: read into the reader's
+                        // resident scratch buffer, which is reused as is, and let
+                        // the borrow-based admission keep the old behaviour of
+                        // serving from exactly the bytes it just validated.
+                        let bytes = quant.store.lazy_read(slab, stored)?;
+                        cache.try_insert_slab(slab, bytes, cap);
+                        bytes
+                    }
+                };
+                for &index in &quant.order[at..end] {
+                    let offset = (ids[index] as usize - base) * stride;
+                    quant.distances[index] = quant
+                        .scorer
+                        .score_code(&codes[offset..offset + stride])
+                        .map_err(quant_corrupt)?;
+                }
+            }
+            at = end;
+        }
+        Ok(())
+    }
+
+    /// Admits an adjacency-only entry when it fits the post-reader surplus.
+    fn cold_unquantized_cache(
+        &mut self,
+        key: CacheKey,
+        surplus: usize,
+        core_floor: usize,
+        root_payload: Option<Vec<u8>>,
+    ) -> NavRoute<'a> {
+        let physical = self.table.options().physical_degree();
+        let fits = checked_product(physical, 4, "query adjacency")
+            .map(|bytes| {
+                NavCache::estimated_unquantized_base_bytes()
+                    .saturating_add(bytes)
+                    .saturating_add(ADJ_ENTRY_OVERHEAD)
+                    <= surplus
+            })
+            .unwrap_or(false);
+        if !fits {
+            return NavRoute::Local(None, root_payload);
+        }
+        self.nav_cache = Some(NavCache::new_unquantized(key));
+        self.nav_cap = surplus;
+        NavRoute::Cached(None, core_floor)
+    }
     /// Admits and builds the post-reader quantizer slice (D10 §2).
     ///
-    /// Returns the admitted traversal plus the max_vector_bytes GraphConfig must
-    /// receive, or None when this generation must traverse with exact FP32
-    /// vectors: quantization=none, a valid one-row kind-0 fallback header, a
-    /// setup peak above the surplus, or a code store that a tight budget cannot
-    /// cover. No admission decision here can fail a query that fits unquantized.
+    /// Reads and validates the generation's code header first. Every caller that
+    /// already holds a validated header uses setup_quantizer_with_header instead,
+    /// so a declined cold navigation cache never repeats the header read or the
+    /// trailing-slab probe (D5).
     fn setup_quantizer(
         &mut self,
         query: &[f32],
@@ -2769,6 +3477,34 @@ impl<'a, 'f> PublishedGraph<'a, 'f> {
         // including the kind-0 overflow fallback, so a deleted or extra slab row
         // always fails closed.
         check_trailing_slabs(self.table, &self.generation, &header)?;
+        self.setup_quantizer_with_header(
+            &header,
+            query,
+            root_payload,
+            count,
+            effective_l,
+            core_floor,
+            force_blob_open_fail,
+        )
+    }
+    /// Builds the quantizer slice from an already validated header (D5).
+    ///
+    /// Returns the admitted traversal plus the max_vector_bytes GraphConfig must
+    /// receive, or None when this generation must traverse with exact FP32
+    /// vectors: a valid one-row kind-0 fallback header, a setup peak above the
+    /// surplus, or a code store that a tight budget cannot cover. No admission
+    /// decision here can fail a query that fits unquantized.
+    #[allow(clippy::too_many_arguments)]
+    fn setup_quantizer_with_header(
+        &mut self,
+        header: &CodeHeader,
+        query: &[f32],
+        root_payload: Option<&[u8]>,
+        count: usize,
+        effective_l: usize,
+        core_floor: usize,
+        force_blob_open_fail: bool,
+    ) -> Result<Option<(QuantTraversal<'a>, usize)>> {
         if header.effective_kind == EffectiveQuantizer::None {
             return Ok(None);
         }
@@ -2783,41 +3519,16 @@ impl<'a, 'f> PublishedGraph<'a, 'f> {
         if r_cap == 0 {
             return Ok(None);
         }
-        let top_r_bytes = checked_product(
-            r_cap
-                .checked_add(1)
-                .ok_or_else(|| too_big("DiskANN rerank buffer overflow"))?,
-            2 * size_of::<(f32, u32)>(),
-            "rerank buffer",
-        )?;
+        let top_r_bytes = top_r_bytes(r_cap)?;
         let setup_peak =
-            setup_peak_bytes(&header, r_cap).map_err(|error| too_big(error.to_string()))?;
+            setup_peak_bytes(header, r_cap).map_err(|error| too_big(error.to_string()))?;
         if setup_peak > quant_surplus {
             return Ok(None);
         }
-        let lut_bytes = match header.effective_kind {
-            EffectiveQuantizer::Sq8 | EffectiveQuantizer::Sq4 => {
-                usize::try_from(header.code_stride)
-                    .map_err(|_| too_big("DiskANN SQ code stride overflow"))?
-                    .checked_add(64)
-                    .ok_or_else(|| too_big("DiskANN SQ lookup buffer overflow"))?
-            }
-            // Matches pq_setup_peak_bytes: the retained M * K LUT plus the same
-            // 64-byte slack the scalar peaks reserve.
-            EffectiveQuantizer::Pq => checked_product(
-                checked_product(
-                    usize::from(header.pq_chunks_m),
-                    usize::from(header.pq_centers_k),
-                    "pq lut",
-                )?,
-                4,
-                "pq lut",
-            )?
-            .checked_add(64)
-            .ok_or_else(|| too_big("DiskANN PQ lookup buffer overflow"))?,
-            EffectiveQuantizer::None => return Ok(None),
-        };
-        let param_bytes = read_param_bytes(self.table, &self.generation, &header)?;
+        // Retained M * K LUT (or the scalar lookup buffer) plus the same 64-byte
+        // slack the setup peaks reserve.
+        let lut_bytes = quant_lut_bytes(header)?;
+        let param_bytes = read_param_bytes(self.table, &self.generation, header)?;
         if param_hash64(&param_bytes) != header.params_hash64 {
             return Err(corrupt("DiskANN quantized parameter checksum mismatch"));
         }
@@ -2825,7 +3536,7 @@ impl<'a, 'f> PublishedGraph<'a, 'f> {
             root_payload.ok_or_else(|| corrupt("DiskANN frozen root has no inline vector"))?;
         let mut root_vector: Vec<f32> = Vec::new();
         decode_vector_into(payload, dimension, &mut root_vector)?;
-        let scorer = QuantScorer::from_params(&header, &param_bytes, query, metric, &root_vector)
+        let scorer = QuantScorer::from_params(header, &param_bytes, query, metric, &root_vector)
             .map_err(quant_corrupt)?;
         // The frozen root is scored through the same quantizer while its vector is
         // still live, so a start point or an edge back to the root never mixes
@@ -2873,7 +3584,7 @@ impl<'a, 'f> PublishedGraph<'a, 'f> {
                 open_memoized_codes(
                     self.table,
                     &self.generation,
-                    &header,
+                    header,
                     layout,
                     memo_bytes,
                     force_blob_open_fail,
@@ -2888,7 +3599,7 @@ impl<'a, 'f> PublishedGraph<'a, 'f> {
                 None if streaming_reachable => open_streaming_codes(
                     self.table,
                     &self.generation,
-                    &header,
+                    header,
                     layout,
                     STREAMING_RETAINED_BYTES,
                     force_blob_open_fail,
@@ -2899,7 +3610,7 @@ impl<'a, 'f> PublishedGraph<'a, 'f> {
             load_bulk_codes(
                 self.table,
                 &self.generation,
-                &header,
+                header,
                 layout,
                 total_code_bytes,
             )?
@@ -2907,7 +3618,7 @@ impl<'a, 'f> PublishedGraph<'a, 'f> {
             open_streaming_codes(
                 self.table,
                 &self.generation,
-                &header,
+                header,
                 layout,
                 STREAMING_RETAINED_BYTES,
                 force_blob_open_fail,
@@ -3047,45 +3758,6 @@ impl<'a, 'f> PublishedGraph<'a, 'f> {
 
 // --- Format-6 quantized navigation (D10 §2/§3) ------------------------------
 
-/// Per-generation code-slab geometry, identical to the builder packing.
-#[derive(Clone, Copy, Debug)]
-struct CodeSlabs {
-    stride: usize,
-    per_slab: usize,
-    population: usize,
-    code_slabs: u32,
-}
-impl CodeSlabs {
-    /// The local id range one slab stores, or None for an out-of-range index.
-    fn local_range(&self, slab: u32) -> Option<(usize, usize)> {
-        if slab >= self.code_slabs {
-            return None;
-        }
-        let first = (slab as usize).checked_mul(self.per_slab)?;
-        if first >= self.population {
-            return None;
-        }
-        Some((first, (first + self.per_slab).min(self.population)))
-    }
-    /// The exact stored payload length of one slab: raw packed codes only.
-    ///
-    /// The v2-tagless layout stores exactly slab_vec_count * code_stride bytes with
-    /// no per-slab checksum tag, so this length is the only query-time structural
-    /// invariant the slab carries.
-    fn stored_len(&self, slab: u32) -> Option<usize> {
-        let (first, end) = self.local_range(slab)?;
-        (end - first).checked_mul(self.stride)
-    }
-    /// The code slab holding one local id.
-    fn slab_of(&self, local: u64) -> Option<u32> {
-        let local = usize::try_from(local).ok()?;
-        if local >= self.population {
-            return None;
-        }
-        u32::try_from(local / self.per_slab).ok()
-    }
-}
-
 /// Where the admitted navigation codes live for one operation.
 ///
 /// Every variant is strictly operation-scoped and is released (handle closed,
@@ -3106,6 +3778,259 @@ enum CodeSource {
     /// One bounded SQL point statement over slab_key, keeping only the current
     /// slab bytes resident.
     SqlStreaming(Option<Statement<'static>>),
+    /// Warm navigation cache: resident slabs are scored straight from
+    /// PublishedGraph::nav_cache, and a miss is read and validated through this
+    /// operation-local lazy miss reader (D6.2). Nothing about the cache itself is
+    /// borrowed here, so the slab store and the adjacency store can share it.
+    CachedLazy(LazyMissReader),
+}
+
+/// Where a cached-lazy traversal's next slab miss is read from.
+enum LazyMissSource {
+    /// No SQLite resource is held until the first miss actually needs one.
+    Unopened,
+    /// One invalidatable incremental-BLOB handle, reopened per missed slab.
+    Blob(BlobHandle<'static>),
+    /// One bounded SQL point statement over slab_key.
+    Sql(Statement<'static>),
+}
+
+/// The `slab_key` a code slab id addresses within one generation's codes table.
+///
+/// The key is the generation id plus the slab's absolute index, so this is the one
+/// place that decides how a local slab id maps onto a row. Every lazy read goes
+/// through it, so the miss path and the reopen diagnosis can never disagree.
+fn code_slab_key(generation: u64, first_code_slab: u32, slab: u32) -> Result<i64> {
+    pack_gen_key(
+        generation,
+        first_code_slab
+            .checked_add(slab)
+            .ok_or_else(|| corrupt("DiskANN quantized code slab key overflow"))?,
+    )
+}
+
+/// Operation-local reader for the first slab the navigation cache does not hold.
+///
+/// It is deliberately lazy: a fully warm traversal opens nothing at all, while a
+/// cold or partially warm one opens exactly one incremental-BLOB handle (when the
+/// host offers one and the Debug hook permits it) or one bounded SQL statement.
+/// Both validate the same three invariants Format 6's streaming readers validate
+/// (reopen diagnosis, exact stored length, blob type), and both are closed in
+/// release_code_store before any rerank read and on every error path.
+struct LazyMissReader {
+    source: LazyMissSource,
+    /// The slab bytes most recently read; at most one slab is ever resident.
+    ///
+    /// The buffer is never shrunk and never re-zeroed while it already covers the
+    /// next slab, so a stream of misses reuses one allocation instead of
+    /// rewriting the whole slab body before every read.
+    scratch: Vec<u8>,
+    /// The slab key the incremental-BLOB handle is already bound to.
+    ///
+    /// `open` binds the handle to its key, so the first read of that slab must not
+    /// reopen a handle that is already positioned correctly: it would be a
+    /// redundant host call per cold traversal. The first read consumes this, and
+    /// every later miss reopens as before.
+    opened_key: Option<i64>,
+    force_blob_open_fail: bool,
+}
+
+impl LazyMissReader {
+    fn new(force_blob_open_fail: bool) -> Self {
+        Self {
+            source: LazyMissSource::Unopened,
+            scratch: Vec::new(),
+            opened_key: None,
+            force_blob_open_fail,
+        }
+    }
+
+    /// Reads and validates one missed slab, opening the reader on first use.
+    ///
+    /// The resident scratch buffer is reused whenever it already covers `stored`,
+    /// so a miss never re-reserves (and never re-zeros) bytes that are about to be
+    /// overwritten by the read itself. Callers that can hand the read straight to
+    /// a buffer they keep use [Self::read_into] instead.
+    fn read<'s>(
+        &'s mut self,
+        table: &DiskAnnTable,
+        generation: u64,
+        first_code_slab: u32,
+        slab: u32,
+        stored: usize,
+    ) -> Result<&'s [u8]> {
+        let key = code_slab_key(generation, first_code_slab, slab)?;
+        if matches!(self.source, LazyMissSource::Unopened) {
+            self.open(table, key)?;
+        }
+        let resident = self.scratch.len();
+        if resident < stored {
+            // Exactly the shortfall: a buffer that is already large enough is
+            // never re-reserved, and a grown one is never over-reserved. Only the
+            // new tail is zeroed, and the read below overwrites all of it.
+            reserve(&mut self.scratch, stored - resident)?;
+            self.scratch.resize(stored, 0);
+        }
+        {
+            let Self {
+                source,
+                opened_key,
+                scratch,
+                ..
+            } = self;
+            let dst = &mut scratch[..stored];
+            match source {
+                LazyMissSource::Blob(_) => {
+                    Self::read_blob(source, opened_key, table, key, dst)?;
+                }
+                LazyMissSource::Sql(_) => Self::read_sql(source, key, dst)?,
+                // open() either installs a reader or returns an error.
+                LazyMissSource::Unopened => {
+                    return Err(corrupt("DiskANN quantized code slab reader is closed"))
+                }
+            }
+        }
+        Ok(&self.scratch[..stored])
+    }
+
+    /// Reads and validates one missed slab straight into a caller-owned buffer.
+    ///
+    /// `dst` must be exactly the slab's stored length. The caller allocates it
+    /// once - a slab the navigation cache can admit is read into the very box it is
+    /// admitted as - so an admitted miss never copies its bytes twice.
+    fn read_into(
+        &mut self,
+        table: &DiskAnnTable,
+        generation: u64,
+        first_code_slab: u32,
+        slab: u32,
+        dst: &mut [u8],
+    ) -> Result<()> {
+        let key = code_slab_key(generation, first_code_slab, slab)?;
+        if matches!(self.source, LazyMissSource::Unopened) {
+            self.open(table, key)?;
+        }
+        let Self {
+            source, opened_key, ..
+        } = self;
+        match source {
+            LazyMissSource::Blob(_) => Self::read_blob(source, opened_key, table, key, dst),
+            LazyMissSource::Sql(_) => Self::read_sql(source, key, dst),
+            // open() either installs a reader or returns an error.
+            LazyMissSource::Unopened => {
+                Err(corrupt("DiskANN quantized code slab reader is closed"))
+            }
+        }
+    }
+
+    /// Opens the streaming reader on the first missed slab.
+    ///
+    /// The incremental-BLOB fast path is used when the host offers it and the
+    /// Debug hook has not denied it; otherwise the bounded SQL point statement is
+    /// prepared here, never a bulk load.
+    fn open(&mut self, table: &DiskAnnTable, key: i64) -> Result<()> {
+        if !self.force_blob_open_fail {
+            if let Some(handle) = table.connection().open_blob_ro(
+                &table.names().schema,
+                &table.names().base("diskann_generation_codes"),
+                "payload",
+                key,
+            )? {
+                self.source = LazyMissSource::Blob(handle);
+                // The handle is already bound to `key`; remember that so the read
+                // that follows does not reopen it.
+                self.opened_key = Some(key);
+                return Ok(());
+            }
+        }
+        let projection = blob_projection("payload", SLAB_MAX_BYTES, false);
+        let statement = table.connection().prepare(&format!(
+            "SELECT {projection} FROM {} WHERE slab_key=?1",
+            table.names().generation_codes
+        ))?;
+        self.source = LazyMissSource::Sql(statement);
+        self.opened_key = None;
+        Ok(())
+    }
+
+    /// Repoints the BLOB handle onto one slab and reads its validated bytes.
+    ///
+    /// `opened_key` carries the binding `open` just made, so the first read of a
+    /// cold traversal reads through that handle instead of reopening it.
+    fn read_blob(
+        source: &mut LazyMissSource,
+        opened_key: &mut Option<i64>,
+        table: &DiskAnnTable,
+        key: i64,
+        dst: &mut [u8],
+    ) -> Result<()> {
+        if opened_key.take() != Some(key) {
+            let reopened = match source {
+                LazyMissSource::Blob(handle) => handle.reopen(key),
+                _ => return Err(corrupt("DiskANN quantized code slab reader is closed")),
+            };
+            if let Err(error) = reopened {
+                // The failed reopen already invalidated the handle: close it so a
+                // poisoned BLOB can never be reused and the open/close counters
+                // balance.
+                if let LazyMissSource::Blob(handle) =
+                    std::mem::replace(source, LazyMissSource::Unopened)
+                {
+                    let _ = handle.close();
+                }
+                return Err(reopen_failure(table, error, key, dst.len()));
+            }
+        }
+        let handle = match source {
+            LazyMissSource::Blob(handle) => handle,
+            _ => return Err(corrupt("DiskANN quantized code slab reader is closed")),
+        };
+        if handle.bytes()? != dst.len() {
+            return Err(corrupt("DiskANN quantized code slab length mismatch"));
+        }
+        handle.read(0, dst)?;
+        note_code_slab_blob_read();
+        Ok(())
+    }
+
+    /// Reads one slab through the bounded SQL point statement into `dst`.
+    fn read_sql(source: &mut LazyMissSource, key: i64, dst: &mut [u8]) -> Result<()> {
+        let LazyMissSource::Sql(statement) = source else {
+            return Err(corrupt("DiskANN quantized code slab reader is closed"));
+        };
+        reset_reader(statement)?;
+        statement.bind_i64(1, key)?;
+        if statement.step()? != Step::Row {
+            return Err(corrupt("DiskANN quantized code slab is missing"));
+        }
+        if nonnegative(statement, 0, "code slab length")? != dst.len() as u64 {
+            return Err(corrupt("DiskANN quantized code slab length mismatch"));
+        }
+        statement.with_column_blob(1, |bytes| {
+            if bytes.len() != dst.len() {
+                return Err(corrupt("DiskANN quantized code slab byte length changed"));
+            }
+            dst.copy_from_slice(bytes);
+            Ok(())
+        })?;
+        if statement.step()? != Step::Done {
+            return Err(corrupt("DiskANN quantized code slab is not unique"));
+        }
+        note_code_slab_sql_read();
+        Ok(())
+    }
+
+    /// Closes the streaming reader and drops the resident slab bytes.
+    fn close(&mut self) -> Result<()> {
+        let source = std::mem::replace(&mut self.source, LazyMissSource::Unopened);
+        self.opened_key = None;
+        self.scratch = Vec::new();
+        match source {
+            LazyMissSource::Unopened => Ok(()),
+            LazyMissSource::Blob(handle) => handle.close(),
+            LazyMissSource::Sql(statement) => statement.finish(),
+        }
+    }
 }
 
 /// One operation's admitted quantized traversal state (D10 §2/§3).
@@ -3279,11 +4204,43 @@ impl CodeStore<'_> {
                 Some(statement) => statement.finish(),
                 None => Ok(()),
             },
+            CodeSource::CachedLazy(miss) => miss.close(),
         };
         self.current = None;
         self.codes = Vec::new();
         self.memo = SlabMemo::empty();
         outcome
+    }
+
+    /// Whether this traversal's slabs are served by the navigation cache.
+    fn is_cached(&self) -> bool {
+        matches!(self.source, CodeSource::CachedLazy(_))
+    }
+
+    /// Reads one missed slab through the lazy reader (cached-lazy path only).
+    fn lazy_read(&mut self, slab: u32, stored: usize) -> Result<&[u8]> {
+        let table = self.table;
+        let generation = self.generation;
+        let first_code_slab = self.first_code_slab;
+        match &mut self.source {
+            CodeSource::CachedLazy(miss) => {
+                miss.read(table, generation, first_code_slab, slab, stored)
+            }
+            _ => Err(corrupt("DiskANN quantized code slab reader is not cached")),
+        }
+    }
+
+    /// Reads one missed slab straight into `dst` (cached-lazy path only).
+    fn read_into(&mut self, slab: u32, dst: &mut [u8]) -> Result<()> {
+        let table = self.table;
+        let generation = self.generation;
+        let first_code_slab = self.first_code_slab;
+        match &mut self.source {
+            CodeSource::CachedLazy(miss) => {
+                miss.read_into(table, generation, first_code_slab, slab, dst)
+            }
+            _ => Err(corrupt("DiskANN quantized code slab reader is not cached")),
+        }
     }
 
     /// The packed codes of one slab, authenticated before they are scored.
@@ -3321,6 +4278,12 @@ impl CodeStore<'_> {
             ..
         } = self;
         match source {
+            // The cached batch path scores resident slabs before it ever reaches
+            // here; a direct uncached read still uses the same lazy reader and the
+            // same validation.
+            CodeSource::CachedLazy(miss) => {
+                miss.read(table, generation, first_code_slab, slab, stored)
+            }
             CodeSource::InMemory => Ok(&codes[start..end]),
             CodeSource::MemoizedBlob { handle } => {
                 if memo.needs_read(index)? {
@@ -3683,9 +4646,10 @@ fn load_bulk_codes<'a>(
         .population
         .checked_mul(layout.stride)
         .ok_or_else(|| too_big("DiskANN code slab workspace overflow"))?;
+    // One exact-size reservation, filled by the streaming copy below: no upfront
+    // zero fill and no temporary per-slab copy at all.
     let mut codes: Vec<u8> = Vec::new();
     reserve(&mut codes, total)?;
-    codes.resize(total, 0);
     let first_slab = 1u32
         .checked_add(header.param_chunks)
         .ok_or_else(|| corrupt("DiskANN code slab key overflow"))?;
@@ -3701,26 +4665,27 @@ fn load_bulk_codes<'a>(
         statement.bind_i64(1, pack_gen_key(generation.generation_id, first_slab)?)?;
         statement.bind_i64(2, pack_gen_key(generation.generation_id, last_slab)?)?;
         let mut seen = 0u32;
-        let mut at = 0usize;
         while statement.step()? == Step::Row {
             let stored = layout
                 .stored_len(seen)
                 .ok_or_else(|| corrupt("DiskANN code slab geometry overflow"))?;
-            let payload = bounded_blob(&statement, 0, 1, SLAB_MAX_BYTES, false, "code slab")?;
-            if payload.len() != stored {
-                return Err(corrupt("DiskANN quantized code slab length mismatch"));
-            }
-            let end = at
-                .checked_add(stored)
-                .ok_or_else(|| corrupt("DiskANN code slab workspace overflow"))?;
-            if end > codes.len() {
-                return Err(corrupt("DiskANN quantized code slab geometry mismatch"));
-            }
-            codes[at..end].copy_from_slice(&payload);
-            at = end;
+            // The projection proves typeof(payload)='blob' and the exact stored
+            // length before any byte is copied, then the borrowed view is copied
+            // straight into the pre-reserved whole-generation buffer.
+            check_blob(&statement, 0, 1, stored, "code slab")?;
+            statement.with_column_blob(1, |bytes| {
+                if bytes.len() != stored {
+                    return Err(corrupt("DiskANN quantized code slab byte length changed"));
+                }
+                if codes.len().saturating_add(bytes.len()) > total {
+                    return Err(corrupt("DiskANN quantized code slab geometry mismatch"));
+                }
+                codes.extend_from_slice(bytes);
+                Ok(())
+            })?;
             seen += 1;
         }
-        if seen != slabs || at != total {
+        if seen != slabs || codes.len() != total {
             return Err(corrupt("DiskANN quantized code slab count mismatch"));
         }
         Ok(())
@@ -3864,6 +4829,34 @@ fn open_streaming_codes<'a>(
     })
 }
 
+/// Opens the navigation cache's lazy miss reader (CodeStore::CachedLazy).
+///
+/// Nothing is opened here: the incremental-BLOB handle or SQL statement is
+/// created on the first slab the cache does not already hold, so a fully warm
+/// traversal issues zero SQLite reads and holds zero SQLite handles (D6.2).
+fn open_cached_lazy_codes<'a>(
+    table: &'a DiskAnnTable,
+    generation: &Generation,
+    header: &CodeHeader,
+    layout: CodeSlabs,
+    force_blob_open_fail: bool,
+) -> Result<CodeStore<'a>> {
+    let first_code_slab = 1u32
+        .checked_add(header.param_chunks)
+        .ok_or_else(|| corrupt("DiskANN code slab key overflow"))?;
+    Ok(CodeStore {
+        table,
+        source: CodeSource::CachedLazy(LazyMissReader::new(force_blob_open_fail)),
+        layout,
+        generation: generation.generation_id,
+        first_code_slab,
+        codes: Vec::new(),
+        memo: SlabMemo::empty(),
+        current: None,
+        retained: STREAMING_RETAINED_BYTES,
+    })
+}
+
 /// Reopens the admitted incremental-BLOB handle onto one slab and reads it.
 fn blob_slab_read(
     slot: &mut Option<BlobHandle<'static>>,
@@ -3933,6 +4926,257 @@ fn sql_slab_read(
     note_code_slab_sql_read();
     Ok(())
 }
+
+// --- Phase 3 bounded navigation cache (D2.2/D5/D6) --------------------------
+
+/// Reads the frozen root's inline payload exactly as Format 6 does.
+///
+/// Exactly one setup read, issued only on the routes that need it: the empty and
+/// exact routes (root validation) and every cold or degraded graph route
+/// (quantizer setup). A warm navigation-cache hit never reads the root at all,
+/// which is what removes one point seek from every warm query (D6.1).
+fn read_root(table: &DiskAnnTable, generation: &Generation) -> Result<Option<Vec<u8>>> {
+    let Some(root) = generation.root_local_id else {
+        return Ok(None);
+    };
+    let record = table.read_graph_node(generation, root)?;
+    note(Verb::Setup);
+    Ok(record.frozen_vector)
+}
+
+/// Whether this operation may probe the navigation cache at all (D2.2/D5).
+///
+/// Every clause must hold before either cache-key pragma is prepared: a real
+/// post-reader surplus above the core floor, the Debug hook not armed, the table
+/// granting its lease, and a connection that is not inside an uncommitted write
+/// transaction. When any clause fails the operation runs Format 6 unchanged and
+/// executes zero pragma prepares, so the tight-budget admission boundaries (for
+/// example PARTIAL_ADMISSION_TABLE) keep their exact attempt counts.
+fn nav_cache_allowed(
+    floor: Option<usize>,
+    post_reader_core: usize,
+    forced_off: bool,
+    leased: bool,
+    txn: c_int,
+) -> bool {
+    let Some(floor) = floor else {
+        return false;
+    };
+    post_reader_core > floor
+        && !forced_off
+        && leased
+        && (txn == ffi::SQLITE_TXN_NONE as c_int || txn == ffi::SQLITE_TXN_READ as c_int)
+}
+
+/// Releases one taken navigation-cache entry and records the D7 eviction.
+fn evict_nav_cache(cache: Option<NavCache>) {
+    if cache.is_some() {
+        note(Verb::NavCacheEviction);
+        note_nav_cache_bytes(0);
+    }
+}
+
+/// Whether a taken entry still describes this exact operation (D2.3).
+///
+/// The key carries every canonical identity plus the mutation counter, the
+/// ten-table shadow stamp, the data version and the schema version, so one moved
+/// component forces a miss. A quantization=none table stores no codes at all, so
+/// a quantized entry can only describe a stale option setting and is dropped.
+fn nav_cache_matches(cache: &NavCache, key: &CacheKey, unquantized_table: bool) -> bool {
+    cache.key() == key && !(unquantized_table && cache.is_quantized())
+}
+
+/// Maps one cache-key pragma outcome: only a primary SQLITE_AUTH degrades.
+///
+/// A host authorizer that denies the pragma turns cross-query caching off for
+/// this operation instead of failing a query Format 6 would have served. Every
+/// other status (SQLITE_INTERRUPT, SQLITE_NOMEM, SQLITE_IOERR, SQLITE_CORRUPT,
+/// ...) propagates verbatim.
+fn pragma_value(outcome: Result<i64>) -> Result<Option<i64>> {
+    match outcome {
+        Ok(value) => Ok(Some(value)),
+        Err(error) if error.code & 0xff == ffi::SQLITE_AUTH as i32 => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// Reads one PRAGMA of the quoted schema name inside the open anchor.
+///
+/// The schema name is quoted, the statement is prepared and finalized on every
+/// path, and the value is read before the drain to DONE so the row cannot be
+/// half-consumed. Neither probe is counted as a setup read: they are cache-key
+/// metadata, which is why the C3 per-route setup identities stay exact.
+fn read_schema_pragma(table: &DiskAnnTable, pragma: &str) -> Result<Option<i64>> {
+    let sql = format!(
+        "PRAGMA {}.{pragma}",
+        quote_identifier(&table.names().schema)?
+    );
+    let mut statement = match table.connection().prepare(&sql) {
+        Ok(statement) => statement,
+        // A denied prepare is the same authorizer denial as a denied step.
+        Err(error) => return pragma_value(Err(error)),
+    };
+    let outcome = (|| -> Result<i64> {
+        if statement.step()? != Step::Row {
+            return Err(corrupt("DiskANN schema pragma returned no row"));
+        }
+        let value = statement.column_i64(0)?;
+        if statement.step()? != Step::Done {
+            return Err(corrupt("DiskANN schema pragma returned more than one row"));
+        }
+        Ok(value)
+    })();
+    pragma_value(finish(statement, outcome))
+}
+
+/// PRAGMA of the quoted schema name that reports cross-connection commits (D2.2).
+fn read_data_version(table: &DiskAnnTable) -> Result<Option<i64>> {
+    read_schema_pragma(table, "data_version")
+}
+
+/// PRAGMA of the quoted schema name that reports same-connection DDL changes.
+fn read_schema_version(table: &DiskAnnTable) -> Result<Option<i64>> {
+    read_schema_pragma(table, "schema_version")
+}
+
+/// Retained bytes of one quantizer's per-query lookup table plus its 64-byte
+/// slack, matching the scalar and PQ setup peaks.
+fn quant_lut_bytes(header: &CodeHeader) -> Result<usize> {
+    match header.effective_kind {
+        EffectiveQuantizer::Sq8 | EffectiveQuantizer::Sq4 => usize::try_from(header.code_stride)
+            .map_err(|_| too_big("DiskANN SQ code stride overflow"))?
+            .checked_add(64)
+            .ok_or_else(|| too_big("DiskANN SQ lookup buffer overflow")),
+        EffectiveQuantizer::Pq => checked_product(
+            checked_product(
+                usize::from(header.pq_chunks_m),
+                usize::from(header.pq_centers_k),
+                "pq lut",
+            )?,
+            4,
+            "pq lut",
+        )?
+        .checked_add(64)
+        .ok_or_else(|| too_big("DiskANN PQ lookup buffer overflow")),
+        EffectiveQuantizer::None => Ok(0),
+    }
+}
+
+/// Bytes of the bounded top-R collector for one capacity.
+fn top_r_bytes(r_cap: usize) -> Result<usize> {
+    checked_product(
+        r_cap
+            .checked_add(1)
+            .ok_or_else(|| too_big("DiskANN rerank buffer overflow"))?,
+        2 * size_of::<(f32, u32)>(),
+        "rerank buffer",
+    )
+}
+
+/// The cache ceiling this query can offer a taken entry, and the quantized R it
+/// implies (D5).
+///
+/// A quantized entry shares the post-reader surplus with the per-query quantizer
+/// scratch, so the fixed query bytes are subtracted first. None means the entry
+/// cannot represent this budget and must be dropped instead of trimmed.
+fn nav_cache_capacity(
+    cache: &NavCache,
+    surplus: usize,
+    count: usize,
+    effective_l: usize,
+    eligible: usize,
+) -> Result<Option<(usize, usize)>> {
+    if !cache.is_quantized() {
+        return Ok(Some((surplus, 0)));
+    }
+    let Some((header, _, _, _)) = cache.quant_params() else {
+        return Ok(None);
+    };
+    let r_cap = rerank_capacity(header.effective_kind, count, effective_l, eligible)?;
+    if r_cap == 0 {
+        return Ok(None);
+    }
+    let query_fixed = quant_lut_bytes(header)?
+        .saturating_add(top_r_bytes(r_cap)?)
+        .saturating_add(STREAMING_RETAINED_BYTES);
+    Ok(Some((surplus.saturating_sub(query_fixed), r_cap)))
+}
+
+/// Classifies a taken entry against this operation, shrinking it to the ceiling
+/// this query can offer (D2.3/D5).
+///
+/// None means the operation takes the cold path: the entry is missing, its key or
+/// cache mode no longer matches, or it cannot represent this budget at all. A
+/// Some result carries the ceiling and the quantized R the entry implies, and the
+/// entry has already been shrunk so its retained bytes fit that ceiling.
+fn warm_entry(
+    taken: &mut Option<NavCache>,
+    key: &CacheKey,
+    unquantized_table: bool,
+    surplus: usize,
+    count: usize,
+    effective_l: usize,
+    eligible: usize,
+) -> Result<Option<(usize, usize)>> {
+    let Some(candidate) = taken.as_mut() else {
+        return Ok(None);
+    };
+    if !nav_cache_matches(candidate, key, unquantized_table) {
+        return Ok(None);
+    }
+    let Some((nav_cap, r_cap)) =
+        nav_cache_capacity(candidate, surplus, count, effective_l, eligible)?
+    else {
+        return Ok(None);
+    };
+    if !candidate.shrink_to(nav_cap) {
+        return Ok(None);
+    }
+    Ok(Some((nav_cap, r_cap)))
+}
+
+/// Commits or drops one operation's navigation-cache claim (D1).
+///
+/// The entry is returned to the table only after the operation's mutation guard
+/// verified that the snapshot did not move; every other shape - a query error, a
+/// failed verification, a write transaction, or a route that never leased - drops
+/// it and records the release through the D7 counters.
+fn finish_nav_cache(lease: Option<NavCacheLease<'_>>, cache: Option<NavCache>, verified: bool) {
+    match (verified, lease, cache) {
+        (true, Some(lease), Some(cache)) => {
+            let bytes = cache.retained_bytes();
+            lease.commit(cache);
+            note_nav_cache_bytes(bytes);
+        }
+        (_, lease, cache) => {
+            drop(lease);
+            evict_nav_cache(cache);
+        }
+    }
+}
+
+/// The navigation route one non-fallback graph operation was admitted to (D6.1).
+// Exactly one route exists per operation, so the larger variant's inline size is
+// paid once - not worth an allocation and an indirection on the traversal.
+#[allow(clippy::large_enum_variant)]
+enum NavRoute<'a> {
+    /// A warm or cold-admitted entry. The traversal is None when the entry caches
+    /// adjacency only, and the operation then keeps the exact FP32 traversal. The
+    /// second value is the core byte allowance GraphConfig must receive.
+    Cached(Option<QuantTraversal<'a>>, usize),
+    /// Format 6's operation-local path. A Some header is already validated, so
+    /// the setup path never repeats the header and trailing-slab reads, and the
+    /// root payload was already read on this route.
+    Local(Option<CodeHeader>, Option<Vec<u8>>),
+}
+
+/// The canonical identity a navigation-cache key is built from (D2).
+struct NavIdentity {
+    instance_id: [u8; 16],
+    total_changes: i64,
+    shadow_stamp: ShadowStamp,
+}
+
 // --- operation-start eligibility, fallback, and mutation detector ----------
 
 /// One indexed count of this generation's retired entries. Equality against
@@ -4099,14 +5343,6 @@ fn load_retired(
     })
 }
 
-/// D3 shadow-schema stamp: table count and rootpage sum over the nine shadow
-/// names only, so benign unrelated DDL never moves it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct ShadowStamp {
-    tables: u64,
-    rootpage_sum: u64,
-}
-
 /// The ten-table shadow-schema stamp statement.
 ///
 /// One placeholder per shadow base, bound once when the guard captures its
@@ -4207,6 +5443,14 @@ impl MutationGuard {
             stamp,
             statement,
         })
+    }
+    /// The connection change counter captured before the stamp statement stepped.
+    fn changes(&self) -> i64 {
+        self.changes
+    }
+    /// The ten-table shadow stamp captured with that counter.
+    fn stamp(&self) -> ShadowStamp {
+        self.stamp
     }
     fn verify(mut self, table: &DiskAnnTable) -> Result<()> {
         let outcome = (|| {
@@ -4377,10 +5621,23 @@ impl GraphStore for PublishedGraph<'_, '_> {
                 hints.push(live_hint(&self.generation, &self.retired, id));
             }
         }
+        // D6.2: a warm cached traversal scores resident slabs straight from the
+        // navigation cache and reads only the slabs it is missing.
+        let cached = self
+            .quant
+            .as_ref()
+            .is_some_and(|quant| quant.store.is_cached());
+        if cached && self.nav_cache.is_some() {
+            self.score_batch_cached(ids, root_id)?;
+        } else {
+            let Some(quant) = self.quant.as_mut() else {
+                return Ok(false);
+            };
+            quant.score_batch(ids, root_id)?;
+        }
         let Some(quant) = self.quant.as_mut() else {
             return Ok(false);
         };
-        quant.score_batch(ids, root_id)?;
         let r_cap = quant.r_cap;
         for (index, &id) in ids.iter().enumerate() {
             if need_rowid {
@@ -4418,9 +5675,27 @@ impl GraphStore for PublishedGraph<'_, '_> {
         Ok(Some(distance))
     }
     fn neighbors(&mut self, id: u64) -> Result<Vec<u64>> {
+        // The visit, traversal-phase and expansion charges are unconditional, so
+        // max_visits and the owner-visit identities never depend on the cache.
         self.budget.visit()?;
         self.enter_traversal();
         note(Verb::Expansion);
+        // A cached four-byte adjacency list answers the whole expansion with zero
+        // SQL. The list was validated when it was admitted, and the generation it
+        // belongs to is immutable for the lifetime of the key.
+        if let Ok(local) = u32::try_from(id) {
+            if let Some(cached) = self
+                .nav_cache
+                .as_ref()
+                .and_then(|cache| cache.get_adj(local))
+            {
+                let mut ids = Vec::new();
+                reserve(&mut ids, cached.len())?;
+                ids.extend(cached.iter().copied().map(u64::from));
+                note(Verb::NavCacheAdjHit);
+                return Ok(ids);
+            }
+        }
         note(Verb::NodeExpand);
         // Every valid target is returned unchanged and in slot order: retired
         // bridge nodes and the frozen root are navigation structure and are never
@@ -4440,6 +5715,32 @@ impl GraphStore for PublishedGraph<'_, '_> {
                 self.finish_reader(ReaderShape::NodeExpand, statement, outcome)?;
             }
             None => node_expand_scalar(self.table, &self.generation, &self.retired, id, &mut ids)?,
+        }
+        // Admits the validated four-byte list while it fits the entry's byte cap.
+        // A full cache or a failed reservation declines silently: the expansion is
+        // already answered.
+        if let Some(cache) = self.nav_cache.as_mut() {
+            note(Verb::NavCacheAdjMiss);
+            if let Ok(local) = u32::try_from(id) {
+                let mut adj: Vec<u32> = Vec::new();
+                // A cache-side allocation failure must never fail an expansion
+                // that Format 6 already answered.
+                if adj.try_reserve_exact(ids.len()).is_ok() {
+                    let mut complete = true;
+                    for &neighbor in &ids {
+                        match u32::try_from(neighbor) {
+                            Ok(value) => adj.push(value),
+                            Err(_) => {
+                                complete = false;
+                                break;
+                            }
+                        }
+                    }
+                    if complete {
+                        cache.try_insert_adj(local, &adj, self.nav_cap);
+                    }
+                }
+            }
         }
         Ok(ids)
     }
@@ -4518,10 +5819,22 @@ pub(crate) fn knn(
     }
     // Capture the one-shot Debug requests for exactly this operation, so a host
     // hook applies to the next query even when that query takes an early route
-    // (where nothing is demoted or carried). Always false in release builds.
+    // (where nothing is demoted, carried or cached). Always false in release
+    // builds.
     let force_demote = take_force_demote();
     let force_carry_off = take_force_carry_off();
     let force_blob_open_fail = take_force_blob_open_fail();
+    let force_nav_cache_off = take_force_nav_cache_off();
+    // D7: an armed bypass means "off" for the whole operation, so the retained
+    // entry is dropped before this query picks a route. Without this the exact
+    // route, the empty route and a query with no published generation never
+    // consult the cache, and arming the hook before one of them would leave the
+    // old entry resident. [DiskAnnTable::evict_nav_cache] reports one eviction
+    // and zero bytes only when an entry was actually stored, so a repeated call
+    // on a route that also evicts below never double-counts.
+    if force_nav_cache_off {
+        table.evict_nav_cache();
+    }
     let mut normalized = Vec::new();
     reserve(&mut normalized, query.len())?;
     normalized.extend_from_slice(query);
@@ -4533,6 +5846,9 @@ pub(crate) fn knn(
     let (metadata, anchor) = table.read_metadata()?;
     note(Verb::Setup);
     let Some(id) = metadata.published_generation else {
+        // D7: no published generation means this route can never probe or
+        // commit navigation state, so a retained entry is dropped here.
+        table.evict_nav_cache();
         Budget::admit(table, 0, &filter, project_vector)?;
         return Ok(QueryRows {
             results: Vec::new(),
@@ -4544,6 +5860,11 @@ pub(crate) fn knn(
     // before any other operation read. All later reads stay on the anchor's
     // snapshot; both stamps are verified before this function returns Ok.
     let guard = MutationGuard::capture(table)?;
+    // The claimed navigation-cache entry this operation may commit back, and the
+    // lease that owns the table's slot for the whole operation (D1). Both stay
+    // empty on every route that never probes the cache.
+    let mut nav_lease: Option<NavCacheLease<'_>> = None;
+    let mut finished_cache: Option<NavCache> = None;
     let result = (|| -> Result<QueryRows> {
         let generation = table.read_generation(id)?;
         note(Verb::Setup);
@@ -4551,16 +5872,6 @@ pub(crate) fn knn(
             return Err(corrupt(
                 "DiskANN published generation identity/revision invalid",
             ));
-        }
-        // The frozen root's inline payload is the only FP32 vector a quantized
-        // setup needs: its own start-point score is always expressed in code units
-        // through the same quantizer. It is kept with the rest of the operation's
-        // owner buffers and released once the quantizer slice is built.
-        let mut root_payload: Option<Vec<u8>> = None;
-        if let Some(root) = generation.root_local_id {
-            let record = table.read_graph_node(&generation, root)?;
-            note(Verb::Setup);
-            root_payload = record.frozen_vector;
         }
         let eligible = usize::try_from(generation.eligible_count)
             .map_err(|_| too_big("DiskANN eligible population overflow"))?;
@@ -4571,6 +5882,12 @@ pub(crate) fn knn(
         });
         let budget = Budget::admit(table, count, &filter, project_vector)?;
         if count == 0 {
+            // D6.1: the empty route keeps Format 6's frozen-root validation (a
+            // corrupt root still fails closed) and never caches anything.
+            // D7: it also never probes the cache, so any retained entry is
+            // dropped before the root read.
+            table.evict_nav_cache();
+            let _root_payload = read_root(table, &generation)?;
             record_owner_visits(budget.visits);
             return Ok(QueryRows {
                 results: Vec::new(),
@@ -4599,6 +5916,8 @@ pub(crate) fn knn(
             fallback: false,
             carry: None,
             quant: None,
+            nav_cache: None,
+            nav_cap: 0,
             filter: match &filter {
                 SearchFilter::In(ids) => Some(*ids),
                 _ => None,
@@ -4613,6 +5932,11 @@ pub(crate) fn knn(
                 // No core admission: the exact route only has to keep the owner,
                 // the exact/shared readers and the headroom inside cache_bytes.
                 // There is no core call and no final top-k loop, so no carry.
+                // D6.1 keeps Format 6's frozen-root read for validation only.
+                // D7: this route takes no lease and can never commit an entry,
+                // so a retained one is dropped before the exact read.
+                table.evict_nav_cache();
+                let _root_payload = read_root(table, &graph.generation)?;
                 let plan = exact_reader_plan(&filter, project_vector);
                 let mut cursor = ReaderAllowance::new(graph.budget.reader_allowance(None));
                 graph.admit_readers(&plan, &mut cursor);
@@ -4656,71 +5980,97 @@ pub(crate) fn knn(
                         max_vector_bytes: graph.budget.core_bytes(graph.readers.admitted_total()),
                     },
                 };
-                let set = match &filter {
-                    SearchFilter::In(ids) => Some(*ids),
-                    _ => None,
-                };
-                // D10 §2: only a non-fallback graph route can trade navigation
-                // hints for cycles, and only inside the separate post-reader
-                // surplus slice. Anything this slice cannot cover runs the
-                // unchanged exact FP32 traversal below.
-                let quantized = match floor {
-                    Some(floor) if !graph.fallback => graph.setup_quantizer(
+                if graph.fallback {
+                    // D6.1: the three-table route keeps Format 6's operation-local
+                    // root read and never caches or quantizes. D7: it never takes
+                    // the lease either, so a retained entry is dropped before the
+                    // fallback executes.
+                    table.evict_nav_cache();
+                    let _root_payload = read_root(table, &graph.generation)?;
+                    graph.search_exact(&config, &normalized, count, override_l, &filter)?
+                } else {
+                    let post_reader_core = config.limits.max_vector_bytes;
+                    let surplus = floor.map_or(0, |floor| post_reader_core.saturating_sub(floor));
+                    let core_floor = floor.unwrap_or(0);
+                    // The lease is taken only after reader admission, so a nested
+                    // call declines cleanly instead of borrowing the cell twice.
+                    nav_lease = table.begin_nav_cache();
+                    let taken = nav_lease.as_mut().and_then(|lease| lease.take());
+                    let identity = NavIdentity {
+                        instance_id: metadata.instance_id,
+                        total_changes: guard.changes(),
+                        shadow_stamp: guard.stamp(),
+                    };
+                    let route = graph.open_navigation(
+                        taken,
+                        nav_cache_allowed(
+                            floor,
+                            post_reader_core,
+                            force_nav_cache_off,
+                            nav_lease.is_some(),
+                            table.connection().txn_state(),
+                        ),
+                        &identity,
                         &normalized,
-                        root_payload.as_deref(),
                         count,
                         l,
-                        floor,
+                        eligible,
+                        surplus,
+                        core_floor,
                         force_blob_open_fail,
-                    )?,
-                    _ => None,
-                };
-                match quantized {
-                    Some((traversal, max_vector_bytes)) => {
-                        // The traversal owns the whole quantizer slice, so the core
-                        // receives exactly the remainder (>= the reserved floor).
-                        config.limits.max_vector_bytes = max_vector_bytes;
-                        graph.quant = Some(traversal);
-                        let search = diskann_core::search_candidates(
-                            &mut graph,
-                            &config,
-                            &normalized,
-                            count,
-                            override_l,
-                            set,
-                        );
-                        // Explicit cleanup on BOTH paths: the BLOB handle, the SQL
-                        // slab statement and every resident code byte are released
-                        // before the rerank reads any canonical row.
-                        let cleanup = graph.release_code_store();
-                        let found = match search {
-                            Ok(found) => {
-                                cleanup?;
-                                found
-                            }
-                            Err(error) => {
-                                let _ = cleanup;
-                                return Err(error);
-                            }
-                        };
-                        graph.rerank(&found, count, &normalized, &filter)?
-                    }
-                    None => {
-                        let found = diskann_core::search(
-                            &mut graph,
-                            &config,
-                            &normalized,
-                            count,
-                            override_l,
-                            set,
-                        )?;
-                        if found.len() < count {
-                            // Same owner budget; never reset visits or search raw
-                            // current rows.
-                            graph.exact(&normalized, count, &filter)?
-                        } else {
-                            found
+                    )?;
+                    match route {
+                        NavRoute::Cached(Some(traversal), max_vector_bytes) => {
+                            // The traversal and the cache own the whole quantizer
+                            // slice, so the core receives exactly the floor.
+                            config.limits.max_vector_bytes = max_vector_bytes;
+                            graph.quant = Some(traversal);
+                            let set = match &filter {
+                                SearchFilter::In(ids) => Some(*ids),
+                                _ => None,
+                            };
+                            let search = diskann_core::search_candidates(
+                                &mut graph,
+                                &config,
+                                &normalized,
+                                count,
+                                override_l,
+                                set,
+                            );
+                            // Explicit cleanup on BOTH paths: the lazy miss reader's
+                            // BLOB handle or SQL statement is closed before the
+                            // rerank reads any canonical row.
+                            let cleanup = graph.release_code_store();
+                            let found = match search {
+                                Ok(found) => {
+                                    cleanup?;
+                                    found
+                                }
+                                Err(error) => {
+                                    let _ = cleanup;
+                                    return Err(error);
+                                }
+                            };
+                            graph.rerank(&found, count, &normalized, &filter)?
                         }
+                        NavRoute::Cached(None, max_vector_bytes) => {
+                            // An adjacency-only entry keeps the exact FP32
+                            // traversal inside the slice it does not occupy.
+                            config.limits.max_vector_bytes = max_vector_bytes;
+                            graph.search_exact(&config, &normalized, count, override_l, &filter)?
+                        }
+                        NavRoute::Local(header, root_payload) => graph.search_operation_local(
+                            &mut config,
+                            &normalized,
+                            count,
+                            l,
+                            floor,
+                            force_blob_open_fail,
+                            header.as_ref(),
+                            override_l,
+                            &filter,
+                            root_payload.as_deref(),
+                        )?,
                     }
                 }
             };
@@ -4745,7 +6095,13 @@ pub(crate) fn knn(
             };
             Ok((results, vectors))
         })();
-        let (results, vectors) = graph.finish_readers(outcome)?;
+        // Every retained reader and the lazy miss reader are closed here, so the
+        // entry that leaves the graph holds no SQLite handle (D1). It leaves on
+        // BOTH paths: a failed operation drops it instead of restoring it, so no
+        // unverified navigation state can reach the next operation.
+        let finished = graph.finish_readers(outcome);
+        finished_cache = graph.nav_cache.take();
+        let (results, vectors) = finished?;
         record_owner_visits(graph.budget.visits);
         Ok(QueryRows {
             results,
@@ -4759,11 +6115,19 @@ pub(crate) fn knn(
     // primary error, so no path can leak or double-finalize it.
     let rows = match result {
         Ok(rows) => {
-            guard.verify(table)?;
+            // D1: the cache is committed back only after the mutation guard
+            // proved the snapshot did not move, and only when both the lease and a
+            // finished entry exist. Every other exit drops the entry.
+            if let Err(error) = guard.verify(table) {
+                finish_nav_cache(nav_lease.take(), finished_cache.take(), false);
+                return Err(error);
+            }
+            finish_nav_cache(nav_lease.take(), finished_cache.take(), true);
             rows
         }
         Err(error) => {
             guard.abort();
+            finish_nav_cache(nav_lease.take(), finished_cache.take(), false);
             return Err(error);
         }
     };
@@ -6070,5 +7434,267 @@ mod tests {
         assert!(std::mem::needs_drop::<MutationGuard>());
         // A Format-5 guard matched nine tables; Format 6 must match ten.
         assert_eq!(test_storage_names().shadow_bases().len(), 10);
+    }
+
+    // --- Phase 3 bounded navigation cache (T3) ------------------------------
+
+    /// Serializes the tests that assert process-wide navigation-cache counters.
+    static NAV_COUNTER_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// The canonical key every navigation-cache test tags its entry with.
+    fn nav_key(generation_id: u64) -> CacheKey {
+        CacheKey {
+            instance_id: [0x51; 16],
+            generation_id,
+            source_revision: 3,
+            source_hash: [0x52; 32],
+            config_hash: [0x53; 32],
+            total_count: 16,
+            root_local_id: 16,
+            total_changes: 9,
+            shadow_stamp: ShadowStamp {
+                tables: 10,
+                rootpage_sum: 4_242,
+            },
+            data_version: 5,
+            schema_version: 6,
+        }
+    }
+
+    /// A PQ header whose geometry matches [pq_layout] and [pq_cached_params].
+    fn pq_header() -> CodeHeader {
+        CodeHeader {
+            effective_kind: EffectiveQuantizer::Pq,
+            metric: BuildMetric::L2Squared,
+            dim: 8,
+            population: 16,
+            code_stride: 2,
+            vectors_per_slab: 4,
+            param_chunks: 1,
+            code_slabs: 4,
+            pq_chunks_m: 2,
+            pq_centers_k: 8,
+            param_total_bytes: 4 * 3 + 4 * 8 * 8,
+            params_hash64: 0,
+            codes_hash64: 0,
+        }
+    }
+
+    fn pq_layout() -> CodeSlabs {
+        CodeSlabs {
+            stride: 2,
+            per_slab: 4,
+            population: 16,
+            code_slabs: 4,
+        }
+    }
+
+    /// Parsed PQ parameters with the same geometry as [pq_header].
+    fn pq_cached_params() -> CachedQuantParams {
+        CachedQuantParams::Pq {
+            header: pq_header(),
+            metric: BuildMetric::L2Squared,
+            offsets: vec![0, 2],
+            pivots: vec![0.0; 8 * 8],
+            root_code: vec![0u8; 2],
+        }
+    }
+
+    fn quantized_cache(key: CacheKey) -> NavCache {
+        NavCache::new_quantized(key, pq_header(), 1, pq_layout(), pq_cached_params())
+    }
+
+    /// The per-query bytes a quantized entry must leave inside the surplus.
+    fn pq_query_fixed() -> usize {
+        quant_lut_bytes(&pq_header())
+            .unwrap()
+            .saturating_add(top_r_bytes(16).unwrap())
+            .saturating_add(STREAMING_RETAINED_BYTES)
+    }
+
+    #[test]
+    fn warm_hit_requires_an_exact_key_and_mode_match() {
+        let key = nav_key(7);
+        let entry = quantized_cache(key);
+        assert!(nav_cache_matches(&entry, &key, false));
+        // A moved component of any kind forces a cold path.
+        let mut moved = key;
+        moved.total_changes += 1;
+        assert!(!nav_cache_matches(&entry, &moved, false));
+        let mut moved = key;
+        moved.data_version += 1;
+        assert!(!nav_cache_matches(&entry, &moved, false));
+        let mut moved = key;
+        moved.schema_version += 1;
+        assert!(!nav_cache_matches(&entry, &moved, false));
+        let mut moved = key;
+        moved.shadow_stamp.rootpage_sum += 1;
+        assert!(!nav_cache_matches(&entry, &moved, false));
+        let mut moved = key;
+        moved.root_local_id += 1;
+        assert!(!nav_cache_matches(&entry, &moved, false));
+        // A quantization=none table can never serve a quantized entry, while an
+        // adjacency-only entry serves both table modes.
+        assert!(!nav_cache_matches(&entry, &key, true));
+        let adjacency = NavCache::new_unquantized(key);
+        assert!(nav_cache_matches(&adjacency, &key, true));
+        assert!(nav_cache_matches(&adjacency, &key, false));
+    }
+
+    #[test]
+    fn warm_entry_serves_only_inside_the_quantized_ceiling() {
+        let key = nav_key(7);
+        let fixed = pq_query_fixed();
+        // R is right-sized per quantizer and capped at the eligible population.
+        let mut taken = Some(quantized_cache(key));
+        let (nav_cap, r_cap) = warm_entry(
+            &mut taken,
+            &key,
+            false,
+            fixed.saturating_add(4_096),
+            10,
+            100,
+            16,
+        )
+        .unwrap()
+        .expect("the key and ceiling hold");
+        assert_eq!(nav_cap, 4_096);
+        assert_eq!(r_cap, 16);
+        // The caller keeps the entry, so the graph can own it.
+        assert!(taken.is_some());
+        // A missing entry is the cold path, never an error.
+        let mut empty: Option<NavCache> = None;
+        assert!(warm_entry(&mut empty, &key, false, 1 << 20, 10, 100, 16)
+            .unwrap()
+            .is_none());
+        // An adjacency-only entry keeps the whole surplus as its ceiling.
+        let mut adjacency = Some(NavCache::new_unquantized(key));
+        let (cap, r) = warm_entry(&mut adjacency, &key, true, 12_345, 10, 100, 16)
+            .unwrap()
+            .expect("adjacency-only entry");
+        assert_eq!((cap, r), (12_345, 0));
+    }
+
+    #[test]
+    fn tighter_budget_shrinks_a_warm_entry_and_drops_it_when_base_does_not_fit() {
+        let key = nav_key(7);
+        let fixed = pq_query_fixed();
+        let mut probe = quantized_cache(key);
+        assert!(probe.try_insert_slab(0, &[0x11; 64], usize::MAX));
+        let base = probe.base_bytes();
+        // Room to spare: the entry serves with its slab intact.
+        let mut taken = Some(quantized_cache(key));
+        assert!(taken
+            .as_mut()
+            .unwrap()
+            .try_insert_slab(0, &[0x11; 64], usize::MAX));
+        assert!(warm_entry(
+            &mut taken,
+            &key,
+            false,
+            fixed.saturating_add(base).saturating_add(4_096),
+            10,
+            100,
+            16
+        )
+        .unwrap()
+        .is_some());
+        assert!(taken.as_ref().unwrap().get_slab(0).is_some());
+        // A ceiling one byte above the base trims the newest slab instead of
+        // rejecting the entry, and the trimmed entry still fits.
+        let mut taken = Some(quantized_cache(key));
+        assert!(taken
+            .as_mut()
+            .unwrap()
+            .try_insert_slab(0, &[0x11; 64], usize::MAX));
+        let warm = warm_entry(
+            &mut taken,
+            &key,
+            false,
+            fixed.saturating_add(base).saturating_add(1),
+            10,
+            100,
+            16,
+        )
+        .unwrap();
+        assert!(warm.is_some(), "a trimmable entry still serves");
+        let entry = taken.as_ref().expect("the warm entry survives");
+        assert!(entry.retained_bytes() <= base.saturating_add(1));
+        assert!(entry.get_slab(0).is_none(), "the newest slab is the victim");
+        // A ceiling below the base cannot represent this entry at all.
+        let mut taken = Some(quantized_cache(key));
+        assert!(warm_entry(
+            &mut taken,
+            &key,
+            false,
+            fixed.saturating_add(base).saturating_sub(1),
+            10,
+            100,
+            16
+        )
+        .unwrap()
+        .is_none());
+        assert!(taken.is_some(), "the caller owns the release");
+    }
+
+    #[test]
+    fn nav_cache_gate_needs_surplus_a_lease_and_a_non_write_transaction() {
+        // SQLITE_TXN_NONE and SQLITE_TXN_READ are the only acceptable states.
+        assert!(nav_cache_allowed(Some(100), 200, false, true, 0));
+        assert!(nav_cache_allowed(Some(100), 200, false, true, 1));
+        // SQLITE_TXN_WRITE excludes an uncommitted write transaction, and any
+        // negative/unknown state fails closed the same way.
+        assert!(!nav_cache_allowed(Some(100), 200, false, true, 2));
+        assert!(!nav_cache_allowed(Some(100), 200, false, true, -1));
+        // No surplus over the floor: zero pragma prepares (PARTIAL_ADMISSION).
+        assert!(!nav_cache_allowed(Some(100), 100, false, true, 0));
+        assert!(!nav_cache_allowed(Some(100), 99, false, true, 1));
+        // No floor at all, the Debug hook, and a nested call each decline.
+        assert!(!nav_cache_allowed(None, 200, false, true, 0));
+        assert!(!nav_cache_allowed(Some(100), 200, true, true, 0));
+        assert!(!nav_cache_allowed(Some(100), 200, false, false, 0));
+    }
+
+    #[test]
+    fn pragma_auth_degrades_and_every_other_status_propagates() {
+        assert_eq!(pragma_value(Ok(7)).unwrap(), Some(7));
+        // The primary SQLITE_AUTH degrades to "cache off", including an extended
+        // code whose low byte is SQLITE_AUTH.
+        let denied = IndexError::with_code(ffi::SQLITE_AUTH as i32, "denied");
+        assert!(pragma_value(Err(denied)).is_ok_and(|value| value.is_none()));
+        let extended = IndexError::with_code(ffi::SQLITE_AUTH as i32 | (1 << 8), "extended denial");
+        assert!(pragma_value(Err(extended)).is_ok_and(|value| value.is_none()));
+        // Every other status propagates verbatim.
+        for code in [
+            ffi::SQLITE_INTERRUPT,
+            ffi::SQLITE_NOMEM,
+            ffi::SQLITE_IOERR,
+            ffi::SQLITE_CORRUPT,
+        ] {
+            let error = IndexError::with_code(code as i32, "boom");
+            let propagated = pragma_value(Err(error)).expect_err("must not degrade");
+            assert_eq!(propagated.code, code as i32);
+        }
+    }
+
+    #[test]
+    fn failed_or_unverified_operations_drop_the_claimed_entry() {
+        let _guard = NAV_COUNTER_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        instrumentation::reset_nav_cache_counters();
+        // A claim released without verification records the eviction and leaves
+        // the retained-byte gauge at zero.
+        finish_nav_cache(None, Some(quantized_cache(nav_key(7))), false);
+        assert_eq!(instrumentation::vectorlite_test_nav_cache_evictions(), 1);
+        assert_eq!(instrumentation::vectorlite_test_nav_cache_bytes(), 0);
+        // Nothing claimed: nothing recorded.
+        finish_nav_cache(None, None, false);
+        assert_eq!(instrumentation::vectorlite_test_nav_cache_evictions(), 1);
+        // A verified operation with no lease cannot commit either.
+        finish_nav_cache(None, Some(NavCache::new_unquantized(nav_key(8))), true);
+        assert_eq!(instrumentation::vectorlite_test_nav_cache_evictions(), 2);
+        assert_eq!(instrumentation::vectorlite_test_nav_cache_bytes(), 0);
+        instrumentation::reset_nav_cache_counters();
     }
 }

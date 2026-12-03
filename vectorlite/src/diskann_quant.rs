@@ -1228,8 +1228,107 @@ pub(crate) struct ScalarScorer {
     root_distance: f32,
 }
 
+/// The validated scalar geometry, scale facts and encode/score steps shared by
+/// `ScalarScorer::from_params` and `ScalarScorer::from_cached`.
+///
+/// Both constructors run through this one type, so the reciprocal guard, the code
+/// geometry and the encode/score sequence cannot drift apart.
+struct ScalarLayout {
+    metric: BuildMetric,
+    dim: usize,
+    nbits: u8,
+    /// dim for SQ8, dim.div_ceil(2) for SQ4.
+    code_bytes: usize,
+    /// code_bytes plus the four cosine compensation bytes, when applicable.
+    stride: usize,
+    scale_squared: f32,
+    shift_square_norm: f32,
+    l2_scale: f32,
+}
+
+impl ScalarLayout {
+    const fn compensated(&self) -> bool {
+        matches!(self.metric, BuildMetric::CosineNormalized)
+    }
+
+    /// Encodes one FP32 vector into its packed codes, leaving the trailing cosine
+    /// compensation bytes zero. `encode_compensated` stamps them for a stored code.
+    fn encode_vector(
+        &self,
+        quantizer: &ScalarQuantizer,
+        vector: &[f32],
+    ) -> QuantResult<(Vec<u8>, Compensation)> {
+        let mut codes = quant_reserve::<u8>(self.stride).map_err(QuantCorrupt::from)?;
+        codes.resize(self.stride, 0);
+        let mut compensation = Compensation(0.0);
+        if self.nbits == 8 {
+            compress_scalar::<8>(
+                quantizer,
+                vector,
+                &mut codes[..self.code_bytes],
+                self.dim,
+                8,
+                self.compensated(),
+                &mut compensation,
+            )?;
+        } else {
+            compress_scalar::<4>(
+                quantizer,
+                vector,
+                &mut codes[..self.code_bytes],
+                self.dim,
+                4,
+                self.compensated(),
+                &mut compensation,
+            )?;
+        }
+        Ok((codes, compensation))
+    }
+
+    /// Encodes one FP32 vector into its stored code stride. The cosine layout keeps
+    /// each vector's compensation f32 right after its packed codes, so the stored
+    /// code must carry its own coefficient.
+    fn encode_compensated(
+        &self,
+        quantizer: &ScalarQuantizer,
+        vector: &[f32],
+    ) -> QuantResult<Vec<u8>> {
+        let (mut codes, compensation) = self.encode_vector(quantizer, vector)?;
+        if self.compensated() {
+            codes[self.code_bytes..self.code_bytes + 4]
+                .copy_from_slice(&compensation.0.to_le_bytes());
+        }
+        Ok(codes)
+    }
+
+    /// Builds the traversal scorer and evaluates the frozen root's code in exactly
+    /// the same code space as every candidate.
+    fn into_scorer(
+        self,
+        query_codes: Vec<u8>,
+        query_compensation: Compensation,
+        root_codes: &[u8],
+    ) -> QuantResult<ScalarScorer> {
+        let mut scorer = ScalarScorer {
+            metric: self.metric,
+            dim: self.dim,
+            nbits: self.nbits,
+            code_bytes: self.code_bytes,
+            scale_squared: self.scale_squared,
+            shift_square_norm: self.shift_square_norm,
+            l2_scale: self.l2_scale,
+            query_codes,
+            query_compensation,
+            root_distance: 0.0,
+        };
+        scorer.root_distance = scorer.score_code(root_codes)?;
+        Ok(scorer)
+    }
+}
+
 impl ScalarScorer {
-    /// Decodes one stored scalar parameter block and quantizes the query once.
+    /// Decodes one stored scalar parameter block and quantizes the query and the
+    /// frozen root once, then drops the quantizer and its dim * 4 shift vector.
     fn from_params(
         header: &CodeHeader,
         param_bytes: &[u8],
@@ -1238,13 +1337,7 @@ impl ScalarScorer {
         root_vec: &[f32],
         nbits: u8,
     ) -> QuantResult<Self> {
-        let dim = header.dim as usize;
-        if header.metric != metric {
-            return corrupt("DiskANN SQ code header metric does not match the table metric");
-        }
-        if header.effective_kind != matching_quantizer(nbits) {
-            return corrupt("DiskANN SQ scorer was given a mismatched code header");
-        }
+        let dim = scalar_header_matches(header, metric, nbits)?;
         if query.len() != dim || root_vec.len() != dim {
             return corrupt("DiskANN SQ query dimension does not match the code header");
         }
@@ -1254,98 +1347,65 @@ impl ScalarScorer {
         if root_vec.iter().any(|value| !value.is_finite()) {
             return corrupt("DiskANN SQ root vector contains a non-finite value");
         }
-        let (scale, shift_square_norm, shift) = scalar_param_bytes(header, param_bytes)?;
-        // The unified per-bit-width reciprocal guard (D6): a tampered scale that
-        // makes bit_max / scale or scale * scale non-finite is corruption, so the
-        // stored artifact can never emit an infinite or NaN navigation score.
-        let bit_max = scalar_bit_max(nbits);
-        if !(bit_max / scale).is_finite()
-            || !(scale * scale).is_finite()
-            || !shift_square_norm.is_finite()
-        {
-            return corrupt("DiskANN SQ parameters are outside the float32 numeric envelope");
-        }
-        let code_bytes = if nbits == 8 { dim } else { dim.div_ceil(2) };
-        let stride = header.code_stride as usize;
-        let expected_stride = code_bytes
-            + match metric {
-                BuildMetric::L2Squared => 0,
-                BuildMetric::CosineNormalized => 4,
-            };
-        if stride != expected_stride {
-            return corrupt("DiskANN SQ code stride does not match the code header");
-        }
-        let quantizer = ScalarQuantizer::new(scale, shift, None);
-        let mut query_codes = quant_reserve::<u8>(stride).map_err(QuantCorrupt::from)?;
-        query_codes.resize(stride, 0);
-        let mut query_compensation = Compensation(0.0);
-        let mut root_codes = quant_reserve::<u8>(stride).map_err(QuantCorrupt::from)?;
-        root_codes.resize(stride, 0);
-        let compensated = metric == BuildMetric::CosineNormalized;
-        let mut root_compensation = Compensation(0.0);
-        if nbits == 8 {
-            compress_scalar::<8>(
-                &quantizer,
-                query,
-                &mut query_codes[..code_bytes],
-                dim,
-                8,
-                compensated,
-                &mut query_compensation,
-            )?;
-            compress_scalar::<8>(
-                &quantizer,
-                root_vec,
-                &mut root_codes[..code_bytes],
-                dim,
-                8,
-                compensated,
-                &mut root_compensation,
-            )?;
-        } else {
-            compress_scalar::<4>(
-                &quantizer,
-                query,
-                &mut query_codes[..code_bytes],
-                dim,
-                4,
-                compensated,
-                &mut query_compensation,
-            )?;
-            compress_scalar::<4>(
-                &quantizer,
-                root_vec,
-                &mut root_codes[..code_bytes],
-                dim,
-                4,
-                compensated,
-                &mut root_compensation,
-            )?;
-        }
-        if compensated {
-            // The cosine layout stores each vector's compensation f32 right after
-            // its packed codes, so the root code must carry its own coefficient.
-            root_codes[code_bytes..code_bytes + 4]
-                .copy_from_slice(&root_compensation.0.to_le_bytes());
-        }
-        // The quantizer (with its shift vector) and the root code are dropped
+        let (layout, quantizer) = scalar_layout(header, param_bytes, metric, nbits)?;
+        let (query_codes, query_compensation) = layout.encode_vector(&quantizer, query)?;
+        let root_codes = layout.encode_compensated(&quantizer, root_vec)?;
+        // The quantizer (with its shift vector) and the encoded root are dropped
         // right here; only the two scalars, the query code and the root distance
         // survive.
         drop(quantizer);
-        let mut scorer = Self {
+        layout.into_scorer(query_codes, query_compensation, &root_codes)
+    }
+
+    /// Builds the per-query scorer from already-parsed cached parameters.
+    ///
+    /// Only the query is quantized: the cached quantizer reuses its shift vector in
+    /// place, and the frozen root is scored from its cached code instead of being
+    /// re-encoded. The shared `ScalarLayout` steps keep this bit-identical to
+    /// `from_params` for the same header, parameters, root and query.
+    fn from_cached(
+        cached: &CachedQuantParams,
+        query: &[f32],
+        nbits: u8,
+    ) -> QuantResult<(Self, f32)> {
+        let CachedQuantParams::Sq {
+            header,
             metric,
-            dim,
-            nbits,
+            nbits: cached_nbits,
             code_bytes,
-            scale_squared: scale * scale,
+            scale_squared,
             shift_square_norm,
-            l2_scale: (scale / bit_max) * (scale / bit_max),
-            query_codes,
-            query_compensation,
-            root_distance: 0.0,
+            l2_scale,
+            quantizer,
+            root_codes,
+        } = cached
+        else {
+            return corrupt("DiskANN SQ scorer was given non-scalar cached parameters");
         };
-        scorer.root_distance = scorer.score_code(&root_codes)?;
-        Ok(scorer)
+        if *cached_nbits != nbits {
+            return corrupt("DiskANN SQ scorer was given a mismatched code header");
+        }
+        let dim = header.dim as usize;
+        if query.len() != dim {
+            return corrupt("DiskANN SQ query dimension does not match the code header");
+        }
+        if query.iter().any(|value| !value.is_finite()) {
+            return corrupt("DiskANN SQ query contains a non-finite value");
+        }
+        let layout = ScalarLayout {
+            metric: *metric,
+            dim,
+            nbits: *cached_nbits,
+            code_bytes: *code_bytes,
+            stride: header.code_stride as usize,
+            scale_squared: *scale_squared,
+            shift_square_norm: *shift_square_norm,
+            l2_scale: *l2_scale,
+        };
+        let (query_codes, query_compensation) = layout.encode_vector(quantizer, query)?;
+        let scorer = layout.into_scorer(query_codes, query_compensation, root_codes)?;
+        let root_distance = scorer.root_distance;
+        Ok((scorer, root_distance))
     }
 
     /// Approximate distance of one stored code in the same units as exact FP32.
@@ -1528,6 +1588,67 @@ fn scalar_param_bytes(
     Ok((scale, shift_square_norm, shift))
 }
 
+/// The header checks shared by every SQ constructor.
+fn scalar_header_matches(
+    header: &CodeHeader,
+    metric: BuildMetric,
+    nbits: u8,
+) -> QuantResult<usize> {
+    if header.metric != metric {
+        return corrupt("DiskANN SQ code header metric does not match the table metric");
+    }
+    if header.effective_kind != matching_quantizer(nbits) {
+        return corrupt("DiskANN SQ scorer was given a mismatched code header");
+    }
+    Ok(header.dim as usize)
+}
+
+/// Decodes one stored scalar parameter block, applies the per-bit-width reciprocal
+/// guard and pins the code geometry.
+///
+/// The quantizer is returned live so the caller can encode the query (and, on the
+/// uncached path, the root) before dropping it and its `dim * 4` shift vector.
+fn scalar_layout(
+    header: &CodeHeader,
+    param_bytes: &[u8],
+    metric: BuildMetric,
+    nbits: u8,
+) -> QuantResult<(ScalarLayout, ScalarQuantizer)> {
+    let (scale, shift_square_norm, shift) = scalar_param_bytes(header, param_bytes)?;
+    // The unified per-bit-width reciprocal guard (D6): a tampered scale that
+    // makes bit_max / scale or scale * scale non-finite is corruption, so the
+    // stored artifact can never emit an infinite or NaN navigation score.
+    let bit_max = scalar_bit_max(nbits);
+    if !(bit_max / scale).is_finite()
+        || !(scale * scale).is_finite()
+        || !shift_square_norm.is_finite()
+    {
+        return corrupt("DiskANN SQ parameters are outside the float32 numeric envelope");
+    }
+    let dim = header.dim as usize;
+    let code_bytes = if nbits == 8 { dim } else { dim.div_ceil(2) };
+    let stride = header.code_stride as usize;
+    let expected_stride = code_bytes
+        + match metric {
+            BuildMetric::L2Squared => 0,
+            BuildMetric::CosineNormalized => 4,
+        };
+    if stride != expected_stride {
+        return corrupt("DiskANN SQ code stride does not match the code header");
+    }
+    let layout = ScalarLayout {
+        metric,
+        dim,
+        nbits,
+        code_bytes,
+        stride,
+        scale_squared: scale * scale,
+        shift_square_norm,
+        l2_scale: (scale / bit_max) * (scale / bit_max),
+    };
+    Ok((layout, ScalarQuantizer::new(scale, shift, None)))
+}
+
 /// Encodes one FP32 vector into codes at the requested bit width.
 ///
 /// nbits selects the compile-time MutBitSlice/MutCompensatedVectorRef
@@ -1631,6 +1752,102 @@ fn pq_param_bytes(header: &CodeHeader, param_bytes: &[u8]) -> QuantResult<(Vec<u
     Ok((offsets, pivots))
 }
 
+/// The header checks shared by every PQ constructor.
+fn pq_geometry(header: &CodeHeader, metric: BuildMetric) -> QuantResult<(usize, usize, usize)> {
+    if header.effective_kind != EffectiveQuantizer::Pq {
+        return corrupt("DiskANN PQ scorer was given a non-PQ code header");
+    }
+    if header.metric != metric {
+        return corrupt("DiskANN PQ code header metric does not match the table metric");
+    }
+    Ok((
+        header.dim as usize,
+        header.pq_chunks_m as usize,
+        header.pq_centers_k as usize,
+    ))
+}
+
+/// The M * K ADC lookup table for one query, filled straight from the flat pivot
+/// block with no query-time transpose or per-center norm pass.
+fn pq_lut(
+    offsets: &[usize],
+    pivots: &[f32],
+    query: &[f32],
+    dim: usize,
+    m: usize,
+    k: usize,
+    metric: BuildMetric,
+) -> QuantResult<Vec<f32>> {
+    let mut lut = quant_reserve::<f32>(
+        m.checked_mul(k)
+            .ok_or_else(|| QuantCorrupt::new("DiskANN PQ lookup table length overflow"))?,
+    )
+    .map_err(QuantCorrupt::from)?;
+    lut.resize(m * k, 0.0);
+    for chunk in 0..m {
+        let start = offsets[chunk];
+        let end = offsets[chunk + 1];
+        let query_chunk = &query[start..end];
+        for center in 0..k {
+            let pivot_chunk = &pivots[center * dim + start..center * dim + end];
+            let value: f32 = match metric {
+                BuildMetric::L2Squared => {
+                    diskann_vector::distance::SquaredL2::evaluate(query_chunk, pivot_chunk)
+                }
+                // InnerProduct::evaluate returns -dot, which is exactly the
+                // cosine LUT entry: score_code adds the leading 1.0.
+                BuildMetric::CosineNormalized => {
+                    diskann_vector::distance::InnerProduct::evaluate(query_chunk, pivot_chunk)
+                }
+            };
+            if !value.is_finite() {
+                return corrupt("DiskANN PQ lookup table entry is not finite");
+            }
+            lut[chunk * k + center] = value;
+        }
+    }
+    Ok(lut)
+}
+
+/// The frozen root's PQ code: nearest squared-L2 centroid per chunk for BOTH
+/// metrics, exactly what build-time `Chunk::find_closest` records.
+fn pq_root_code(
+    offsets: &[usize],
+    pivots: &[f32],
+    root_vec: &[f32],
+    dim: usize,
+    m: usize,
+    k: usize,
+) -> QuantResult<Vec<u8>> {
+    let mut root_code = quant_reserve::<u8>(m).map_err(QuantCorrupt::from)?;
+    root_code.resize(m, 0);
+    for chunk in 0..m {
+        let start = offsets[chunk];
+        let end = offsets[chunk + 1];
+        let root_chunk = &root_vec[start..end];
+        let mut best = f32::INFINITY;
+        let mut best_center = 0usize;
+        for center in 0..k {
+            let pivot_chunk = &pivots[center * dim + start..center * dim + end];
+            let squared: f32 =
+                diskann_vector::distance::SquaredL2::evaluate(root_chunk, pivot_chunk);
+            if !squared.is_finite() {
+                return corrupt("DiskANN PQ root encoding distance is not finite");
+            }
+            if squared < best {
+                best = squared;
+                best_center = center;
+            }
+        }
+        if !best.is_finite() {
+            return corrupt("DiskANN PQ root encoding is not finite");
+        }
+        root_code[chunk] = u8::try_from(best_center)
+            .map_err(|_| QuantCorrupt::new("DiskANN PQ root center index exceeds u8"))?;
+    }
+    Ok(root_code)
+}
+
 impl PqScorer {
     /// Validates the stored offsets and pivots, computes the ADC lookup table and
     /// the root's PQ code directly, then drops the pivots and the raw parameter
@@ -1645,12 +1862,7 @@ impl PqScorer {
         metric: BuildMetric,
         root_vec: &[f32],
     ) -> QuantResult<Self> {
-        let dim = header.dim as usize;
-        let m = header.pq_chunks_m as usize;
-        let k = header.pq_centers_k as usize;
-        if header.metric != metric {
-            return corrupt("DiskANN PQ code header metric does not match the table metric");
-        }
+        let (dim, m, k) = pq_geometry(header, metric)?;
         if query.len() != dim || root_vec.len() != dim {
             return corrupt("DiskANN PQ query dimension does not match the code header");
         }
@@ -1660,64 +1872,55 @@ impl PqScorer {
             return corrupt("DiskANN PQ query contains a non-finite value");
         }
         let (offsets, pivots) = pq_param_bytes(header, param_bytes)?;
-        // Direct v5/v6 LUT construction: no query-time TransposedTable allocation,
-        // transpose or per-center norm pass. The M * K table is filled straight
-        // from the flat pivot block, and the frozen root is encoded in the same
-        // pass by nearest squared-L2 centroid for BOTH metrics (exactly what
-        // Chunk::find_closest does at build time).
-        let mut lut = quant_reserve::<f32>(
-            m.checked_mul(k)
-                .ok_or_else(|| QuantCorrupt::new("DiskANN PQ lookup table length overflow"))?,
-        )
-        .map_err(QuantCorrupt::from)?;
-        lut.resize(m * k, 0.0);
-        let mut root_code = quant_reserve::<u8>(m).map_err(QuantCorrupt::from)?;
-        root_code.resize(m, 0);
-        for chunk in 0..m {
-            let start = offsets[chunk];
-            let end = offsets[chunk + 1];
-            let query_chunk = &query[start..end];
-            let root_chunk = &root_vec[start..end];
-            let mut best = f32::INFINITY;
-            let mut best_center = 0usize;
-            for center in 0..k {
-                let pivot_chunk = &pivots[center * dim + start..center * dim + end];
-                let value: f32 = match metric {
-                    BuildMetric::L2Squared => {
-                        diskann_vector::distance::SquaredL2::evaluate(query_chunk, pivot_chunk)
-                    }
-                    // InnerProduct::evaluate returns -dot, which is exactly the
-                    // cosine LUT entry: score_code adds the leading 1.0.
-                    BuildMetric::CosineNormalized => {
-                        diskann_vector::distance::InnerProduct::evaluate(query_chunk, pivot_chunk)
-                    }
-                };
-                if !value.is_finite() {
-                    return corrupt("DiskANN PQ lookup table entry is not finite");
-                }
-                lut[chunk * k + center] = value;
-                // Both metrics encode the root by nearest squared-L2 centroid,
-                // matching build-time Chunk::find_closest. This is evaluated on the
-                // root chunk itself, independently of the query entry above.
-                let squared: f32 =
-                    diskann_vector::distance::SquaredL2::evaluate(root_chunk, pivot_chunk);
-                if !squared.is_finite() {
-                    return corrupt("DiskANN PQ root encoding distance is not finite");
-                }
-                if squared < best {
-                    best = squared;
-                    best_center = center;
-                }
-            }
-            if !best.is_finite() {
-                return corrupt("DiskANN PQ root encoding is not finite");
-            }
-            root_code[chunk] = u8::try_from(best_center)
-                .map_err(|_| QuantCorrupt::new("DiskANN PQ root center index exceeds u8"))?;
-        }
+        let lut = pq_lut(&offsets, &pivots, query, dim, m, k, metric)?;
+        let root_code = pq_root_code(&offsets, &pivots, root_vec, dim, m, k)?;
         // Only the LUT and the scalar root distance survive: the decoded pivot
         // block, the raw parameter bytes and the root code are dropped right here.
         drop(pivots);
+        Self::from_parts(metric, dim, m, k, lut, &root_code)
+    }
+
+    /// Builds the per-query scorer from already-parsed cached parameters.
+    ///
+    /// Only the M * K query LUT is computed: the cached pivot block replaces the
+    /// stored parameter bytes and the frozen root is scored from its cached code
+    /// instead of being re-encoded. The shared `pq_lut`/`from_parts` steps keep
+    /// this bit-identical to `from_params` for the same header, parameters, root
+    /// and query.
+    fn from_cached(cached: &CachedQuantParams, query: &[f32]) -> QuantResult<(Self, f32)> {
+        let CachedQuantParams::Pq {
+            header,
+            metric,
+            offsets,
+            pivots,
+            root_code,
+        } = cached
+        else {
+            return corrupt("DiskANN PQ scorer was given non-PQ cached parameters");
+        };
+        let dim = header.dim as usize;
+        let m = header.pq_chunks_m as usize;
+        let k = header.pq_centers_k as usize;
+        if query.len() != dim {
+            return corrupt("DiskANN PQ query dimension does not match the code header");
+        }
+        if query.iter().any(|value| !value.is_finite()) {
+            return corrupt("DiskANN PQ query contains a non-finite value");
+        }
+        let lut = pq_lut(offsets, pivots, query, dim, m, k, *metric)?;
+        let scorer = Self::from_parts(*metric, dim, m, k, lut, root_code)?;
+        let root_distance = scorer.root_distance;
+        Ok((scorer, root_distance))
+    }
+
+    fn from_parts(
+        metric: BuildMetric,
+        dim: usize,
+        m: usize,
+        k: usize,
+        lut: Vec<f32>,
+        root_code: &[u8],
+    ) -> QuantResult<Self> {
         let mut scorer = Self {
             metric,
             dim,
@@ -1726,7 +1929,7 @@ impl PqScorer {
             lut,
             root_distance: 0.0,
         };
-        scorer.root_distance = scorer.score_code(&root_code)?;
+        scorer.root_distance = scorer.score_code(root_code)?;
         Ok(scorer)
     }
 
@@ -1812,6 +2015,33 @@ impl QuantScorer {
         }
     }
 
+    /// Builds the per-query scorer from cached generation parameters and returns it
+    /// with the frozen root's cached distance.
+    ///
+    /// A warm query therefore never reads `generation_codes`, re-decodes the stored
+    /// parameters or re-encodes the root: only the query is quantized (SQ) or turned
+    /// into its M * K LUT (PQ).
+    pub(crate) fn from_cached(
+        cached: &CachedQuantParams,
+        query: &[f32],
+    ) -> QuantResult<(Self, f32)> {
+        match cached.header().effective_kind {
+            EffectiveQuantizer::Sq8 => {
+                let (scorer, root_distance) = ScalarScorer::from_cached(cached, query, 8)?;
+                Ok((Self::Sq8(Sq8Scorer(scorer)), root_distance))
+            }
+            EffectiveQuantizer::Sq4 => {
+                let (scorer, root_distance) = ScalarScorer::from_cached(cached, query, 4)?;
+                Ok((Self::Sq4(Sq4Scorer(scorer)), root_distance))
+            }
+            EffectiveQuantizer::Pq => {
+                let (scorer, root_distance) = PqScorer::from_cached(cached, query)?;
+                Ok((Self::Pq(scorer), root_distance))
+            }
+            EffectiveQuantizer::None => corrupt("DiskANN code header declares no quantizer"),
+        }
+    }
+
     pub(crate) fn score_code(&self, code: &[u8]) -> QuantResult<f32> {
         match self {
             Self::Sq8(scorer) => scorer.score_code(code),
@@ -1826,6 +2056,208 @@ impl QuantScorer {
             Self::Sq4(scorer) => scorer.score_fp32_root(root_vec),
             Self::Pq(scorer) => scorer.score_fp32_root(root_vec),
         }
+    }
+}
+
+/// The immutable per-generation quantizer state a navigation cache retains.
+///
+/// It is parsed and validated exactly once from the stored header, the
+/// concatenated parameter block and the frozen root; every warm query then builds
+/// its per-query `QuantScorer` from these owned buffers instead of re-reading
+/// `generation_codes`, re-decoding the parameters or re-encoding the root.
+pub(crate) enum CachedQuantParams {
+    Sq {
+        header: CodeHeader,
+        metric: BuildMetric,
+        nbits: u8,
+        code_bytes: usize,
+        scale_squared: f32,
+        shift_square_norm: f32,
+        l2_scale: f32,
+        quantizer: ScalarQuantizer,
+        root_codes: Vec<u8>,
+    },
+    Pq {
+        header: CodeHeader,
+        metric: BuildMetric,
+        offsets: Vec<usize>,
+        pivots: Vec<f32>,
+        root_code: Vec<u8>,
+    },
+}
+
+/// Per-buffer slack kept in `estimated_base_bytes` so its bound stays conservative
+/// even on an allocator that reports a slightly larger capacity than requested.
+#[allow(dead_code)]
+const CACHED_VEC_SLACK: usize = 64;
+
+impl CachedQuantParams {
+    /// Parses and validates one generation's parameter block and pre-encodes the
+    /// frozen root, using the exact same validation, reciprocal guard and encoding
+    /// steps as `QuantScorer::from_params`.
+    pub(crate) fn from_params(
+        header: &CodeHeader,
+        param_bytes: &[u8],
+        metric: BuildMetric,
+        root_vec: &[f32],
+    ) -> QuantResult<Self> {
+        match header.effective_kind {
+            EffectiveQuantizer::None => corrupt("DiskANN code header declares no quantizer"),
+            EffectiveQuantizer::Sq8 => {
+                Self::scalar_from_params(header, param_bytes, metric, root_vec, 8)
+            }
+            EffectiveQuantizer::Sq4 => {
+                Self::scalar_from_params(header, param_bytes, metric, root_vec, 4)
+            }
+            EffectiveQuantizer::Pq => Self::pq_from_params(header, param_bytes, metric, root_vec),
+        }
+    }
+
+    fn scalar_from_params(
+        header: &CodeHeader,
+        param_bytes: &[u8],
+        metric: BuildMetric,
+        root_vec: &[f32],
+        nbits: u8,
+    ) -> QuantResult<Self> {
+        let dim = scalar_header_matches(header, metric, nbits)?;
+        if root_vec.len() != dim {
+            return corrupt("DiskANN SQ root vector dimension does not match the code header");
+        }
+        if root_vec.iter().any(|value| !value.is_finite()) {
+            return corrupt("DiskANN SQ root vector contains a non-finite value");
+        }
+        let (layout, quantizer) = scalar_layout(header, param_bytes, metric, nbits)?;
+        let root_codes = layout.encode_compensated(&quantizer, root_vec)?;
+        Ok(Self::Sq {
+            header: *header,
+            metric,
+            nbits,
+            code_bytes: layout.code_bytes,
+            scale_squared: layout.scale_squared,
+            shift_square_norm: layout.shift_square_norm,
+            l2_scale: layout.l2_scale,
+            quantizer,
+            root_codes,
+        })
+    }
+
+    fn pq_from_params(
+        header: &CodeHeader,
+        param_bytes: &[u8],
+        metric: BuildMetric,
+        root_vec: &[f32],
+    ) -> QuantResult<Self> {
+        let (dim, m, k) = pq_geometry(header, metric)?;
+        if root_vec.len() != dim {
+            return corrupt("DiskANN PQ root vector dimension does not match the code header");
+        }
+        if root_vec.iter().any(|value| !value.is_finite()) {
+            return corrupt("DiskANN PQ root vector contains a non-finite value");
+        }
+        let (offsets, pivots) = pq_param_bytes(header, param_bytes)?;
+        let root_code = pq_root_code(&offsets, &pivots, root_vec, dim, m, k)?;
+        Ok(Self::Pq {
+            header: *header,
+            metric,
+            offsets,
+            pivots,
+            root_code,
+        })
+    }
+
+    pub(crate) fn header(&self) -> &CodeHeader {
+        match self {
+            Self::Sq { header, .. } | Self::Pq { header, .. } => header,
+        }
+    }
+
+    /// Conservative retained byte footprint of the parsed parameters.
+    ///
+    /// This is the inline enum size (which already covers `ScalarQuantizer`'s own
+    /// `scale`, `shift_square_norm`, `mean_norm` and the `Vec` header) plus every
+    /// owned heap buffer's reported capacity, plus a fixed 64-byte allowance. The
+    /// `ScalarQuantizer`'s only heap buffer is its `shift: Vec<f32>` of `dim`
+    /// elements, i.e. `dim * size_of::<f32>()` bytes beyond `size_of::<Self>()`.
+    pub(crate) fn retained_bytes(&self) -> usize {
+        let heap = match self {
+            Self::Sq {
+                quantizer,
+                root_codes,
+                ..
+            } => quantizer
+                .shift()
+                .len()
+                .saturating_mul(size_of::<f32>())
+                .saturating_add(root_codes.capacity()),
+            Self::Pq {
+                offsets,
+                pivots,
+                root_code,
+                ..
+            } => offsets
+                .capacity()
+                .saturating_mul(size_of::<usize>())
+                .saturating_add(pivots.capacity().saturating_mul(size_of::<f32>()))
+                .saturating_add(root_code.capacity()),
+        };
+        size_of::<Self>().saturating_add(heap).saturating_add(64)
+    }
+
+    /// A conservative upper bound on `retained_bytes()` computed from `header`
+    /// alone, before any parameter bytes are read.
+    ///
+    /// Every cached buffer is filled to exactly the length an exact-size
+    /// `quant_reserve` reserved, so its reported capacity equals that length; the
+    /// per-buffer `CACHED_VEC_SLACK` keeps the bound valid even if an allocator ever
+    /// reports more. A header that stores no quantizer has no cached parameters, so
+    /// it is rejected rather than estimated.
+    pub(crate) fn estimated_base_bytes(header: &CodeHeader) -> BuildResult<usize> {
+        let mut total = size_of::<Self>();
+        match header.effective_kind {
+            EffectiveQuantizer::None => return Err(limit(
+                "DiskANN cached quantization parameters were requested for a no-quantizer header",
+            )),
+            EffectiveQuantizer::Sq8 | EffectiveQuantizer::Sq4 => {
+                // The quantizer's retained shift vector and the frozen root codes.
+                total = quant_add(total, quant_mul(header.dim as usize, size_of::<f32>())?)?;
+                total = quant_add(total, header.code_stride as usize)?;
+                total = quant_add(total, quant_mul(CACHED_VEC_SLACK, 2)?)?;
+            }
+            EffectiveQuantizer::Pq => {
+                // The chunk offsets, the flat pivot block and the frozen root code.
+                let m = header.pq_chunks_m as usize;
+                let k = header.pq_centers_k as usize;
+                total = quant_add(total, quant_mul(quant_add(m, 1)?, size_of::<usize>())?)?;
+                total = quant_add(
+                    total,
+                    quant_mul(quant_mul(k, header.dim as usize)?, size_of::<f32>())?,
+                )?;
+                total = quant_add(total, m)?;
+                total = quant_add(total, quant_mul(CACHED_VEC_SLACK, 3)?)?;
+            }
+        }
+        quant_add(total, 64)
+    }
+
+    /// The cold-build peak for one generation: Format-6's exact query-side setup
+    /// peak plus the cached root code the navigation cache keeps alive.
+    ///
+    /// Bounding admission by this value guarantees a cold build fits inside
+    /// `quant_surplus` even while the cache retains its own root encoding.
+    pub(crate) fn build_peak_bytes(header: &CodeHeader, r_cap: usize) -> BuildResult<usize> {
+        let setup = setup_peak_bytes(header, r_cap)?;
+        if header.effective_kind == EffectiveQuantizer::None {
+            // No quantizer means no build-side quantization peak at all.
+            return Ok(setup);
+        }
+        let root_bytes = match header.effective_kind {
+            EffectiveQuantizer::None => 0,
+            EffectiveQuantizer::Sq8 | EffectiveQuantizer::Sq4 => header.code_stride as usize,
+            EffectiveQuantizer::Pq => header.pq_chunks_m as usize,
+        };
+        let slack = quant_add(root_bytes, CACHED_VEC_SLACK)?;
+        quant_add(setup, slack)
     }
 }
 
@@ -2985,5 +3417,411 @@ mod tests {
             .unwrap()
             .is_finite());
         assert!(scorer.score_fp32_root(query).unwrap().is_finite());
+    }
+
+    // ---------------------------------------------------------------------------
+    // Phase 3 T1: CachedQuantParams and QuantScorer::from_cached
+    // ---------------------------------------------------------------------------
+
+    /// One fabricated, structurally valid PQ parameter block: m + 1 chunk offsets
+    /// that span the dimension, then the flat k * dim pivot table.
+    fn pq_params(dim: usize, m: usize, k: usize, pivot_scale: f32) -> Vec<u8> {
+        assert_eq!(dim % m, 0, "the test fixture needs evenly sized PQ chunks");
+        let mut params = Vec::new();
+        for chunk in 0..=m {
+            let offset = u32::try_from(chunk * dim / m).unwrap();
+            params.extend_from_slice(&offset.to_le_bytes());
+        }
+        for center in 0..k {
+            for index in 0..dim {
+                let unit = ((center * 37 + index * 11) % 97) as f32 / 97.0 - 0.5;
+                params.extend_from_slice(&(unit * pivot_scale).to_le_bytes());
+            }
+        }
+        params
+    }
+
+    /// Structurally valid stored codes for one header: arbitrary packed offsets plus
+    /// a finite cosine compensation wherever the layout carries one.
+    fn candidate_codes(header: &CodeHeader) -> Vec<Vec<u8>> {
+        let stride = header.code_stride as usize;
+        let code_bytes = match header.effective_kind {
+            EffectiveQuantizer::Sq8 => header.dim as usize,
+            EffectiveQuantizer::Sq4 => (header.dim as usize).div_ceil(2),
+            EffectiveQuantizer::Pq => header.pq_chunks_m as usize,
+            EffectiveQuantizer::None => 0,
+        };
+        let mut codes = Vec::new();
+        for seed in [0u8, 1, 17, 200] {
+            let mut code = vec![0u8; stride];
+            for (index, byte) in code[..code_bytes].iter_mut().enumerate() {
+                *byte = seed
+                    .wrapping_add(index as u8)
+                    .wrapping_mul(29)
+                    .wrapping_add(3);
+            }
+            if stride > code_bytes {
+                code[code_bytes..code_bytes + 4]
+                    .copy_from_slice(&(0.375_f32 + f32::from(seed) * 0.01).to_le_bytes());
+            }
+            codes.push(code);
+        }
+        codes
+    }
+
+    /// The cached-parameter route must be bit-identical to the stored-parameter
+    /// route for the frozen root and for every candidate code.
+    fn assert_cached_matches(
+        header: &CodeHeader,
+        params: &[u8],
+        metric: BuildMetric,
+        root: &[f32],
+        query: &[f32],
+    ) {
+        let stored = QuantScorer::from_params(header, params, query, metric, root).unwrap();
+        let cached = CachedQuantParams::from_params(header, params, metric, root).unwrap();
+        assert_eq!(cached.header(), header);
+        let (from_cached, root_distance) = QuantScorer::from_cached(&cached, query).unwrap();
+        let stored_root = stored.score_fp32_root(root).unwrap();
+        assert_eq!(
+            root_distance.to_bits(),
+            stored_root.to_bits(),
+            "{:?} {metric:?}: cached root distance diverged",
+            header.effective_kind
+        );
+        assert_eq!(
+            from_cached.score_fp32_root(root).unwrap().to_bits(),
+            stored_root.to_bits()
+        );
+        for code in candidate_codes(header) {
+            assert_eq!(
+                from_cached.score_code(&code).unwrap().to_bits(),
+                stored.score_code(&code).unwrap().to_bits(),
+                "{:?} {metric:?}: cached score diverged",
+                header.effective_kind
+            );
+        }
+    }
+
+    #[test]
+    fn cached_params_match_from_params_bit_for_bit() {
+        for metric in [BuildMetric::L2Squared, BuildMetric::CosineNormalized] {
+            // SQ8 and SQ4 share one parameter block layout, so one fixture builder
+            // exercises both bit widths.
+            for (mode, dim) in [
+                (QuantizationMode::Sq8, 16usize),
+                (QuantizationMode::Sq4, 12usize),
+            ] {
+                let shift: Vec<f32> = (0..dim).map(|index| (index as f32 - 7.0) * 0.125).collect();
+                let params = sq8_params(7.5, &shift);
+                let header = header_for(mode, dim, metric, 1);
+                let root: Vec<f32> = (0..dim)
+                    .map(|index| ((index * 13) % 19) as f32 / 19.0 - 0.5)
+                    .collect();
+                let query: Vec<f32> = (0..dim)
+                    .map(|index| ((index * 7) % 23) as f32 / 23.0 - 0.5)
+                    .collect();
+                assert_cached_matches(&header, &params, metric, &root, &query);
+            }
+
+            let dim = 16usize;
+            let header = header_for(QuantizationMode::Pq, dim, metric, 300);
+            assert_eq!(header.effective_kind, EffectiveQuantizer::Pq);
+            let params = pq_params(
+                dim,
+                header.pq_chunks_m as usize,
+                header.pq_centers_k as usize,
+                1.5,
+            );
+            let root: Vec<f32> = (0..dim)
+                .map(|index| ((index * 5) % 17) as f32 / 17.0 - 0.5)
+                .collect();
+            let query: Vec<f32> = (0..dim)
+                .map(|index| ((index * 11) % 13) as f32 / 13.0 - 0.5)
+                .collect();
+            assert_cached_matches(&header, &params, metric, &root, &query);
+        }
+    }
+
+    #[test]
+    fn cached_param_byte_accounting_is_conservative() {
+        for metric in [BuildMetric::L2Squared, BuildMetric::CosineNormalized] {
+            let mut cases: Vec<(CodeHeader, Vec<u8>, Vec<f32>)> = Vec::new();
+
+            let dim = 16usize;
+            let shift: Vec<f32> = (0..dim).map(|index| (index as f32 - 7.0) * 0.25).collect();
+            let root: Vec<f32> = (0..dim).map(|index| index as f32 * 0.25).collect();
+            cases.push((
+                header_for(QuantizationMode::Sq8, dim, metric, 1),
+                sq8_params(6.0, &shift),
+                root.clone(),
+            ));
+
+            let sq4_dim = 12usize;
+            let shift4: Vec<f32> = (0..sq4_dim)
+                .map(|index| (index as f32 - 5.0) * 0.25)
+                .collect();
+            let root4: Vec<f32> = (0..sq4_dim).map(|index| index as f32 * 0.25).collect();
+            cases.push((
+                header_for(QuantizationMode::Sq4, sq4_dim, metric, 1),
+                sq8_params(6.0, &shift4),
+                root4,
+            ));
+
+            let pq_header = header_for(QuantizationMode::Pq, dim, metric, 300);
+            cases.push((
+                pq_header,
+                pq_params(
+                    dim,
+                    pq_header.pq_chunks_m as usize,
+                    pq_header.pq_centers_k as usize,
+                    1.25,
+                ),
+                root,
+            ));
+
+            for (header, params, root) in cases {
+                let cached =
+                    CachedQuantParams::from_params(&header, &params, metric, &root).unwrap();
+                let estimate = CachedQuantParams::estimated_base_bytes(&header).unwrap();
+                let retained = cached.retained_bytes();
+                assert!(
+                    estimate >= retained,
+                    "{:?} {metric:?}: estimate {estimate} < retained {retained}",
+                    header.effective_kind
+                );
+                assert!(retained >= size_of::<CachedQuantParams>());
+                for r_cap in [1usize, 10, 100] {
+                    let peak = CachedQuantParams::build_peak_bytes(&header, r_cap).unwrap();
+                    let setup = setup_peak_bytes(&header, r_cap).unwrap();
+                    assert!(
+                        peak >= setup,
+                        "{:?}: build peak {peak} < setup peak {setup}",
+                        header.effective_kind
+                    );
+                }
+            }
+        }
+
+        // A header that stores no quantizer has no cached parameters and no build
+        // peak beyond Format 6's own.
+        let none = *QuantizedArtifact::overflow_fallback(2, 3, BuildMetric::L2Squared).header();
+        assert!(CachedQuantParams::estimated_base_bytes(&none).is_err());
+        assert_eq!(setup_peak_bytes(&none, 10).unwrap(), usize::MAX);
+        assert_eq!(
+            CachedQuantParams::build_peak_bytes(&none, 10).unwrap(),
+            usize::MAX
+        );
+    }
+
+    #[test]
+    fn cached_params_reject_corrupt_parameters_and_bad_roots() {
+        let dim = 16usize;
+        let metric = BuildMetric::L2Squared;
+        let shift = vec![0.0f32; dim];
+        let params = sq8_params(4.0, &shift);
+        let root = vec![0.25f32; dim];
+        let header = header_for(QuantizationMode::Sq8, dim, metric, 1);
+        CachedQuantParams::from_params(&header, &params, metric, &root).unwrap();
+
+        // No quantizer at all: there are no cached parameters to build.
+        let none = *QuantizedArtifact::overflow_fallback(2, 3, metric).header();
+        assert!(CachedQuantParams::from_params(&none, &params, metric, &root).is_err());
+
+        // Header metric versus table metric.
+        assert!(CachedQuantParams::from_params(
+            &header,
+            &params,
+            BuildMetric::CosineNormalized,
+            &root
+        )
+        .is_err());
+
+        // Root dimension, NaN root and infinite root.
+        assert!(
+            CachedQuantParams::from_params(&header, &params, metric, &root[..dim - 1]).is_err()
+        );
+        let mut non_finite = root.clone();
+        non_finite[0] = f32::NAN;
+        assert!(CachedQuantParams::from_params(&header, &params, metric, &non_finite).is_err());
+        non_finite[0] = f32::INFINITY;
+        assert!(CachedQuantParams::from_params(&header, &params, metric, &non_finite).is_err());
+
+        // Truncated and extended parameter blocks.
+        assert!(CachedQuantParams::from_params(
+            &header,
+            &params[..params.len() - 4],
+            metric,
+            &root
+        )
+        .is_err());
+        let mut extended = params.clone();
+        extended.push(0);
+        assert!(CachedQuantParams::from_params(&header, &extended, metric, &root).is_err());
+
+        // A non-finite stored shift coefficient.
+        let mut nan_shift = params.clone();
+        nan_shift[8..12].copy_from_slice(&f32::NAN.to_le_bytes());
+        assert!(CachedQuantParams::from_params(&header, &nan_shift, metric, &root).is_err());
+
+        // The per-bit-width reciprocal guard: both a vanishing and a huge scale.
+        for scale in [1.0e-40_f32, 1.0e30_f32] {
+            let guarded = sq8_params(scale, &shift);
+            assert!(
+                CachedQuantParams::from_params(&header, &guarded, metric, &root).is_err(),
+                "scale {scale} must be rejected"
+            );
+        }
+
+        // A tampered code stride no longer matches the header geometry.
+        let mut bad_stride = header;
+        bad_stride.code_stride += 1;
+        assert!(CachedQuantParams::from_params(&bad_stride, &params, metric, &root).is_err());
+
+        // PQ parameter corruption.
+        let pq_header = header_for(QuantizationMode::Pq, dim, metric, 300);
+        let (m, k) = (
+            pq_header.pq_chunks_m as usize,
+            pq_header.pq_centers_k as usize,
+        );
+        let pq = pq_params(dim, m, k, 1.5);
+        let pq_root = vec![0.5f32; dim];
+        CachedQuantParams::from_params(&pq_header, &pq, metric, &pq_root).unwrap();
+        assert!(
+            CachedQuantParams::from_params(&pq_header, &pq[..pq.len() - 4], metric, &pq_root)
+                .is_err()
+        );
+        let mut nan_pivot = pq.clone();
+        let first_pivot = 4 * (m + 1);
+        nan_pivot[first_pivot..first_pivot + 4].copy_from_slice(&f32::NAN.to_le_bytes());
+        assert!(CachedQuantParams::from_params(&pq_header, &nan_pivot, metric, &pq_root).is_err());
+        let mut shifted_offsets = pq.clone();
+        shifted_offsets[0..4].copy_from_slice(&1u32.to_le_bytes());
+        assert!(
+            CachedQuantParams::from_params(&pq_header, &shifted_offsets, metric, &pq_root).is_err()
+        );
+        let mut flat_offsets = pq.clone();
+        flat_offsets[4..8].copy_from_slice(&0u32.to_le_bytes());
+        assert!(
+            CachedQuantParams::from_params(&pq_header, &flat_offsets, metric, &pq_root).is_err()
+        );
+        assert!(CachedQuantParams::from_params(
+            &pq_header,
+            &pq,
+            BuildMetric::CosineNormalized,
+            &pq_root
+        )
+        .is_err());
+        // A PQ root of the wrong dimension.
+        assert!(
+            CachedQuantParams::from_params(&pq_header, &pq, metric, &pq_root[..dim - 1]).is_err()
+        );
+    }
+
+    #[test]
+    fn cached_scorer_rejects_invalid_queries_and_mismatched_params() {
+        let dim = 16usize;
+        let metric = BuildMetric::L2Squared;
+        let shift = vec![0.0f32; dim];
+        let params = sq8_params(4.0, &shift);
+        let root = vec![0.25f32; dim];
+        let query = vec![0.5f32; dim];
+        let header = header_for(QuantizationMode::Sq8, dim, metric, 1);
+        let cached = CachedQuantParams::from_params(&header, &params, metric, &root).unwrap();
+        QuantScorer::from_cached(&cached, &query).unwrap();
+
+        // Query dimension and finiteness.
+        assert!(QuantScorer::from_cached(&cached, &query[..dim - 1]).is_err());
+        let mut bad_query = query.clone();
+        bad_query[2] = f32::NAN;
+        assert!(QuantScorer::from_cached(&cached, &bad_query).is_err());
+        bad_query[2] = f32::INFINITY;
+        assert!(QuantScorer::from_cached(&cached, &bad_query).is_err());
+
+        // A scalar scorer cannot be built from the other bit width or the PQ layout.
+        assert!(ScalarScorer::from_cached(&cached, &query, 4).is_err());
+        let pq_header = header_for(QuantizationMode::Pq, dim, metric, 300);
+        let pq = pq_params(
+            dim,
+            pq_header.pq_chunks_m as usize,
+            pq_header.pq_centers_k as usize,
+            1.5,
+        );
+        let pq_cached = CachedQuantParams::from_params(&pq_header, &pq, metric, &root).unwrap();
+        assert!(ScalarScorer::from_cached(&pq_cached, &query, 8).is_err());
+        assert!(PqScorer::from_cached(&cached, &query).is_err());
+
+        // Corrupt cached payloads fail closed when the per-query scorer is built.
+        let CachedQuantParams::Pq {
+            header: pq_header,
+            metric: pq_metric,
+            offsets,
+            pivots,
+            root_code,
+        } = pq_cached
+        else {
+            panic!("expected cached PQ parameters");
+        };
+        let mut short_root = root_code.clone();
+        short_root.pop();
+        let broken = CachedQuantParams::Pq {
+            header: pq_header,
+            metric: pq_metric,
+            offsets: offsets.clone(),
+            pivots: pivots.clone(),
+            root_code: short_root,
+        };
+        assert!(QuantScorer::from_cached(&broken, &query).is_err());
+
+        let mut nan_pivots = pivots;
+        nan_pivots[0] = f32::NAN;
+        let broken = CachedQuantParams::Pq {
+            header: pq_header,
+            metric: pq_metric,
+            offsets,
+            pivots: nan_pivots,
+            root_code,
+        };
+        assert!(QuantScorer::from_cached(&broken, &query).is_err());
+
+        // A stored cosine compensation that is not finite is corruption.
+        let cosine_header =
+            header_for(QuantizationMode::Sq8, dim, BuildMetric::CosineNormalized, 1);
+        let cosine_cached = CachedQuantParams::from_params(
+            &cosine_header,
+            &params,
+            BuildMetric::CosineNormalized,
+            &root,
+        )
+        .unwrap();
+        QuantScorer::from_cached(&cosine_cached, &query).unwrap();
+        let CachedQuantParams::Sq {
+            header: sq_header,
+            metric: sq_metric,
+            nbits,
+            code_bytes,
+            scale_squared,
+            shift_square_norm,
+            l2_scale,
+            quantizer,
+            root_codes,
+        } = cosine_cached
+        else {
+            panic!("expected cached SQ parameters");
+        };
+        let mut non_finite_roots = root_codes;
+        non_finite_roots[code_bytes..code_bytes + 4].copy_from_slice(&f32::NAN.to_le_bytes());
+        let broken = CachedQuantParams::Sq {
+            header: sq_header,
+            metric: sq_metric,
+            nbits,
+            code_bytes,
+            scale_squared,
+            shift_square_norm,
+            l2_scale,
+            quantizer,
+            root_codes: non_finite_roots,
+        };
+        assert!(QuantScorer::from_cached(&broken, &query).is_err());
     }
 }

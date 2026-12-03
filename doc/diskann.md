@@ -683,11 +683,17 @@ On supported data this is strictly equivalent to the join rule - same rowids,
 order and distance bits, on every route and at every budget. The exact routes keep
 the indexed `current` join and read the canonical `entries` payload through it;
 the fallback route used when the retired set cannot be admitted still joins both
-tables and keeps HEAD's `current`-based classification. Navigation codes are
-operation-local: a query bulk-loads them when they are small, memoizes touched
-slabs on demand for large generations, and degrades to uncached streaming - or to
-exact FP32 traversal when the workspace cannot fit the code slice - under tight
-`cache_bytes`; nothing code-related is cached across queries. The unsupported
+tables and keeps HEAD's `current`-based classification. Navigation codes are a
+hint on every route, never payload. Without a cross-query cache - a fresh
+connection, a `cache_bytes` budget with no post-reader surplus, a declined
+quantizer slice, or a disabled cache - a query bulk-loads codes when they are
+small, memoizes touched slabs on demand for large generations, degrades to
+uncached streaming, or traverses exact canonical FP32 when the workspace cannot
+fit the code slice. With the
+[bounded cross-query navigation cache](#cross-query-navigation-cache) described
+next, the touched slabs, 4-byte adjacency lists, parsed quantizer parameters and
+frozen root codes of one published generation are reused from owned Rust buffers,
+while every authoritative read still comes from SQLite. The unsupported
 states in which a direct shadow edit can make those routes disagree are enumerated
 in
 [Payload authority and unsupported shadow edits](#payload-authority-and-unsupported-shadow-edits).
@@ -706,6 +712,120 @@ captures complete is absorbed into the operation's snapshot (an enumerated
 unsupported-state behaviour). Cursors retain a SQLite snapshot anchor; close them
 promptly to release WAL snapshots. Other connections follow ordinary SQLite
 isolation and `SQLITE_BUSY_SNAPSHOT` rules.
+
+### Cross-query navigation cache
+
+Phase 3 adds a **bounded, connection-local, non-authoritative** navigation cache
+that lives between `knn_search` calls, in owned Rust buffers on the connection's
+`DiskAnnTable`. It keeps Format 6's on-disk layout, descriptor and query
+semantics exactly: no format bump, no new SQL or DDL option, no new PRAGMA for the
+application, and no background thread.
+It retains **zero** SQLite handles across queries - no `Statement`, no
+incremental BLOB handle, no `Connection` - so every handle a query opens is
+finalized or closed before that query returns, and a cache never shares state
+between connections.
+
+What a connection keeps, lazily, for the one published generation its queries
+actually read:
+
+* the immutable 64-byte `CodeHeader` of that generation;
+* that generation's parsed quantizer parameters plus the frozen root's
+  pre-encoded codes (`CachedQuantParams`), so a warm query builds its per-query
+  scorer in RAM instead of re-reading and re-encoding the root;
+* the packed code slab of each node whose navigation code the traversal scored
+  (`SlabCache`);
+* the 4-byte adjacency list of each node the traversal expanded, including the
+  frozen root's (`AdjCache`).
+
+What stays live, canonical and read fresh from SQLite on **every** query,
+including a fully warm one:
+
+* the `read_metadata` snapshot anchor the operation pins, and the generation the
+  anchor names;
+* the `MutationGuard` stamps - SQLite's `sqlite3_total_changes64` and the
+  ten-table shadow `(count, sum(rootpage))` stamp - captured before and verified
+  after the traversal;
+* the retired count, the retired set and its published-node join validation;
+* the exact canonical FP32 authority for every returned row: the top-`R`
+  `RerankPoint` read (or the `NodeScore` read on `quantization=none`), the
+  `entries` creation/retirement interval, agreement with `generation_retired`,
+  the `current` mapping, and the `ExactPoint` projection.
+
+A cached slab or adjacency list is therefore a navigation hint: it can change
+which nodes the traversal reaches and scores, never a returned rowid, a liveness
+decision or a distance bit. Repeating a query warm and running the same query with
+the cache off return identical rows, identical order and 0-ULP identical FP32
+distance bits.
+
+**Budget.** The cache never takes budget from what a query already admitted. Its
+ceiling is the post-reader surplus that remains after the owner reservation, the
+admitted prepared readers, the retired set, the carry, the exact-FP32 core floor,
+and - on a quantized generation - the per-query scorer scratch (its lookup table,
+the top-`R` rerank buffer, and at most one lazily opened miss reader). Sizing the
+graph's core allowance at that floor keeps
+
+```text
+owner + readers + core floor + per-query scratch + cached navigation bytes
+    <= cache_bytes
+```
+
+true at every point of lazy growth. `nav_cap` is therefore disjoint from the
+owner reservation, the retained readers, the core floor and the per-query
+`query_fixed` scratch: the cache cannot crowd out any of them. A miss is admitted
+only while `retained_bytes() + entry <= nav_cap`; once the cache is full, later
+misses are served from the operation-local buffer and are simply not retained, so
+a full cache never fails a query. Before reuse a query calls `shrink_to(nav_cap)`,
+which drops most-recently-added leaf entries first - preserving the early
+medoid-adjacent upper-graph hubs every traversal starts from - and drops the whole
+entry when even its base no longer fits. The trim is deterministic and
+non-panicking: adjacency lists go before code slabs, always most-recently-added
+first, and surviving containers are rebuilt with fallible reservations rather than
+`shrink_to_fit`, so a rebuild that cannot allocate drops the entry instead of
+aborting the query or overspending the budget. A cache warmed by a small-`L` or
+unfiltered query therefore never makes a later larger-`L` or `IN`-filtered query
+exceed the budget it would have had uncached, and never fails one with
+`SQLITE_TOOBIG`.
+
+**Invalidation.** An entry is reused only while its key and stamps still match.
+It is dropped or bypassed as soon as any of these is observed:
+
+1. `instance_id`, the published generation id, `source_revision`, `source_hash`,
+   `config_hash`, `total_count` or `root_local_id` changes;
+2. the connection is inside an uncommitted write transaction -
+   `sqlite3_txn_state(db, NULL)` reporting `SQLITE_TXN_WRITE` (or an unavailable
+   state): the operation bypasses and evicts the cache and never commits one, so
+   `BEGIN`/`SAVEPOINT` followed by a write, a `knn_search` and
+   `ROLLBACK`/`ROLLBACK TO` cannot leave rolled-back navigation state for a
+   later query;
+3. this connection commits any SQL DML (`sqlite3_total_changes64` moved),
+   including a direct shadow `UPDATE`/`DELETE`;
+4. this connection runs DDL, `VACUUM`, or a rootpage-reusing `DROP` + `CREATE`
+   (`PRAGMA <schema>.schema_version` and the shadow stamp move);
+5. another connection commits a write, including a cross-connection
+   `sqlite3_blob_write` or a `publish` (`PRAGMA <schema>.data_version` moves);
+6. a host authorizer denies `PRAGMA <schema>.data_version` or
+   `PRAGMA <schema>.schema_version` with `SQLITE_AUTH`: the query degrades
+   cleanly to the uncached Format 6 path instead of failing;
+7. the table's own write, maintenance or lifecycle hooks run - `arm_writer`,
+   `suppress_writer_retention`, `select_rowids`, `destroy`, `rename` and
+   `Drop` - each evicts before it changes or releases anything, and so do the
+   query routes that never probe an entry: `exact_route` (`rowid = ?`, a small
+   `IN` set, or a count covering the whole eligible set), `graph.fallback` (the
+   three-table route a retired set the reader allowance cannot admit takes), an
+   empty result (a query whose `k` admits no row), a table with no published
+   generation, and an armed Debug `force_nav_cache_off()` hook - each drops a
+   retained entry before it runs, so "off" means off for every route;
+8. the query fails for any reason, or the mutation guard's verification fails
+   with `SQLITE_BUSY`: the cache is stored back on the table only after that
+   verification succeeds, so a failed or time-mixed operation never commits it.
+
+The two cache-key probes in items 4 and 5 run only on the non-fallback graph
+route, only after admission, and only when the post-reader surplus is positive, so
+a tight budget still prepares exactly what it prepared before; see
+[query accounting](#query-accounting-debug-builds) for how they are counted. The
+window that remains - a page overwrite that moves none of those stamps - is
+enumerated in
+[Payload authority and unsupported shadow edits](#payload-authority-and-unsupported-shadow-edits).
 
 ## Payload authority and unsupported shadow edits
 
@@ -766,7 +886,10 @@ shadow-table DDL, or reentrant host callbacks. None of it is reachable through
 the supported API. The previous backend observed several of these through its
 per-read `entries`/`current` joins (typically by erroring or excluding a row);
 the rows below state what Format 6 does instead and where, if anywhere, the state
-is caught.
+is caught. Phase 3's [navigation cache](#cross-query-navigation-cache) stores
+copies of navigation bytes and adds no authority of its own: it can only extend
+the window in which a hint that was already read is reused, and the last two rows
+enumerate where that window is not closed.
 
 | Unsupported state | Format 6 behaviour | Limit / where caught |
 |---|---|---|
@@ -782,8 +905,10 @@ is caught.
 | Published adjacency or node payload rewritten in place with the same length (shadow UPDATE or `sqlite3_blob_write`) | the expansion decoder validates `length % 4 == 0`, at most `physical_degree` entries, every id `<= root`, no self edge and no duplicate, and fails closed with `SQLITE_CORRUPT` otherwise. A rewrite that stays structurally valid changes which nodes the traversal visits - recall-only, exactly like a graph edit - while identity, state and `public_rowid` are re-read per node, so a relabelled node still fails the identity/role checks and cannot fabricate a returned rowid | structurally valid same-length adjacency rewrites are not detectable and are this row's B1 class; the node row is an ordinary rowid table in Format 6, so a host `sqlite3_blob_write` can open its payload (Format 5's `WITHOUT ROWID` node table could not) |
 | Reentrant `sqlite3_blob_write` or second-connection UPDATE on a scored canonical vector mid-operation | the in-flight statement keeps its SQLite snapshot (pre-mutation bytes); a fresh statement reads the rewritten bytes, and a same-length finite rewrite passes the type/length guards, so no query-time detection is promised for the second-connection case (the B1-accepted same-length-rewrite class). A same-connection write fails closed with `SQLITE_BUSY` through the change counter | pinned per class. On a quantized generation the rewrite is observed by the top-`R` rerank, which is canonical authority for every row the query can return |
 | `generation_codes` header or parameter chunk edited after publication | `SQLITE_CORRUPT` at query start: the 64-byte header is authenticated by `header_hash64` and every parameter chunk by `params_hash64`, and `header_version` must be `2` with a zero reserved `codes_hash64`; magic, version, reserved byte, geometry and population/dimension/metric mismatches all fail closed | header/parameter damage is always observed by a quantized query; the generation fails closed rather than silently losing navigation codes |
-| Structurally valid same-length rewrite of **code-slab bytes** after publication | **recall-only, like `entries.vector`**: a query verifies each slab's exact expected byte length, the SQL routes' `typeof(payload) = 'blob'`, cosine compensation finiteness, PQ `code < K` bounds and the one-seek trailing-slab absence, then scores navigation codes; changed bytes change only which candidates reach top-`R`, never a distance or rowid, because every returned row is reranked from canonical FP32 with the full canonical validation described above. Wrong length, non-blob storage on the SQL routes, a missing touched slab, a non-finite cosine compensation, an out-of-range PQ code or an undeclared trailing slab still fails closed with `SQLITE_CORRUPT` | same-length code-byte rewrites are explicitly not detectable (v2-tagless drops the per-slab tag); on `MemoizedBlob`/`BlobStreaming`/`SqlStreaming` a missing or short **untouched** slab is naturally unobserved until touched, and is caught on touch, on a later `InMemory` bulk load, or by the next build/validate. `quantization=none` stores no code rows and is unaffected |
+| Structurally valid same-length rewrite of **code-slab bytes** after publication | **recall-only, like `entries.vector`**: a query verifies each slab's exact expected byte length, the SQL routes' `typeof(payload) = 'blob'`, cosine compensation finiteness, PQ `code < K` bounds and the one-seek trailing-slab absence, then scores navigation codes; changed bytes change only which candidates reach top-`R`, never a distance or rowid, because every returned row is reranked from canonical FP32 with the full canonical validation described above. Wrong length, non-blob storage on the SQL routes, a missing touched slab, a non-finite cosine compensation, an out-of-range PQ code or an undeclared trailing slab still fails closed with `SQLITE_CORRUPT` | same-length code-byte rewrites are explicitly not detectable (v2-tagless drops the per-slab tag); on `MemoizedBlob`/`BlobStreaming`/`SqlStreaming` a missing or short **untouched** slab is naturally unobserved until touched, and is caught on touch, on a later `InMemory` bulk load, or by the next build/validate. `quantization=none` stores no code rows and is unaffected; a slab this connection already cached as a navigation hint is not re-read until that entry is invalidated, which the next two rows cover |
 | Optional `sqlite3_blob_*` internal read path | when the host exposes it, the extension opens `generation_codes.payload` **read-only** (`flags = 0`) and only for internal slab reads; `diskann_entries` is never opened this way, so canonical eligibility SQL is never bypassed. `sqlite3_blob_open` does not fire SQLite's `SQLITE_READ` authorizer callback | a pure optimization: a `SQLITE_OMIT_INCRBLOB` host, or a host that denies the open, routes to bounded SQL slab reads with identical rows and distance bits. A failed `reopen` invalidates and closes the handle; ordinary host errors (`SQLITE_INTERRUPT`, I/O, `SQLITE_NOMEM`, busy/locked/full/auth) propagate verbatim, and only an ambiguous `SQLITE_ABORT`/`SQLITE_ERROR` runs one bounded guarded probe to confirm a missing or malformed slab (`SQLITE_CORRUPT`). Pinned by Debug counters (`blob_opens == blob_closes`) and by forced-error and fallback queries |
+| Same-connection `sqlite3_blob_write` on a navigation byte this connection already cached (`generation_codes.payload` slab or published adjacency) | `sqlite3_blob_write` overwrites pages through the BLOB handle without changing `sqlite3_total_changes64`, `PRAGMA <schema>.data_version` or `PRAGMA <schema>.schema_version`, so a slab or adjacency list already held by the connection can keep serving the pre-edit hint until one of the invalidation triggers fires. The write must keep the same length, and a structurally valid adjacency rewrite is the recall-only class of the row above. Changed hint bytes change only which candidates reach top-`R`: every returned rowid, its liveness and its FP32 distance are re-read from canonical `entries` + `current` on the same query | residual unsupported class, matching Format 6's classification of same-length code/adjacency rewrites: no rowid, retired row or approximate distance becomes reachable, only navigation (recall) can differ. A fresh connection, or any trigger listed under [cross-query navigation cache](#cross-query-navigation-cache), drops the hint |
+| Same-connection `sqlite3_backup` into an already-open destination connection | the backup writes pages through the destination pager, so it moves none of `sqlite3_total_changes64`, `PRAGMA <schema>.data_version` or `PRAGMA <schema>.schema_version` either. An already-cached slab, adjacency list, header or quantizer parameter set can serve pre-backup navigation until invalidated; a backup that changes the schema, a rootpage or the stamp-visible shadow names is caught by `schema_version` and the shadow stamp on the next query, and a query that reads a slab the overwrite truncated fails its length/type guard with `SQLITE_CORRUPT` | same residual recall-only class. The destination connection's canonical rerank and projection still read whatever `entries`/`current` the query's snapshot holds, so it returns either validated canonical rows or an error - never an unvalidated row taken from a cached hint |
 
 These limitations are why the application-facing rule stays unchanged: write
 only through the virtual table. Direct shadow edits are not a supported API, and
@@ -856,8 +981,11 @@ The graph route admits two more operation-local shapes from the same allowance:
   admission for anything else - and the final loop performs ordinary charged
   identity reads instead; correctness and visit totals are unchanged either way.
 
-None of these shapes is a cross-query cache: all are cleared at operation end, and
-no vector payload or code buffer is retained between queries.
+The reader shapes and the retired set are cleared at operation end: no admitted
+reader, statement or BLOB handle survives the query that opened it, and no
+canonical vector payload is retained between queries. The only cross-query state is
+the [bounded navigation cache](#cross-query-navigation-cache) described below,
+which holds non-authoritative code and adjacency buffers.
 
 **The quantizer slice is admitted separately, after the readers.** The reader
 bound and policy above are unchanged; a quantized generation then uses its own
@@ -880,8 +1008,29 @@ lookup table) and the operation's code store:
 If even that does not fit, the generation **declines quantization and traverses
 exact canonical FP32**, so a tight query never fails merely because its navigation
 codes did not fit. The store choice follows only from size and budget; all four
-routes produce identical rows, order and distance bits. Every code structure is
-strictly operation-local and released before exact rerank reads a canonical row.
+routes produce identical rows, order and distance bits. Without the cross-query
+cache these stores are strictly operation-local: their buffers are released before
+exact rerank reads a canonical row.
+
+With the cache active the traversed slabs are served from it instead, and the four
+stores above remain the path whenever the cache is disabled, declined by a tight
+budget, or missing. The cache is the last claim on the same surplus:
+
+```text
+quantized:          nav_cap = post_reader_core - core_floor - query_fixed
+                    query_fixed = scorer lookup table + top-R buffer
+                                  + one streaming miss reader
+quantization=none:  nav_cap = post_reader_core - core_floor
+```
+
+`post_reader_core` is what remains of the core allowance after the owner
+reservation and the admitted readers. A cold cache is admitted only when the
+scorer's build peak and the cache's own base footprint plus at least one packed
+code slab fit that ceiling; otherwise the generation takes the operation-local
+stores above, or exact FP32, exactly as it did before. A warm entry is shrunk to
+the current ceiling before it is reused. Because the cache lives strictly inside
+this surplus, `cache_bytes` stays the same adapter/query workspace budget it was
+in Format 6 - still not an RSS cap, and still the only knob.
 
 The build has a separate, explicit `memory_budget_bytes` covering the owned
 snapshot copy, native provider storage (including the frozen dense buffer), graph
@@ -916,6 +1065,7 @@ the host asserts the identity
 ```
 total statement executions == setup reads + expansions + scored candidates
                             + decision reads + rerank reads + projection reads
+                            + cache-key probes
 ```
 
 for the route under test, where
@@ -923,7 +1073,13 @@ for the route under test, where
 * **setup reads** are the fixed non-traversal executions (metadata, generation,
   root node, retired count, root identity, root state, root decision, code header,
   trailing-slab probe, stamp capture, stamp verification; other routes and
-  scalar-only admissions keep their own counts);
+  scalar-only admissions keep their own counts). A warm navigation-cache hit skips
+  the root node read, so that route's setup reads count 8 instead of 9;
+* **cache-key probes** are the two `PRAGMA <schema>.data_version` and
+  `PRAGMA <schema>.schema_version` statements a cached navigation route runs once
+  to decide whether it may reuse the connection's cache. They are 0 on the uncached
+  path, on the exact routes, and whenever a tight budget leaves no post-reader
+  surplus, and they are not counted as setup reads;
 * **expansions** are adjacency reads, one per expanded node;
 * **scored candidates** are candidate scoring reads: a canonical `entries` point
   read per scored candidate on `quantization=none`, or a navigation-code read per
@@ -956,8 +1112,9 @@ quantized:          expansions + 2*scored + decision + rerank_reads
                     + (project_vector ? k : 0)
 ```
 
-where `scored` counts actual cache-miss scoring reads, `decision` is the number
-of post-processing decisions (`<= L` when the liveness hint is available), and
+where `scored` counts scored candidates - that owner-visit charge is unconditional,
+whether the bytes came from SQLite or from the navigation cache - `decision` is the
+number of post-processing decisions (`<= L` when the liveness hint is available), and
 `rerank_reads` is the number of exact rerank reads. Every visit is checked
 against `max_visits`, so a tight `max_visits` fixture still fails closed with
 `SQLITE_TOOBIG`. `MEMUSED` sampling is reprepare-gated: one sample at admission,
@@ -966,6 +1123,27 @@ unchurned query performs a single sample per admitted shape (the native fixture
 asserts `1 <= memused_samples <= 16`). On a completed query
 `prepares == finalizes` and `blob_opens == blob_closes` after the cursor closes,
 on success, on a deterministic forced-error query and on every fallback query.
+
+Phase 3 adds eight navigation-cache counters and one test hook, all Debug-only:
+`vectorlite_test_nav_cache_hits`, `..._misses`, `..._evictions`,
+`..._slab_hits`, `..._slab_misses`, `..._adj_hits`, `..._adj_misses` and
+`..._bytes`, plus `vectorlite_test_force_nav_cache_off()`, which drops this
+connection's live entry for one operation so a measurement takes the uncached
+Format 6 path. The eight counters reset with the other query counters, so a
+per-query delta starts at zero.
+
+The native host pins the warm and cold shapes with them. A cold query on a freshly
+published or freshly invalidated table records `nav_cache_misses == 1`, a
+non-zero `nav_cache_adj_misses` and a non-zero `nav_cache_bytes` - plus
+`nav_cache_slab_misses` and `code_slab_blob_reads` on a quantized generation -
+with `setup == 9` and balanced `prepares == finalizes` and
+`blob_opens == blob_closes`. Repeating the same query warm records
+`nav_cache_hits == 1`, adjacency hits equal to the expansions, slab hits with
+zero slab misses and zero code-slab reads, `node_expand == 0`,
+`blob_opens == 0`, `setup == 8`, and bit-identical rows. Running the same query under `force_nav_cache_off()` records
+one eviction, a zero byte gauge and no cache hits or misses while Format 6's bulk
+load, memoized BLOB and streaming paths run, which is how that coverage stays
+pinned. Release artifacts export none of these symbols.
 
 ### Performance tuning (SQLite PRAGMAs)
 
@@ -1090,14 +1268,66 @@ at 10,000 x 768 the `auto` build took 3.08 s, import 0.17 s, validate 0.11 s and
 publication under 1 ms; the 768D code payload adds about 3.8 MB of staged pages
 with no overflow pages (each slab is at most one page).
 
-These are single-host, warm-cache measurements, not a platform, cold-disk or
-beyond-RAM claim. The SQL surface, the supported-state eligibility rule (published
-generation plus current version), `max_visits` and `cache_bytes` remain
-unchanged. Query readers exist only for the duration of one operation; there is no
-cross-query vector or identity cache, so every query reads through SQLite and
-observes its own snapshot. When two faults coincide (for example corruption at a
-node whose visit would also exhaust `max_visits`), the reported error may differ
-from earlier versions. A failing query never returns rows, and on supported states
+### Measured query latency (Phase 3 navigation cache, experimental, one host)
+
+The Phase-3 campaign repeated that protocol on the same host - Apple M4,
+macOS arm64, Release build, file-backed WAL/`synchronous=FULL`, host-default
+`cache_size = -2000` and `mmap_size = 0` with no host PRAGMA added on either
+side, 100 seeded queries (seed 43), k=10, degree 32, build list 100,
+`quantization=auto`, five interleaved AB/BA pairs `A1 B1 B2 A2 ...`, median of
+per-run p50 - and compared the frozen Format-6 baseline (`76fd2494...`) with the
+Phase-3 candidate (`cb6e7e7e...`) in the same session. Warm-connection p50 in
+milliseconds, with the speedup against that baseline:
+
+| Cell | L=10 | L=50 | L=100 |
+|---|---:|---:|---:|
+| 3,000 x 128 | 0.167 (1.62x) | 0.228 (1.64x) | 0.285 (1.69x) |
+| 10,000 x 128 | 0.186 (2.32x) | 0.261 (2.15x) | 0.339 (2.10x) |
+| 10,000 x 768 | 0.243 (2.01x) | 0.332 (2.74x) | 0.427 (2.81x) |
+
+The baseline p50 was 0.272 / 0.374 / 0.482 ms at 3,000 x 128, 0.432 / 0.561 /
+0.712 ms at 10,000 x 128 and 0.487 / 0.911 / 1.201 ms at 10,000 x 768, and all
+nine cells met their pre-registered warm gates. p95 follows p50: 0.413 ms against
+0.953 ms at 10,000 x 128 L=100, and 0.561 ms against 1.752 ms at 10,000 x 768
+L=100.
+
+Recall@10 was identical to Format 6 on all nine cells (0.0000 delta), and
+`quantization=none` warm latency on the same five-pair AB/BA schedule stayed
+inside noise - 0.99x to 1.01x across all nine cells - so the exact-FP32 route did
+not regress.
+
+Parity was measured rather than assumed: across `auto|sq8|sq4|pq|none`,
+`l2|cosine`, all three datasets and L=10/50/100, **27,000 of 27,000** returned
+distances matched the baseline and the extension's exact canonical FP32 route bit
+for bit, with zero row mismatches and zero bit mismatches. Every AB/BA
+`quantization=auto` campaign configuration also re-ran the Format-6 checks, with
+670 of 670 passing.
+
+A fresh connection still pays for its first query - at about what Format 6 charged,
+or slightly less: over 25 interleaved fresh-connection samples per cell, query #1 at
+10,000 x 128 measured **0.711 vs 0.923 ms (1.30x)** at L=10 and **1.107 vs
+1.216 ms (1.10x)** at L=100, and at 10,000 x 768 **0.827 vs 0.819 ms (0.99x)**
+at L=10 and **1.529 vs 1.479 ms (0.97x)** at L=100 - inside the 5% non-regression
+bound, because the lazy warm-up no longer zero-fills the whole code region up
+front.
+
+These are single-host, warm-cache measurements on one Apple M4, not a platform,
+cold-disk or beyond-RAM claim, and not evidence of execution on any other CPU, OS
+or storage.
+
+The SQL surface, the supported-state eligibility rule (published generation plus
+current version), `max_visits` and `cache_bytes` remain unchanged. Query
+readers still exist only for the duration of one operation, and there is no
+cross-query **authoritative** vector or identity cache: metadata, the snapshot
+anchor, the mutation stamps, the retired set, and every returned row's canonical
+FP32 rerank and projection are read through SQLite on every query, so each query
+observes its own snapshot. The only state that outlives a query is the
+[bounded navigation cache](#cross-query-navigation-cache) - non-authoritative
+quantizer parameters, packed code slabs and 4-byte adjacency lists, held in owned
+Rust buffers per connection inside `cache_bytes`, and dropped or bypassed by the
+triggers listed there. When two faults coincide (for example corruption at a node
+whose visit would also exhaust `max_visits`), the reported error may differ from
+earlier versions. A failing query never returns rows, and on supported states
 stale or superseded versions are never returned; the shadow-edit cases that can
 return stale/retired rows are enumerated in
 [Payload authority and unsupported shadow edits](#payload-authority-and-unsupported-shadow-edits).
