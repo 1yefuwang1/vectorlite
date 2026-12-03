@@ -1395,6 +1395,107 @@ def _debug_hook(name):
         return False
 
 
+# Phase 3 (D7): the eight Debug-only navigation-cache counters plus the one-shot
+# bypass hook. Release artifacts export none of these symbols, so every reader
+# below returns None and the hook reports False exactly like _debug_counter and
+# _debug_hook above, and callers only assert when instrumentation is verified live.
+def _nav_cache_hits():
+    """Warm navigation-cache hits, or None on a Release artifact (D7)."""
+    return _debug_counter("vectorlite_test_nav_cache_hits")
+
+
+def _nav_cache_misses():
+    """Cold or uncached navigation-cache operations, or None on Release (D7)."""
+    return _debug_counter("vectorlite_test_nav_cache_misses")
+
+
+def _nav_cache_evictions():
+    """Dropped navigation-cache entries, or None on Release (D7)."""
+    return _debug_counter("vectorlite_test_nav_cache_evictions")
+
+
+def _nav_cache_slab_hits():
+    """Batch slab lookups answered from cached codes, or None on Release (D7)."""
+    return _debug_counter("vectorlite_test_nav_cache_slab_hits")
+
+
+def _nav_cache_slab_misses():
+    """Batch slab lookups that read storage, or None on Release (D7)."""
+    return _debug_counter("vectorlite_test_nav_cache_slab_misses")
+
+
+def _nav_cache_adj_hits():
+    """Expansions answered from cached adjacency, or None on Release (D7)."""
+    return _debug_counter("vectorlite_test_nav_cache_adj_hits")
+
+
+def _nav_cache_adj_misses():
+    """Expansions that executed one NodeExpand read, or None on Release (D7)."""
+    return _debug_counter("vectorlite_test_nav_cache_adj_misses")
+
+
+def _nav_cache_bytes():
+    """Retained bytes of the last committed/released entry, or None on Release (D7)."""
+    return _debug_counter("vectorlite_test_nav_cache_bytes")
+
+
+def _force_nav_cache_off():
+    """Arms the one-shot D7 navigation-cache bypass; False when unavailable.
+
+    The hook is consumed at the start of the next knn_search, which then runs
+    Format 6's operation-local path and evicts any stored entry. Release
+    artifacts export no symbol, so the call is a no-op and reports False.
+    """
+    return _debug_hook("vectorlite_test_force_nav_cache_off")
+
+
+def _nav_hook_available():
+    """True when this artifact exports the D7 one-shot bypass hook.
+
+    Release artifacts compile both the hook and every D7 counter out, so tests that
+    want to force Format 6's uncached path must first learn whether they can: when
+    this returns False the operation keeps the default (cached) route and the
+    expectations fall back to the either-outcome D3/D9 boundary.
+    """
+    library = _debug_library()
+    try:
+        getattr(library, "vectorlite_test_force_nav_cache_off")
+        return True
+    except (AttributeError, TypeError):
+        return False
+
+
+# The eight D7 counters by short name, in the order the C3 gate reports them.
+_NAV_CACHE_READERS = {
+    "hits": _nav_cache_hits,
+    "misses": _nav_cache_misses,
+    "evictions": _nav_cache_evictions,
+    "slab_hits": _nav_cache_slab_hits,
+    "slab_misses": _nav_cache_slab_misses,
+    "adj_hits": _nav_cache_adj_hits,
+    "adj_misses": _nav_cache_adj_misses,
+    "bytes": _nav_cache_bytes,
+}
+
+
+def _nav_cache_snapshot():
+    """{short counter name: value} for the eight D7 counters, or None on Release."""
+    snapshot = {name: reader() for name, reader in _NAV_CACHE_READERS.items()}
+    if any(value is None for value in snapshot.values()):
+        return None
+    return snapshot
+
+
+def _nav_cache_delta(before, after):
+    """Per-query counter movement; retained bytes are a gauge read as its value."""
+    if before is None or after is None:
+        return None
+    return {
+        name: (value if name == "bytes" else value - before[name])
+        for name, value in after.items()
+    }
+
+
 def _debug_reader_executions():
     """Retained-reader executions since process start, or None when unavailable."""
     library = _debug_library()
@@ -3796,10 +3897,28 @@ def _quantized_fixture(cache_bytes=None, quantization="sq8", rows=256, dim=128, 
     return db, candidate
 
 
-def _code_path_delta(db, *, k=10, l=40, dim=128, vector=None, force_blob_open_fail=False, project=False, filter_sql=""):
-    """Runs one measured query and returns its code-store/rerank counter deltas."""
+def _code_path_delta(
+    db,
+    *,
+    k=10,
+    l=40,
+    dim=128,
+    vector=None,
+    force_blob_open_fail=False,
+    force_nav_cache_off=False,
+    project=False,
+    filter_sql="",
+):
+    """Runs one measured query and returns its code-store/rerank counter deltas.
+
+    force_nav_cache_off arms the Phase-3 D7 one-shot bypass first, so the measured
+    operation runs Format 6's uncached code-store path even on an artifact whose
+    default route would be CodeStore::CachedLazy. It is a no-op on Release builds.
+    """
     if vector is None:
         vector = [0.5] * dim
+    if force_nav_cache_off:
+        _force_nav_cache_off()
     if force_blob_open_fail:
         _debug_hook("vectorlite_test_force_blob_open_fail")
     before = _debug_counters(*_CODE_PATH_COUNTERS)
@@ -3820,23 +3939,41 @@ def _code_path_delta(db, *, k=10, l=40, dim=128, vector=None, force_blob_open_fa
 
 
 def test_code_store_bulk_blob_sql_paths_cover_and_agree():
-    """C1/C3: all three code-access paths run and return byte-identical answers.
+    """C1/C3: all four code-access paths run and return byte-identical answers.
 
     (a) the default 64 MiB budget admits CodeStore::InMemory (bulk load + lazy
-    per-slab verification, code_bulk_loads > 0);
+    per-slab verification, code_bulk_loads > 0). Phase 3 makes CodeStore::CachedLazy
+    the default route, so the D7 force_nav_cache_off hook is armed for this one
+    measured query to keep pinning Format 6's uncached bulk store;
     (b) a calibrated tight budget admits CodeStore::BlobStreaming
     (code_slab_blob_reads > 0) without changing one answer bit;
     (c) the same tight budget with the Debug force_blob_open_fail hook armed
-    falls through to CodeStore::SqlStreaming (code_slab_sql_reads > 0).
+    falls through to CodeStore::SqlStreaming (code_slab_sql_reads > 0);
+    (d) the default route with the navigation cache admitted serves the same bits
+    cold and warm: the cold query never bulk-loads and reads its missed slabs
+    lazily, and the warm query performs zero code reads.
     Every path also honours the D10 rerank bound rerank_reads <= R = max(2*k, L),
-    and blob_opens == blob_closes after the cursor closes.
+    and blob_opens == blob_closes after the cursor closes. Release artifacts
+    export none of these counters, so only the answer bits are compared there.
     """
     bulk_db, _ = _quantized_fixture()
     try:
+        _force_nav_cache_off()
         bulk = _code_path_delta(bulk_db)
     finally:
         bulk_db.close()
     assert len(bulk["rows"]) == 10
+
+    # (d) Phase 3 default CachedLazy: cold admission then a warm hit on the same
+    # connection must return the same bits as the uncached bulk arm.
+    cached_db, _ = _quantized_fixture()
+    try:
+        cached_cold = _code_path_delta(cached_db)
+        cached_warm = _code_path_delta(cached_db)
+    finally:
+        cached_db.close()
+    assert len(cached_cold["rows"]) == 10
+    assert len(cached_warm["rows"]) == 10
 
     streamed = None
     stream_budget = None
@@ -3855,6 +3992,10 @@ def test_code_store_bulk_blob_sql_paths_cover_and_agree():
     if bulk["delta"] is None:
         # Release artifacts export no instrumentation; only the answers are checked.
         assert streamed is None or True
+        for arm in (cached_cold, cached_warm):
+            assert _rows_signature(arm["rows"], False) == _rows_signature(
+                bulk["rows"], False
+            )
         return
     assert bulk["delta"][0] > 0, bulk
     assert bulk["delta"][1] == 0 and bulk["delta"][2] == 0, bulk
@@ -3877,6 +4018,23 @@ def test_code_store_bulk_blob_sql_paths_cover_and_agree():
     assert sql["opens"] == 0 and sql["closes"] == 0, sql
     assert sql["delta"][3] <= max(2 * 10, 40), sql
     assert _rows_signature(sql["rows"], False) == _rows_signature(bulk["rows"], False)
+
+    # (d) Phase 3: the cached-lazy store never bulk-loads, reads its cold misses
+    # through the lazy miss reader, and serves the warm query with zero code reads.
+    assert cached_cold["delta"][0] == 0, cached_cold
+    assert cached_cold["delta"][1] > 0, cached_cold
+    assert cached_cold["delta"][2] == 0, cached_cold
+    assert cached_cold["delta"][3] <= max(2 * 10, 40), cached_cold
+    assert cached_cold["opens"] == cached_cold["closes"], cached_cold
+    assert cached_warm["delta"][:3] == (0, 0, 0), cached_warm
+    assert cached_warm["delta"][3] <= max(2 * 10, 40), cached_warm
+    assert cached_warm["opens"] == 0 and cached_warm["closes"] == 0, cached_warm
+    assert _rows_signature(cached_cold["rows"], False) == _rows_signature(
+        bulk["rows"], False
+    )
+    assert _rows_signature(cached_warm["rows"], False) == _rows_signature(
+        bulk["rows"], False
+    )
 
     # Projected shapes stay bit-identical across all three stores too.
     projected = []
@@ -4238,13 +4396,21 @@ def test_generation_codes_missing_entry_slab_is_corrupt_when_streaming():
 
 
 def test_generation_codes_missing_mid_slab_is_corrupt_when_bulk_loading():
-    """D3/D10: a mid-stream slab deleted under the bulk store fails closed.
+    """D3/D10: a mid-stream slab deleted under the uncached bulk store fails closed.
 
-    At the default budget the whole generation is bulk-loaded before the
+    Phase 3's default route is CodeStore::CachedLazy, so the D7
+    force_nav_cache_off hook is armed to keep pinning Format 6's uncached bulk
+    store: at the default budget the whole generation is bulk-loaded before the
     traversal starts, so the reader validates the declared slab population and
     every slab length up front: the missing row is a count mismatch regardless of
     which nodes the query would have visited. This keeps mid-stream coverage
-    without inheriting the coverage dependence of a lazy per-slab reader.
+    without inheriting the coverage dependence of a lazy per-slab reader (which
+    the sibling test below pins separately).
+
+    Release artifacts compile the bypass hook out. There this arm keeps the default
+    lazy route, so an unseen mid-stream deletion is recall-only and the assertion
+    set degrades to canonical float32 bits; the sibling test still pins the
+    touched-slab fail-closed contract on both artifact kinds.
     """
     db, _ = _quantized_fixture()
     try:
@@ -4257,8 +4423,69 @@ def test_generation_codes_missing_mid_slab_is_corrupt_when_bulk_loading():
         assert db.execute(
             f"SELECT count(*) FROM {CODES_SUFFIX} WHERE slab_key=?", (key,)
         ).fetchone() == (0,), "the mid-stream slab row must actually be gone"
+        armed = _force_nav_cache_off()
+        outcome, value = _capture(
+            lambda: query(db, vector=[0.5] * 128, k=10, l=40, project=False)
+        )
+        if armed:
+            # Format 6's uncached bulk store validates the declared slab population
+            # and every slab length up front, so a mid-stream deletion always fails
+            # closed regardless of which nodes the query would have visited.
+            assert outcome == "err", value
+            assert value.sqlite_errorcode & 255 == sqlite3.SQLITE_CORRUPT, value
+            assert "slab" in str(value).lower() or "missing" in str(value).lower(), value
+        elif outcome == "err":
+            assert value.sqlite_errorcode & 255 == sqlite3.SQLITE_CORRUPT, value
+            assert "slab" in str(value).lower() or "missing" in str(value).lower(), value
+        else:
+            # Release artifacts compile the D7 bypass hook out, so this arm keeps the
+            # default lazy route, which authenticates only the slabs it touches. An
+            # unseen mid-stream deletion is then recall-only: no rowid may be
+            # fabricated and every distance must still be canonical float32.
+            bits = _exact_bits_for_rowids(
+                256, 128, "l2", [row[0] for row in value], [0.5] * 128
+            )
+            for rowid, distance in value:
+                assert struct.pack("<f", distance) == bits[rowid], (rowid, distance)
+            # The touched-slab sibling below pins the fail-closed half on both kinds
+            # of artifact, so no coverage is lost on Release.
+    finally:
+        db.close()
+
+
+def test_generation_codes_missing_touched_slab_is_corrupt_when_cached_lazy():
+    """D6.2: a slab the cached-lazy traversal touches fails closed when missing.
+
+    The Phase-3 default route keeps the navigation cache and reads only the slabs
+    its traversal actually reaches, so a deletion is observable exactly when the
+    walk touches it. The victim is therefore the first code slab, which holds the
+    frozen medoid's first neighbours - the same layout property
+    test_generation_codes_missing_entry_slab_is_corrupt_when_streaming relies on -
+    rather than a mid-stream slab selected by index. The lazy miss reader must
+    surface the missing row as SQLITE_CORRUPT instead of returning unverified
+    bytes, and the failed operation must not commit its partial entry.
+    """
+    db, _ = _quantized_fixture()
+    try:
+        generation = _code_generation(db)
+        header = decode_code_header(_code_header(db))
+        assert header["code_slabs"] >= 3, header
+        entry_slab = header["param_chunks"] + 1
+        key = (generation << 32) | entry_slab
+        db.execute(f"DELETE FROM {CODES_SUFFIX} WHERE slab_key=?", (key,))
+        assert db.execute(
+            f"SELECT count(*) FROM {CODES_SUFFIX} WHERE slab_key=?", (key,)
+        ).fetchone() == (0,), "the touched slab row must actually be gone"
+        before = _nav_cache_snapshot()
         error = _assert_corrupt_query(db)
+        delta = _nav_cache_delta(before, _nav_cache_snapshot())
         assert "slab" in str(error).lower() or "missing" in str(error).lower(), error
+        if delta is not None:
+            # A cold cached-lazy operation admitted the entry and then surfaced the
+            # damage through its first slab miss; nothing unverified was kept.
+            assert delta["misses"] == 1, delta
+            assert delta["slab_misses"] > 0, delta
+            assert delta["bytes"] == 0, delta
     finally:
         db.close()
 
@@ -4409,27 +4636,55 @@ def test_generation_codes_altered_byte_text_substitution_is_corrupt(store):
         db.close()
 
 
-@pytest.mark.parametrize("store", _CODE_STORES)
-def test_generation_codes_same_byte_text_cast_fails_closed_or_streams_identical(store):
+# Phase 3: the same-byte CAST(payload AS TEXT) tamper meets every code store.
+# CachedLazy reads a cold slab miss through the incremental BLOB API exactly like
+# BlobStreaming, so both fall under the same documented D3/D9 boundary (identical
+# bits or fail-closed SQLITE_CORRUPT); the uncached InMemory bulk load and
+# SqlStreaming project the slab through SQL and must fail closed on
+# typeof(payload) = 'blob'. The force_nav_cache_off arm keeps Format 6's uncached
+# InMemory store covered now that the default route caches navigation state.
+# The sql-streaming arm arms force_blob_open_fail instead, which forces the bounded
+# SQL slab reader; on a Debug artifact that reader always checks
+# typeof(payload) = 'blob', so the arm runs the strict SQLITE_CORRUPT branch there
+# (the hook is compiled out on Release, where the boundary branch applies).
+_TEXT_CAST_ARMS = (
+    # label, store fixture, force_blob_open_fail, force_nav_cache_off, blob_api
+    ("cached-lazy", "in-memory", False, False, True),
+    ("in-memory-uncached", "in-memory", False, True, False),
+    ("streaming", "streaming", False, False, True),
+    ("sql-streaming", "sql-streaming", True, False, False),
+)
+
+
+@pytest.mark.parametrize("label,store,hook,uncached,blob_api", _TEXT_CAST_ARMS)
+def test_generation_codes_same_byte_text_cast_fails_closed_or_streams_identical(
+    label, store, hook, uncached, blob_api
+):
     """D3/D9: same-byte CAST(payload AS TEXT) is detected where it is observable.
 
     CAST(blob AS TEXT) preserves the underlying bytes, so no code bit and no
-    returned distance can change. InMemory and SqlStreaming read the slab through
-    a SQL projection whose typeof(payload) = 'blob' check fails closed with
-    SQLITE_CORRUPT; BlobStreaming reads the identical bytes through SQLite's
-    incremental BLOB API and is documented as unable to detect the cast, in which
-    case the answer must stay bit-identical to the untampered query.
+    returned distance can change. A reader that projects the slab through SQL (the
+    uncached InMemory bulk load, SqlStreaming) fails closed with SQLITE_CORRUPT on
+    its typeof(payload) = 'blob' check. A reader that opens the value through
+    SQLite's incremental BLOB API (BlobStreaming and, since Phase 3, CachedLazy's
+    lazy miss reader) reads the identical bytes and is documented as unable to
+    detect the cast, in which case the answer must stay bit-identical to the
+    untampered query. Wrong rows are never accepted on any arm.
     """
+    # A Release artifact compiles the D7 bypass hook out, so an "uncached" arm can
+    # only be forced when the symbol exists. Otherwise it keeps the default cached
+    # route and falls under the same blob-API boundary as the streaming arms.
+    forced_uncached = uncached and _nav_hook_available()
     reference_db, _candidate, reference_hook = _store_fixture(store)
     try:
         reference = _rows_signature(
             _code_path_delta(
-                reference_db, project=True, force_blob_open_fail=reference_hook
+                reference_db,
+                project=True,
+                force_blob_open_fail=reference_hook,
+                force_nav_cache_off=forced_uncached,
             )["rows"],
             True,
-        )
-        store_probe = _code_path_delta(
-            reference_db, force_blob_open_fail=reference_hook
         )
     finally:
         reference_db.close()
@@ -4439,10 +4694,6 @@ def test_generation_codes_same_byte_text_cast_fails_closed_or_streams_identical(
         generation = _code_generation(db)
         header = decode_code_header(_code_header(db))
         target = header["param_chunks"] + 1
-        original = db.execute(
-            f"SELECT payload FROM {CODES_SUFFIX} WHERE slab_key=?",
-            ((generation << 32) | target,),
-        ).fetchone()[0]
         db.execute(
             f"UPDATE {CODES_SUFFIX} SET payload=CAST(payload AS TEXT) WHERE slab_key=?",
             ((generation << 32) | target,),
@@ -4454,34 +4705,29 @@ def test_generation_codes_same_byte_text_cast_fails_closed_or_streams_identical(
         assert stored[0] == "text", stored
         if hook:
             _debug_hook("vectorlite_test_force_blob_open_fail")
+        if forced_uncached:
+            _force_nav_cache_off()
         outcome, value = _capture(
             lambda: query(db, vector=[0.5] * 128, k=10, l=40, project=True)
         )
-        blob_streaming = (
-            store_probe["delta"] is not None
-            and store_probe["delta"][1] > 0
-            and not hook
-        )
-        if blob_streaming:
+        if blob_api or not _nav_hook_available():
             # Documented D3/D9 boundary: SQLite's incremental BLOB API reads the
             # identical underlying bytes, so no code bit and no distance can
-            # change. A fail-closed CORRUPT would also be acceptable.
+            # change. A fail-closed CORRUPT is equally acceptable. A Release
+            # artifact exports no hook, so no SQL-projection arm can be forced and
+            # the boundary branch is the whole contract.
             if outcome == "err":
                 assert value.sqlite_errorcode & 255 == sqlite3.SQLITE_CORRUPT, value
             else:
                 assert _rows_signature(value, True) == reference
-        elif store_probe["delta"] is not None:
-            # InMemory and SqlStreaming read the slab through a SQL projection
-            # whose typeof(payload) = 'blob' check fails closed.
-            assert outcome == "err", (store, value)
+        else:
+            # A Debug artifact that forces the SQL projection - the uncached
+            # InMemory bulk load (force_nav_cache_off) and SqlStreaming
+            # (force_blob_open_fail) - fails closed on its
+            # typeof(payload) = 'blob' check, so the strict verdict applies on
+            # both the uncached and the sql-streaming arm.
+            assert outcome == "err", (label, value)
             assert value.sqlite_errorcode & 255 == sqlite3.SQLITE_CORRUPT, value
-        elif store != "streaming":
-            # Release builds export no counters: the SQL paths must still fail
-            # closed, and BlobStreaming may serve the unchanged answer.
-            if outcome == "err":
-                assert value.sqlite_errorcode & 255 == sqlite3.SQLITE_CORRUPT, value
-            else:
-                assert _rows_signature(value, True) == reference
     finally:
         db.close()
 
@@ -4547,6 +4793,13 @@ def test_memoized_code_reader_falls_through_to_streaming_when_it_does_not_fit():
     zero-code-read signature this test pins. Under the Debug
     `force_blob_open_fail` hook the same operation must reach the bounded SQL slab
     reader, and every route must return the canonical 0-ULP rows and distances.
+
+    Phase 3 makes CodeStore::CachedLazy the default route, so both Format-6
+    fallthrough probes arm the D7 force_nav_cache_off hook (a no-op on Release).
+    The same band is then re-measured with the default cached route: the cold
+    query admits the navigation cache, reads its missed slabs lazily instead of
+    bulk-loading, the warm query reads no codes at all, and both serve the same
+    canonical distance bits as the uncached arms.
     """
     probe = None
     sql_probe = None
@@ -4565,7 +4818,12 @@ def test_memoized_code_reader_falls_through_to_streaming_when_it_does_not_fit():
         try:
             header = decode_code_header(_code_header(db))
             streamed = _code_path_delta(
-                db, k=10, l=40, dim=_SQ4_STREAM_DIM, vector=_SQ4_STREAM_QUERY
+                db,
+                k=10,
+                l=40,
+                dim=_SQ4_STREAM_DIM,
+                vector=_SQ4_STREAM_QUERY,
+                force_nav_cache_off=True,
             )
             forced = _code_path_delta(
                 db,
@@ -4574,6 +4832,7 @@ def test_memoized_code_reader_falls_through_to_streaming_when_it_does_not_fit():
                 dim=_SQ4_STREAM_DIM,
                 vector=_SQ4_STREAM_QUERY,
                 force_blob_open_fail=True,
+                force_nav_cache_off=True,
             )
         finally:
             db.close()
@@ -4622,13 +4881,52 @@ def test_memoized_code_reader_falls_through_to_streaming_when_it_does_not_fit():
     assert sql_probe["delta"][3] > 0, sql_probe
     assert sql_probe["opens"] == 0 and sql_probe["closes"] == 0, sql_probe
 
+    # Phase 3: the default cached route admits in the same band and stays exact.
+    cached_db, _cached_candidate = _quantized_fixture(
+        budget,
+        quantization="sq4",
+        rows=_SQ4_STREAM_ROWS,
+        dim=_SQ4_STREAM_DIM,
+        options=_SQ4_STREAM_OPTIONS,
+    )
+    try:
+        cached_cold = _code_path_delta(
+            cached_db, k=10, l=40, dim=_SQ4_STREAM_DIM, vector=_SQ4_STREAM_QUERY
+        )
+        cached_warm = _code_path_delta(
+            cached_db, k=10, l=40, dim=_SQ4_STREAM_DIM, vector=_SQ4_STREAM_QUERY
+        )
+    finally:
+        cached_db.close()
+    assert _rows_signature(cached_cold["rows"], False) == _rows_signature(
+        probe["rows"], False
+    )
+    assert _rows_signature(cached_warm["rows"], False) == _rows_signature(
+        probe["rows"], False
+    )
+    for rowid, distance in cached_cold["rows"]:
+        assert struct.pack("<f", distance) == canonical[rowid], (rowid, distance)
+    for rowid, distance in cached_warm["rows"]:
+        assert struct.pack("<f", distance) == canonical[rowid], (rowid, distance)
+    if cached_cold["delta"] is not None:
+        # CachedLazy never bulk-loads: the cold query reads its missed slabs lazily
+        # and the warm query performs zero code reads.
+        assert cached_cold["delta"][0] == 0, cached_cold
+        assert cached_cold["delta"][1] > 0, cached_cold
+        assert cached_cold["delta"][3] > 0, cached_cold
+        assert cached_cold["opens"] == cached_cold["closes"], cached_cold
+        assert cached_warm["delta"][:3] == (0, 0, 0), cached_warm
+        assert cached_warm["delta"][3] > 0, cached_warm
+        assert cached_warm["opens"] == 0 and cached_warm["closes"] == 0, cached_warm
+
 
 def test_blob_streaming_reopen_interrupt_propagates_not_corrupt():
     """D9: a host interrupt during a streaming query keeps SQLITE_INTERRUPT.
 
     A progress handler is armed only once the incremental-BLOB slab reader has
     already served several slabs, so the statement is interrupted while
-    CodeStore::BlobStreaming is live. The adapter must preserve ordinary host
+    CodeStore::BlobStreaming is live (the D7 bypass is armed so Phase 3's cached
+    route cannot answer instead; it is a no-op on Release artifacts). The adapter must preserve ordinary host
     errors verbatim: the statement raises SQLITE_INTERRUPT ("interrupted") and is
     never misclassified as SQLITE_CORRUPT by the bounded diagnostic probe, which
     runs only for the ambiguous SQLITE_ABORT/SQLITE_ERROR reopen statuses.
@@ -4659,6 +4957,10 @@ def test_blob_streaming_reopen_interrupt_propagates_not_corrupt():
 
         served = []
         error = None
+        # Phase 3: the calibrated budget already declines the navigation cache, but
+        # arming the D7 bypass keeps this arm on Format 6's BlobStreaming reader even
+        # if a future calibration admits a cache. No-op on Release artifacts.
+        _force_nav_cache_off()
         db.set_progress_handler(handler, 1)
         try:
             try:
@@ -5162,7 +5464,7 @@ def test_reduced_k_pq_wide_dim_geometry_and_admission_bracketing():
     query_vector = [0.5] * dim
     base_options = "degree=4,build_list_size=8,search_list_size=4,max_visits=65536"
 
-    def run(budget):
+    def run(budget, nav_off=False):
         db = open_db()
         try:
             options = base_options
@@ -5172,7 +5474,14 @@ def test_reduced_k_pq_wide_dim_geometry_and_admission_bracketing():
                 db, rows=rows, dim=dim, quantization="pq", vectors=vectors, options=options
             )
             header = decode_code_header(_code_rows(db)[0][1])
-            probe = _code_path_delta(db, k=1, l=1, dim=dim, vector=query_vector)
+            probe = _code_path_delta(
+                db,
+                k=1,
+                l=1,
+                dim=dim,
+                vector=query_vector,
+                force_nav_cache_off=nav_off,
+            )
             return candidate, header, probe
         finally:
             db.close()
@@ -5199,6 +5508,14 @@ def test_reduced_k_pq_wide_dim_geometry_and_admission_bracketing():
     if dominant[2]["delta"] is not None:
         assert sum(dominant[2]["delta"][:3]) > 0, dominant[2]
         assert dominant[2]["delta"][3] > 0, dominant[2]
+
+    # Phase 3: the same dominant budget with the navigation cache bypassed keeps
+    # Format 6's uncached bracketing covered and serves identical canonical bits.
+    uncached = run(1 << 26, nav_off=True)
+    assert _rows_signature(uncached[2]["rows"], False) == reference
+    if uncached[2]["delta"] is not None:
+        assert sum(uncached[2]["delta"][:3]) > 0, uncached[2]
+        assert uncached[2]["delta"][3] > 0, uncached[2]
 
     if probe["delta"] is None:
         # Release artifacts export no instrumentation: the answers must still be
@@ -5661,6 +5978,25 @@ def test_synthesized_sq8_artifact_matches_the_rust_layout_and_authenticates(metr
         )
         error = _assert_corrupt_query(db, dim=dim, k=8, l=40, vector=[0.25] * dim)
         assert "slab" in str(error).lower() or "checksum" in str(error).lower(), error
+        # Phase 3: the same tamper must also fail closed through the uncached
+        # Format 6 bulk store, and the restored artifact must be accepted by both
+        # the default cached-lazy route and that uncached route.
+        synthesize_sq8_codes(db, CODES_SUFFIX, generation, vectors, metric)
+        _force_nav_cache_off()
+        assert _rows_signature(
+            query(db, vector=[0.25] * dim, k=8, l=40, project=True), True
+        ) == baseline_signature
+        db.execute(
+            f"DELETE FROM {CODES_SUFFIX} WHERE slab_key=?",
+            ((generation << 32) | removed,),
+        )
+        _force_nav_cache_off()
+        uncached_error = _assert_corrupt_query(
+            db, dim=dim, k=8, l=40, vector=[0.25] * dim
+        )
+        assert "slab" in str(uncached_error).lower() or "checksum" in str(
+            uncached_error
+        ).lower(), uncached_error
         # Restore the exact artifact and rewrite one code byte in place. Under the
         # v2-tagless layout a same-length, structurally valid L2 code rewrite is a
         # documented recall-only edit: it may change the visited candidate set but
@@ -5684,5 +6020,1084 @@ def test_synthesized_sq8_artifact_matches_the_rust_layout_and_authenticates(metr
         )
         for rowid, _payload, distance in served:
             assert struct.pack("<f", distance) == bits[rowid], (rowid, distance)
+    finally:
+        db.close()
+
+# ---------------------------------------------------------------------------
+# Phase 3: bounded, non-authoritative cross-query navigation cache (T5)
+#
+# Every test below drives the public SQL surface only. Debug counters and hooks
+# are D7 instrumentation: Release artifacts export none of them, so every counter
+# assertion is guarded by a None check while the row/bit parity assertions - the
+# user-visible contract - run on both artifact kinds.
+# ---------------------------------------------------------------------------
+
+_PHASE3_DIM = 16
+_PHASE3_VECTOR = [0.25] * _PHASE3_DIM
+# (mode, rows, dim): pq needs a population large enough to train real centers. At
+# 64x16 the shared resolver keeps SQ8 (its documented auto-downgrade), so the pq
+# arm publishes 300 rows, where effective_kind is 2.
+_PHASE3_MODES = (
+    ("auto", 64, 16),
+    ("sq8", 64, 16),
+    ("sq4", 64, 16),
+    ("pq", 300, 16),
+    ("none", 64, 16),
+)
+# A fixture whose core workspace floor is ~460 KiB, so a few-hundred-KiB
+# cache_bytes budget still leaves a real post-reader surplus for the cache.
+_PHASE3_TIGHT_OPTIONS = "degree=2,build_list_size=8,search_list_size=8,max_visits=2048"
+
+
+def _phase3_db(quantization="sq8", *, rows=64, dim=_PHASE3_DIM, metric="l2", options=None):
+    """One published fixture for the Phase-3 navigation-cache tests."""
+    db = open_db()
+    try:
+        candidate = _publish_fixture(
+            db,
+            rows=rows,
+            dim=dim,
+            metric=metric,
+            quantization=quantization,
+            options=options or _STREAM_OPTIONS,
+        )
+    except BaseException:
+        db.close()
+        raise
+    return db, candidate
+
+
+def _phase3_signature(db, *, vector=None, k=10, l=40, project=False, schema="main"):
+    """Rowids, order, projection bytes and float32 distance bits of one query."""
+    return _rows_signature(
+        query(
+            db,
+            vector=list(_PHASE3_VECTOR if vector is None else vector),
+            k=k,
+            l=l,
+            project=project,
+            schema=schema,
+        ),
+        project,
+    )
+
+
+def _phase3_query(db, *, vector=None, k=10, l=40, project=False, schema="main"):
+    """One query plus its D7 navigation-cache counter movement (None on Release)."""
+    before = _nav_cache_snapshot()
+    rows = query(
+        db,
+        vector=list(_PHASE3_VECTOR if vector is None else vector),
+        k=k,
+        l=l,
+        project=project,
+        schema=schema,
+    )
+    return rows, _nav_cache_delta(before, _nav_cache_snapshot())
+
+
+def _phase3_warm(db, **kwargs):
+    """Runs one cold and one warm query, returning the stable signature."""
+    _phase3_signature(db, **kwargs)
+    return _phase3_signature(db, **kwargs)
+
+
+def _assert_phase3_canonical_bits(rows, population, dim, metric, vector, project):
+    """Every served distance is the 0-ULP canonical float32 distance of its rowid."""
+    width = 3 if project else 2
+    for row in rows:
+        assert len(row) == width, row
+    bits = _exact_bits_for_rowids(
+        population, dim, metric, [row[0] for row in rows], list(vector)
+    )
+    for row in rows:
+        assert struct.pack("<f", row[-1]) == bits[row[0]], (row, bits[row[0]])
+
+
+@pytest.mark.parametrize("metric", ["l2", "cosine"])
+@pytest.mark.parametrize("mode,rows,dim", _PHASE3_MODES)
+def test_nav_cache_warm_zero_ulp_parity_across_modes_and_metrics(mode, rows, dim, metric):
+    """C1/T5.1: warm == cold == uncached, with canonical 0-ULP FP32 distances.
+
+    For every supported quantization spelling in both metrics, the second (warm)
+    query on one connection returns exactly the first (cold) query's rowids,
+    order, projection bytes and distance bits, and so does the same query with
+    force_nav_cache_off() armed (the hook is a no-op on Release artifacts, where
+    the remaining contract is warm-vs-cold parity). Every served distance must
+    equal the exact-FP32 oracle's float32 bits, including the quantized modes,
+    whose rerank is authoritative over the canonical vectors.
+
+    Debug artifacts must additionally show one cold miss that admitted an entry
+    (nav_cache_bytes > 0), warm hits with no slab/adjacency misses, and one warm
+    query that performs zero NodeExpand executions, zero BLOB opens, zero code
+    bulk loads and zero slab reads, plus an uncached arm that evicts the entry and
+    reads codes through Format 6.
+    """
+    db, candidate = _phase3_db(mode, rows=rows, dim=dim, metric=metric)
+    try:
+        vector = [0.25] * dim
+        cold, cold_delta = _phase3_query(db, vector=vector, project=True)
+        warm, warm_delta = _phase3_query(db, vector=vector, project=True)
+        assert len(cold) == min(10, rows), cold
+        signature = _rows_signature(cold, True)
+        assert _rows_signature(warm, True) == signature
+        assert [row[0] for row in cold] == [row[0] for row in warm]
+        _assert_phase3_canonical_bits(cold, rows, dim, metric, vector, True)
+        _assert_phase3_canonical_bits(warm, rows, dim, metric, vector, True)
+
+        # A third warm query must execute no SQLite navigation reads at all. It has
+        # to run before the bypass arm below, which evicts the stored entry.
+        nav_io = (
+            "vectorlite_test_node_expand_executions",
+            "vectorlite_test_blob_opens",
+            "vectorlite_test_code_bulk_loads",
+            "vectorlite_test_code_slab_blob_reads",
+            "vectorlite_test_code_slab_sql_reads",
+        )
+        before = _debug_counters(*nav_io)
+        third, third_delta = _phase3_query(db, vector=vector, project=True)
+        after = _debug_counters(*nav_io)
+        assert _rows_signature(third, True) == signature
+        if before[0] is not None:
+            for index, name in enumerate(
+                ("node_expand", "blob_opens", "code_bulk_loads", "slab_blob", "slab_sql")
+            ):
+                assert after[index] - before[index] == 0, (mode, metric, name)
+        if cold_delta is not None:
+            quantized = candidate["effective_quantizer"] != 0
+            assert cold_delta["hits"] == 0 and cold_delta["misses"] == 1, cold_delta
+            assert cold_delta["bytes"] > 0, cold_delta
+            assert warm_delta["hits"] == 1 and warm_delta["misses"] == 0, warm_delta
+            assert warm_delta["slab_misses"] == 0, warm_delta
+            assert warm_delta["adj_misses"] == 0, warm_delta
+            assert warm_delta["adj_hits"] > 0, warm_delta
+            if quantized:
+                assert warm_delta["slab_hits"] > 0, warm_delta
+            else:
+                assert warm_delta["slab_hits"] == 0, warm_delta
+            if third_delta is not None:
+                assert third_delta["hits"] == 1 and third_delta["misses"] == 0, third_delta
+
+        # The one-shot bypass must evict the entry and read through Format 6. On a
+        # Release artifact the hook is absent, so the parity above is the contract.
+        uncached_armed = _force_nav_cache_off()
+        uncached, uncached_delta = _phase3_query(db, vector=vector, project=True)
+        assert _rows_signature(uncached, True) == signature
+        _assert_phase3_canonical_bits(uncached, rows, dim, metric, vector, True)
+        if uncached_armed and uncached_delta is not None:
+            assert uncached_delta["hits"] == 0, uncached_delta
+            assert uncached_delta["bytes"] == 0, uncached_delta
+    finally:
+        db.close()
+
+
+def _exact_route_rows(db, rowid=1, *, k=10, l=40):
+    """One exact_route query: `WHERE rowid = ? AND knn_search(...)`.
+
+    A rowid equality reaches the virtual table as `SearchFilter::Equals`, so
+    `knn()` takes the exact route and never probes or commits a navigation entry.
+    """
+    return db.execute(
+        "SELECT rowid,embedding,distance FROM v WHERE rowid=? AND "
+        "knn_search(embedding,knn_param(?,?,?))",
+        (rowid, blob(_PHASE3_VECTOR), k, json.dumps({"search_list_size": l})),
+    ).fetchall()
+
+
+# Blocker-1 regression fixture: a churned generation published at a budget whose
+# head leaves room for the retired set and a resident navigation entry at L=8,
+# while the larger L=47 core floor leaves that retired set unadmittable, so the
+# query keeps HEAD's three-table fallback. L stays below the eligible population
+# (48) and the count stays below it too, so the query keeps the graph route
+# instead of the exact route - which is what makes graph.fallback reachable.
+_NAV_FALLBACK_ROWS = 64
+_NAV_FALLBACK_RETIRED = 16
+_NAV_FALLBACK_CACHE_BYTES = 780_000
+_NAV_FALLBACK_WARM_L = 8
+_NAV_FALLBACK_FALLBACK_L = 47
+
+
+def _nav_fallback_db():
+    """Churned fixture whose retired set fits at L=8 and not at L=47."""
+    db = open_db()
+    try:
+        create(
+            db,
+            dim=2,
+            options=(
+                "degree=4,build_list_size=4,search_list_size=4,max_visits=4096"
+                f",cache_bytes={_NAV_FALLBACK_CACHE_BYTES}"
+            ),
+        )
+        for i in range(_NAV_FALLBACK_ROWS):
+            insert(db, i, [i, 0])
+        inject_csr(
+            db,
+            adjacency=[[(i + 1) % _NAV_FALLBACK_ROWS] for i in range(_NAV_FALLBACK_ROWS)]
+            + [[0]],
+        )
+        for rowid in range(_NAV_FALLBACK_ROWS - _NAV_FALLBACK_RETIRED, _NAV_FALLBACK_ROWS):
+            db.execute("DELETE FROM v WHERE rowid=?", (rowid,))
+        return db
+    except BaseException:
+        db.close()
+        raise
+
+
+def _nav_fallback_query(db, effective_l):
+    """One graph-route query at this effective list plus its D7 counter delta."""
+    before = _nav_cache_snapshot()
+    rows = query(db, vector=[3.0, 0.0], k=10, l=effective_l, project=False)
+    return rows, _nav_cache_delta(before, _nav_cache_snapshot())
+
+
+def test_nav_cache_exact_and_fallback_routes_evict():
+    """C3.6/D7: a route that never probes the entry still drops it.
+
+    (a) `exact_route` never takes the cache lease, so the warm entry the previous
+    graph query committed must be dropped by the exact query itself: the byte
+    gauge falls to zero, exactly one eviction is recorded with no hit or miss, and
+    the next graph query is a cold miss that re-admits an entry.
+    (b) Arming the one-shot force_nav_cache_off() hook before that same exact_route
+    query evicts the retained entry at operation start, so "off" holds even on a
+    route that would otherwise never have probed the cache.
+    (c) A churned generation whose retired set no longer fits the reader allowance
+    takes `graph.fallback`, which also never leases the cache: the resident entry
+    is dropped before the three-table fallback executes.
+
+    Debug counters are asserted only where this artifact exports them; the rows
+    contract runs on both artifact kinds.
+    """
+    # (a) exact_route after a warm graph query.
+    db, _candidate = _phase3_db()
+    try:
+        baseline = _phase3_warm(db)
+        before = _nav_cache_snapshot()
+        if before is not None:
+            assert before["bytes"] > 0, before
+        exact = _exact_route_rows(db)
+        delta = _nav_cache_delta(before, _nav_cache_snapshot())
+        assert [row[0] for row in exact] == [1], exact
+        if delta is not None:
+            assert delta["bytes"] == 0, delta
+            assert delta["evictions"] >= 1, delta
+            assert delta["hits"] == 0 and delta["misses"] == 0, delta
+            rows, after = _phase3_query(db)
+            assert after["hits"] == 0 and after["misses"] == 1, after
+            assert after["bytes"] > 0, after
+        else:
+            rows, _ = _phase3_query(db)
+        assert _rows_signature(rows, False) == baseline
+    finally:
+        db.close()
+
+    # (b) the one-shot bypass armed before that same exact_route query.
+    db, _candidate = _phase3_db()
+    try:
+        baseline = _phase3_warm(db)
+        armed = _force_nav_cache_off()
+        before = _nav_cache_snapshot()
+        exact = _exact_route_rows(db)
+        delta = _nav_cache_delta(before, _nav_cache_snapshot())
+        assert [row[0] for row in exact] == [1], exact
+        if armed and delta is not None:
+            assert delta["bytes"] == 0, delta
+            assert delta["evictions"] >= 1, delta
+            assert delta["hits"] == 0 and delta["misses"] == 0, delta
+            rows, after = _phase3_query(db)
+            assert after["hits"] == 0 and after["misses"] == 1, after
+            assert after["bytes"] > 0, after
+        else:
+            rows, _ = _phase3_query(db)
+        assert _rows_signature(rows, False) == baseline
+    finally:
+        db.close()
+
+    # (c) graph.fallback after a warm entry, forced by the larger core floor.
+    db = _nav_fallback_db()
+    try:
+        # One cold admission, then the warm hit that leaves an entry resident.
+        _nav_fallback_query(db, _NAV_FALLBACK_WARM_L)
+        warm_rows, warm_delta = _nav_fallback_query(db, _NAV_FALLBACK_WARM_L)
+        assert len(warm_rows) == 10, warm_rows
+        if warm_delta is not None:
+            assert warm_delta["hits"] == 1, warm_delta
+            assert warm_delta["bytes"] > 0, warm_delta
+        fallbacks_before = _debug_counter("vectorlite_test_retired_fallbacks")
+        before = _nav_cache_snapshot()
+        rows, delta = _nav_fallback_query(db, _NAV_FALLBACK_FALLBACK_L)
+        fallbacks_after = _debug_counter("vectorlite_test_retired_fallbacks")
+        assert len(rows) == 10, rows
+        if fallbacks_before is not None and fallbacks_after is not None:
+            assert fallbacks_after - fallbacks_before == 1, (
+                fallbacks_before,
+                fallbacks_after,
+            )
+        if delta is not None:
+            assert delta["bytes"] == 0, delta
+            assert delta["evictions"] >= 1, delta
+            assert delta["hits"] == 0 and delta["misses"] == 0, delta
+            _, after = _nav_fallback_query(db, _NAV_FALLBACK_WARM_L)
+            assert after["hits"] == 0 and after["misses"] == 1, after
+            assert after["bytes"] > 0, after
+    finally:
+        db.close()
+
+
+def test_nav_cache_uncommitted_transaction_never_poisons():
+    """C1.2/T5.2: BEGIN/SAVEPOINT writes bypass and never commit navigation state.
+
+    Case A (BEGIN): after a warm cache, a shadow DELETE of the entry code slab
+    inside an uncommitted write transaction makes the query fail closed with
+    SQLITE_CORRUPT. A warm hit would have served the cached slabs and succeeded,
+    so the failure proves the entry was bypassed and evicted. ROLLBACK then
+    restores clean data: the next query returns exactly the pre-transaction rows
+    and re-admits an entry.
+
+    Case A2 repeats the same contract with a shadow UPDATE of the frozen root's
+    adjacency (CHECK constraints bypassed, so only the reader can catch it), which
+    is the UPDATE shape D2.5 enumerates for graph_nodes.
+
+    Case B (SAVEPOINT): every code slab is rewritten in place with a structurally
+    valid same-length XOR, so the in-savepoint query succeeds while reading the
+    uncommitted shadow state and serves a changed candidate order and set with
+    canonical FP32 rerank distances. It is a cold bypass (hits == 0, misses == 0,
+    bytes == 0, one eviction), so nothing is cached from a write transaction.
+    ROLLBACK TO sp + RELEASE sp restores the exact baseline rows, the next query
+    is a cold miss that re-admits the entry, and a further query is a warm hit
+    again - behaviourally, so this arm proves non-poisoning on Release artifacts
+    as well as through the Debug counters.
+
+    LIMITATION, recorded rather than hidden: a *failing* vtab statement inside a
+    SAVEPOINT cannot be released - SQLite returns SQLITE_CORRUPT from RELEASE sp
+    after a knn_search returned SQLITE_CORRUPT inside that savepoint. This is
+    pre-existing: the identical sequence reproduces on the frozen Format-6
+    baseline artifact. The fail-closed observable is therefore pinned by the BEGIN
+    arms above, where a full ROLLBACK is available.
+    """
+    # Case A: BEGIN -> shadow DELETE -> CORRUPT -> ROLLBACK -> clean rows.
+    db, _candidate = _phase3_db()
+    try:
+        baseline = _phase3_warm(db)
+        generation = _code_generation(db)
+        header = decode_code_header(_code_header(db))
+        first_code = header["param_chunks"] + 1
+        db.execute("BEGIN")
+        db.execute(
+            f"DELETE FROM {CODES_SUFFIX} WHERE slab_key=?",
+            ((generation << 32) | first_code,),
+        )
+        before = _nav_cache_snapshot()
+        outcome, value = _capture(lambda: _phase3_signature(db))
+        in_transaction = _nav_cache_delta(before, _nav_cache_snapshot())
+        assert outcome == "err", value
+        assert value.sqlite_errorcode & 255 == sqlite3.SQLITE_CORRUPT, value
+        db.execute("ROLLBACK")
+        restored, after_rollback = _phase3_query(db)
+        assert _rows_signature(restored, False) == baseline
+        if in_transaction is not None:
+            # Bypassed with one eviction and nothing committed by the write txn.
+            assert in_transaction["hits"] == 0, in_transaction
+            assert in_transaction["misses"] == 0, in_transaction
+            assert in_transaction["evictions"] == 1, in_transaction
+            assert in_transaction["bytes"] == 0, in_transaction
+        if after_rollback is not None:
+            assert after_rollback["hits"] == 0, after_rollback
+            assert after_rollback["misses"] == 1, after_rollback
+            assert after_rollback["bytes"] > 0, after_rollback
+    finally:
+        db.close()
+
+    # Case A2: BEGIN -> shadow UPDATE of the frozen root adjacency -> CORRUPT.
+    db, candidate = _phase3_db()
+    try:
+        baseline = _phase3_warm(db)
+        generation = _code_generation(db)
+        root = (generation << 32) | candidate["population"]
+        db.execute("PRAGMA ignore_check_constraints=ON")
+        db.execute("BEGIN")
+        db.execute(
+            "UPDATE v_diskann_graph_nodes SET neighbors=? WHERE node_key=?",
+            (b"\x00\x00\x00", root),
+        )
+        outcome, value = _capture(lambda: _phase3_signature(db))
+        assert outcome == "err", value
+        assert value.sqlite_errorcode & 255 == sqlite3.SQLITE_CORRUPT, value
+        db.execute("ROLLBACK")
+        db.execute("PRAGMA ignore_check_constraints=OFF")
+        assert _phase3_signature(db) == baseline
+    finally:
+        db.close()
+
+    # Case B: SAVEPOINT -> valid same-length code rewrite -> bypassed query ->
+    # ROLLBACK TO/RELEASE. Every assertion below is behavioural, so this arm runs
+    # identically on a Release artifact that exports no counters.
+    db, candidate = _phase3_db()
+    try:
+        baseline = _phase3_warm(db)
+        generation = _code_generation(db)
+        header = decode_code_header(_code_header(db))
+        first_code = header["param_chunks"] + 1
+        db.execute("SAVEPOINT sp")
+        # A structurally valid, same-length XOR of every code byte: SQ8 codes stay
+        # inside their K bound and every slab keeps its exact length, so the only
+        # thing that changes is which nodes the traversal reaches and scores.
+        for slab_id in range(first_code, first_code + header["code_slabs"]):
+            payload = db.execute(
+                f"SELECT payload FROM {CODES_SUFFIX} WHERE slab_key=?",
+                ((generation << 32) | slab_id,),
+            ).fetchone()[0]
+            mutated = bytes(code ^ 0xFF for code in payload)
+            assert len(mutated) == len(payload) and mutated != payload
+            db.execute(
+                f"UPDATE {CODES_SUFFIX} SET payload=? WHERE slab_key=?",
+                (mutated, (generation << 32) | slab_id),
+            )
+        in_sp_rows, in_sp = _phase3_query(db)
+        # The uncommitted rewrite is observed: the candidate order/set moves, while
+        # the canonical FP32 rerank still decides every served row and distance.
+        assert _rows_signature(in_sp_rows, False) != baseline
+        _assert_phase3_canonical_bits(
+            in_sp_rows, candidate["population"], _PHASE3_DIM, "l2", _PHASE3_VECTOR, False
+        )
+        db.execute("ROLLBACK TO sp")
+        db.execute("RELEASE sp")
+        released, after_release = _phase3_query(db)
+        assert _rows_signature(released, False) == baseline
+        if in_sp is not None:
+            assert in_sp["hits"] == 0, in_sp
+            assert in_sp["misses"] == 0, in_sp
+            assert in_sp["evictions"] == 1, in_sp
+            assert in_sp["bytes"] == 0, in_sp
+        if after_release is not None:
+            assert after_release["hits"] == 0, after_release
+            assert after_release["misses"] == 1, after_release
+            assert after_release["bytes"] > 0, after_release
+        warm, warm_delta = _phase3_query(db)
+        assert _rows_signature(warm, False) == baseline
+        if warm_delta is not None:
+            assert warm_delta["hits"] == 1, warm_delta
+    finally:
+        db.close()
+
+
+def test_nav_cache_same_connection_write_invalidation():
+    """C1.3/T5.3: committed same-connection writes invalidate a warm entry.
+
+    Supported INSERT/UPDATE/DELETE move sqlite3_total_changes64, and direct shadow
+    edits do too, so the next query must be a cold miss that observes the new
+    canonical state instead of the warm navigation hints. The post-write answer is
+    additionally compared against force_nav_cache_off()'s uncached Format 6 answer,
+    so "observed the write" is not merely "did not serve the old rows". The shadow
+    arms pin the fail-closed half: a deleted entry code slab and an invalidated
+    frozen-root adjacency must surface SQLITE_CORRUPT, which a warm hit would have
+    masked by serving the cached navigation state.
+    """
+    # (a) supported UPDATE: the updated row leaves the top-k and the cache misses.
+    db, _candidate = _phase3_db()
+    try:
+        _phase3_warm(db)
+        served = query(db, vector=_PHASE3_VECTOR, k=10, l=40, project=False)
+        target = served[0][0]
+        db.execute(
+            "UPDATE v SET embedding=? WHERE rowid=?", (blob([100.0] * 16), target)
+        )
+        rows, delta = _phase3_query(db)
+        assert target not in [row[0] for row in rows], rows
+        assert _rows_signature(rows, False) != _rows_signature(served, False)
+        if delta is not None:
+            assert delta["hits"] == 0 and delta["misses"] == 1, delta
+        _force_nav_cache_off()
+        uncached, _ = _phase3_query(db)
+        assert _rows_signature(uncached, False) == _rows_signature(rows, False)
+    finally:
+        db.close()
+
+    # (b) supported DELETE removes the row from the answer.
+    db, _candidate = _phase3_db()
+    try:
+        _phase3_warm(db)
+        served = query(db, vector=_PHASE3_VECTOR, k=10, l=40, project=False)
+        removed = served[0][0]
+        db.execute("DELETE FROM v WHERE rowid=?", (removed,))
+        rows, delta = _phase3_query(db)
+        assert removed not in [row[0] for row in rows], rows
+        if delta is not None:
+            assert delta["hits"] == 0 and delta["misses"] == 1, delta
+    finally:
+        db.close()
+
+    # (c) supported INSERT of a pending row is still a cache-invalidating write.
+    db, _candidate = _phase3_db()
+    try:
+        baseline = _phase3_warm(db)
+        insert(db, 500, [0.2] * 16)
+        rows, delta = _phase3_query(db)
+        # The pending row is not part of the published generation, so the answer is
+        # unchanged, but the committed write still invalidated the warm entry.
+        assert _rows_signature(rows, False) == baseline
+        assert 500 not in [row[0] for row in rows], rows
+        if delta is not None:
+            assert delta["hits"] == 0 and delta["misses"] == 1, delta
+    finally:
+        db.close()
+
+    # (d) shadow DELETE on generation_codes fails closed instead of serving codes.
+    db, _candidate = _phase3_db()
+    try:
+        _phase3_warm(db)
+        generation = _code_generation(db)
+        header = decode_code_header(_code_header(db))
+        first_code = header["param_chunks"] + 1
+        db.execute(
+            f"DELETE FROM {CODES_SUFFIX} WHERE slab_key=?",
+            ((generation << 32) | first_code,),
+        )
+        before = _nav_cache_snapshot()
+        outcome, value = _capture(lambda: _phase3_signature(db))
+        delta = _nav_cache_delta(before, _nav_cache_snapshot())
+        assert outcome == "err", value
+        assert value.sqlite_errorcode & 255 == sqlite3.SQLITE_CORRUPT, value
+        if delta is not None:
+            assert delta["hits"] == 0, delta
+            assert delta["misses"] == 1, delta
+    finally:
+        db.close()
+
+    # (e) shadow UPDATE on graph_nodes (root adjacency) fails closed.
+    db, candidate = _phase3_db()
+    try:
+        _phase3_warm(db)
+        generation = _code_generation(db)
+        root = (generation << 32) | candidate["population"]
+        db.execute("PRAGMA ignore_check_constraints=ON")
+        db.execute(
+            "UPDATE v_diskann_graph_nodes SET neighbors=? WHERE node_key=?",
+            (b"\x00\x00\x00", root),
+        )
+        before = _nav_cache_snapshot()
+        outcome, value = _capture(lambda: _phase3_signature(db))
+        delta = _nav_cache_delta(before, _nav_cache_snapshot())
+        assert outcome == "err", value
+        assert value.sqlite_errorcode & 255 == sqlite3.SQLITE_CORRUPT, value
+        if delta is not None:
+            assert delta["hits"] == 0, delta
+            assert delta["misses"] == 1, delta
+    finally:
+        db.close()
+
+
+def test_nav_cache_same_connection_ddl_invalidation():
+    """C1.4/T5.4: same-connection DDL invalidates through schema_version/ShadowStamp.
+
+    CTAS and RENAME move PRAGMA schema_version without touching one shadow byte, so
+    the warm entry must be dropped and the identical rows re-served. A compact
+    VACUUM rewrites the file and moves schema_version too. The rootpage-reusing
+    DROP TABLE + empty CREATE TABLE of v_diskann_generation_codes is the case the
+    ten-table ShadowStamp alone cannot be relied on to catch (the recreated table
+    can reuse the same root page), so the query must fail closed with
+    SQLITE_CORRUPT rather than serve the cached codes.
+    """
+    # (a) CTAS + RENAME: benign DDL still invalidates.
+    db, _candidate = _phase3_db()
+    try:
+        baseline = _phase3_warm(db)
+        db.execute(
+            "CREATE TABLE shadow_copy AS SELECT * FROM v_diskann_generation_codes"
+        )
+        rows, delta = _phase3_query(db)
+        assert _rows_signature(rows, False) == baseline
+        if delta is not None:
+            assert delta["hits"] == 0 and delta["misses"] == 1, delta
+        db.execute("ALTER TABLE shadow_copy RENAME TO shadow_copy2")
+        rows, delta = _phase3_query(db)
+        assert _rows_signature(rows, False) == baseline
+        if delta is not None:
+            assert delta["hits"] == 0 and delta["misses"] == 1, delta
+        # With the schema stable again the entry is admitted and then hit.
+        rows, delta = _phase3_query(db)
+        assert _rows_signature(rows, False) == baseline
+        if delta is not None:
+            assert delta["hits"] == 1, delta
+    finally:
+        db.close()
+
+    # (b) compact VACUUM rewrites the file and invalidates the entry.
+    db, _candidate = _phase3_db()
+    try:
+        baseline = _phase3_warm(db)
+        db.execute("VACUUM")
+        rows, delta = _phase3_query(db)
+        assert _rows_signature(rows, False) == baseline
+        if delta is not None:
+            assert delta["hits"] == 0 and delta["misses"] == 1, delta
+    finally:
+        db.close()
+
+    # (c) rootpage-reusing DROP TABLE + empty CREATE TABLE on generation_codes.
+    db, _candidate = _phase3_db()
+    try:
+        _phase3_warm(db)
+        definition = db.execute(
+            "SELECT sql FROM sqlite_schema "
+            "WHERE type='table' AND name='v_diskann_generation_codes'"
+        ).fetchone()[0]
+        rootpage_before = db.execute(
+            "SELECT rootpage FROM sqlite_schema WHERE name='v_diskann_generation_codes'"
+        ).fetchone()[0]
+        db.execute("DROP TABLE v_diskann_generation_codes")
+        db.execute(definition)
+        rootpage_after = db.execute(
+            "SELECT rootpage FROM sqlite_schema WHERE name='v_diskann_generation_codes'"
+        ).fetchone()[0]
+        assert db.execute(f"SELECT count(*) FROM {CODES_SUFFIX}").fetchone() == (0,)
+        before = _nav_cache_snapshot()
+        outcome, value = _capture(lambda: _phase3_signature(db))
+        delta = _nav_cache_delta(before, _nav_cache_snapshot())
+        assert outcome == "err", (rootpage_before, rootpage_after, value)
+        assert value.sqlite_errorcode & 255 == sqlite3.SQLITE_CORRUPT, value
+        assert "header" in str(value).lower() or "code" in str(value).lower(), value
+        if delta is not None:
+            # The failure is served from SQLite, never from the cached codes.
+            assert delta["hits"] == 0, delta
+            assert delta["misses"] == 1, delta
+    finally:
+        db.close()
+
+
+def test_nav_cache_cross_connection_invalidation(tmp_path):
+    """C1.5/T5.5: another connection's commit invalidates through data_version.
+
+    Two connections on one file-backed WAL database: c1 warms the cache, c2 writes,
+    and c1's next query must observe PRAGMA <schema>.data_version movement. Neither
+    sqlite3_total_changes64 (per connection) nor the ten-table shadow stamp moves for
+    a committed shadow DELETE, so data_version is the only detector for that arm,
+    and the fail-closed SQLITE_CORRUPT proves the cached codes were not served (a
+    warm hit would have returned rows). The publishing arm proves c1 observes a
+    generation c2 built and published.
+    """
+    path = tmp_path / "nav-cross-connection.sqlite"
+    c1 = open_db(str(path))
+    try:
+        c1.execute("PRAGMA journal_mode=WAL")
+        _publish_fixture(
+            c1, rows=64, dim=16, metric="l2", quantization="sq8", options=_STREAM_OPTIONS
+        )
+        baseline = _phase3_warm(c1)
+        c2 = open_db(str(path))
+        try:
+            data_version = c1.execute("PRAGMA main.data_version").fetchone()[0]
+            generation = c2.execute(
+                "SELECT published_generation FROM v_diskann_meta"
+            ).fetchone()[0]
+            header = decode_code_header(
+                c2.execute(
+                    "SELECT payload FROM v_diskann_generation_codes WHERE slab_key=?",
+                    ((generation << 32),),
+                ).fetchone()[0]
+            )
+            first_code = header["param_chunks"] + 1
+            c2.execute(
+                "DELETE FROM v_diskann_generation_codes WHERE slab_key=?",
+                ((generation << 32) | first_code,),
+            )
+            assert c1.execute("PRAGMA main.data_version").fetchone()[0] != data_version
+            before = _nav_cache_snapshot()
+            outcome, value = _capture(lambda: _phase3_signature(c1))
+            delta = _nav_cache_delta(before, _nav_cache_snapshot())
+            assert outcome == "err", (baseline, value)
+            assert value.sqlite_errorcode & 255 == sqlite3.SQLITE_CORRUPT, value
+            if delta is not None:
+                assert delta["hits"] == 0, delta
+                assert delta["misses"] == 1, delta
+        finally:
+            c2.close()
+    finally:
+        c1.close()
+
+    # Second arm: c2 publishes a new generation and c1 observes it.
+    path = tmp_path / "nav-cross-connection-publish.sqlite"
+    c1 = open_db(str(path))
+    try:
+        c1.execute("PRAGMA journal_mode=WAL")
+        _publish_fixture(
+            c1, rows=64, dim=16, metric="l2", quantization="sq8", options=_STREAM_OPTIONS
+        )
+        _phase3_warm(c1)
+        first_generation = c1.execute(
+            "SELECT published_generation FROM v_diskann_meta"
+        ).fetchone()[0]
+        c2 = open_db(str(path))
+        try:
+            vectors = _fixture_vectors(128, 16)
+            for index in range(64, 128):
+                insert(c2, index, vectors[index])
+            _run_index_lifecycle(c2)
+            published = c2.execute(
+                "SELECT published_generation FROM v_diskann_meta"
+            ).fetchone()[0]
+            assert published != first_generation, (published, first_generation)
+            expected = _phase3_signature(c2)
+            assert len(expected) == 10, expected
+            before = _nav_cache_snapshot()
+            observed = _phase3_signature(c1)
+            delta = _nav_cache_delta(before, _nav_cache_snapshot())
+            assert observed == expected
+            if delta is not None:
+                assert delta["hits"] == 0, delta
+                assert delta["misses"] == 1, delta
+            _assert_phase3_canonical_bits(
+                query(c1, vector=_PHASE3_VECTOR, k=10, l=40, project=False),
+                128,
+                16,
+                "l2",
+                _PHASE3_VECTOR,
+                False,
+            )
+        finally:
+            c2.close()
+    finally:
+        c1.close()
+
+
+def test_nav_cache_budget_pressure_drop_shrink_and_partial_admission():
+    """C1 budget/T5.6: tight budgets shrink or drop the entry, never the answer.
+
+    Arm A (the warm entry is dropped because the next query's nav_cap falls below
+    the entry's retained base bytes): a small-L query admits an entry at
+    cache_bytes=600,000, and the larger-L/higher-k query shrinks the allowance
+    below the base. The entry is evicted and the operation falls through to
+    Format 6's deferred read_graph_node(root) + setup_quantizer route; it must
+    succeed (no false SQLITE_CORRUPT) and return exactly the uncached rows.
+
+    Arm B (the generation is larger than the admitted cache): at cache_bytes=640,000
+    the larger query is a warm hit whose slab misses are served from storage while
+    the retained bytes stay far below the generation's code bytes - lazy
+    admit-until-full - and its rows are still bit-identical to
+    force_nav_cache_off().
+    """
+    vector = [0.5] * 16
+    db, _candidate = _phase3_db(
+        "sq8",
+        rows=256,
+        dim=16,
+        options=f"{_PHASE3_TIGHT_OPTIONS},cache_bytes=600000",
+    )
+    try:
+        cold, cold_delta = _phase3_query(db, vector=vector, k=10, l=8)
+        assert cold
+        dropped, delta = _phase3_query(db, vector=vector, k=64, l=200)
+        assert len(dropped) == 64, dropped
+        _force_nav_cache_off()
+        uncached, _ = _phase3_query(db, vector=vector, k=64, l=200)
+        assert _rows_signature(dropped, False) == _rows_signature(uncached, False)
+        if cold_delta is not None:
+            assert cold_delta["bytes"] > 0, cold_delta
+        if delta is not None:
+            # base_bytes > nav_cap: the taken entry is dropped, the cold route
+            # declines to re-admit, and the query still succeeds.
+            assert delta["hits"] == 0, delta
+            assert delta["misses"] == 1, delta
+            assert delta["evictions"] >= 1, delta
+            assert delta["bytes"] == 0, delta
+    finally:
+        db.close()
+
+    vector = [0.5] * 64
+    db, _candidate = _phase3_db(
+        "sq8",
+        rows=256,
+        dim=64,
+        options=f"{_PHASE3_TIGHT_OPTIONS},cache_bytes=640000",
+    )
+    try:
+        _phase3_query(db, vector=vector, k=10, l=8)
+        partial, delta = _phase3_query(db, vector=vector, k=64, l=200)
+        _force_nav_cache_off()
+        uncached, _ = _phase3_query(db, vector=vector, k=64, l=200)
+        assert _rows_signature(partial, False) == _rows_signature(uncached, False)
+        if delta is not None:
+            header = decode_code_header(_code_header(db))
+            code_bytes = header["population"] * header["code_stride"]
+            assert delta["hits"] == 1, delta
+            assert 0 < delta["bytes"] < code_bytes, (delta, code_bytes)
+            assert delta["slab_misses"] > 0, delta
+    finally:
+        db.close()
+
+
+def test_nav_cache_multi_cursor_self_join_bit_identical():
+    """C1/T5.7: two live cursors on one DiskAnnTable coexist with identical rows.
+
+    A SQL self-join drives two concurrent vtab cursors (two snapshot anchors on the
+    same table instance) and both must answer from the same cached generation: the
+    joined result is exactly the cross product of the two single-cursor top-k
+    lists. Two separately opened cursors fetched in interleaved order must return
+    the same rows too, and the Debug counters must show one warm hit per cursor
+    with no eviction. DiskannCallbackGuard is unchanged, so the recursive-callback
+    SQLITE_LOCKED contract stays pinned by test_reentrant_mid_query_*.
+    """
+    db, _candidate = _phase3_db()
+    try:
+        baseline = _phase3_warm(db)
+        top3 = query(db, vector=_PHASE3_VECTOR, k=3, l=8, project=False)
+        assert len(top3) == 3, top3
+        _assert_phase3_canonical_bits(top3, 64, 16, "l2", _PHASE3_VECTOR, False)
+        sql = (
+            "SELECT a.rowid, b.rowid FROM v AS a JOIN v AS b "
+            "WHERE knn_search(a.embedding,knn_param(?,?,?)) "
+            "AND knn_search(b.embedding,knn_param(?,?,?))"
+        )
+        parameters = (
+            blob(_PHASE3_VECTOR),
+            3,
+            json.dumps({"search_list_size": 8}),
+            blob(_PHASE3_VECTOR),
+            3,
+            json.dumps({"search_list_size": 8}),
+        )
+        before = _nav_cache_snapshot()
+        joined = db.execute(sql, parameters).fetchall()
+        delta = _nav_cache_delta(before, _nav_cache_snapshot())
+        assert sorted(joined) == sorted((a[0], b[0]) for a in top3 for b in top3), joined
+        if delta is not None:
+            # A self-join may rescan one side, so at least one hit per cursor is
+            # required and no eviction may happen.
+            assert delta["hits"] >= 2, delta
+            assert delta["evictions"] == 0, delta
+
+        # Two cursors held open at the same time, fetched alternately.
+        statement = (
+            "SELECT rowid,distance FROM v WHERE knn_search(embedding,knn_param(?,?,?))"
+        )
+        bound = (blob(_PHASE3_VECTOR), 10, json.dumps({"search_list_size": 40}))
+        before = _nav_cache_snapshot()
+        first = db.execute(statement, bound)
+        second = db.execute(statement, bound)
+        try:
+            interleaved_first = [first.fetchone()]
+            interleaved_second = [second.fetchone()]
+            interleaved_first += list(first)
+            interleaved_second += list(second)
+        finally:
+            first.close()
+            second.close()
+        delta = _nav_cache_delta(before, _nav_cache_snapshot())
+        assert interleaved_first == interleaved_second
+        assert _rows_signature(interleaved_first, False) == baseline
+        if delta is not None:
+            assert delta["hits"] == 2, delta
+    finally:
+        db.close()
+
+
+def test_nav_cache_authorizer_denial_degrades_to_uncached():
+    """C1/T5.8: a denied data_version/schema_version probe degrades to Format 6.
+
+    A host authorizer returning SQLITE_DENY for SQLITE_PRAGMA on data_version or
+    schema_version must not fail a query Format 6 served: the operation drops the
+    entry and runs uncached, returning bit-identical rows with no cache probe
+    recorded at all (hits == 0, misses == 0, bytes == 0). Denying schema_version
+    alone degrades identically, and once the authorizer is removed the cache works
+    again (a cold admission followed by a warm hit).
+    """
+    db, _candidate = _phase3_db()
+    try:
+        baseline = _phase3_warm(db)
+        denied = []
+
+        def deny_both(action, arg1, arg2, dbname, trigger):
+            if action == sqlite3.SQLITE_PRAGMA and (arg1 or "").lower() in (
+                "data_version",
+                "schema_version",
+            ):
+                denied.append((arg1 or "").lower())
+                return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+
+        def deny_schema_version(action, arg1, arg2, dbname, trigger):
+            if action == sqlite3.SQLITE_PRAGMA and (arg1 or "").lower() == "schema_version":
+                denied.append("schema_version")
+                return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+
+        db.set_authorizer(deny_both)
+        try:
+            rows, delta = _phase3_query(db)
+            assert _rows_signature(rows, False) == baseline
+            assert denied, "the cache-key pragmas must have been denied"
+            if delta is not None:
+                assert delta["hits"] == 0, delta
+                assert delta["misses"] == 0, delta
+                assert delta["bytes"] == 0, delta
+        finally:
+            db.set_authorizer(None)
+
+        denied.clear()
+        db.set_authorizer(deny_schema_version)
+        try:
+            rows, delta = _phase3_query(db)
+            assert _rows_signature(rows, False) == baseline
+            assert "schema_version" in denied
+            if delta is not None:
+                assert delta["hits"] == 0, delta
+                assert delta["misses"] == 0, delta
+        finally:
+            db.set_authorizer(None)
+
+        # The host authorizer is gone: admission and hits work again.
+        rows, delta = _phase3_query(db)
+        assert _rows_signature(rows, False) == baseline
+        if delta is not None:
+            assert delta["misses"] == 1, delta
+            assert delta["bytes"] > 0, delta
+        rows, delta = _phase3_query(db)
+        assert _rows_signature(rows, False) == baseline
+        if delta is not None:
+            assert delta["hits"] == 1, delta
+        assert db.execute("SELECT 1").fetchone() == (1,)
+    finally:
+        db.close()
+
+
+def test_nav_cache_attached_and_temp_schema_invalidation(tmp_path):
+    """C1/T5.9: attached and TEMP schema caches warm and invalidate correctly.
+
+    The cache-key pragmas quote the schema name (PRAGMA "<schema>".data_version and
+    schema_version), including a schema name that requires quoting. A warm entry in
+    an attached schema and in the temp schema must be invalidated by same-connection
+    shadow DML, and a cross-connection committed write on the attached file must be
+    observed by the first connection through that attached schema's data_version.
+    """
+    attached = tmp_path / "nav-attached.sqlite"
+    db = open_db()
+    try:
+        db.execute('ATTACH ? AS "att-db"', (str(attached),))
+        assert db.execute('PRAGMA "att-db".journal_mode=WAL').fetchone()[0] == "wal"
+        _publish_fixture(
+            db,
+            rows=64,
+            dim=16,
+            metric="l2",
+            quantization="sq8",
+            options=_STREAM_OPTIONS,
+            schema="att-db",
+        )
+        _phase3_warm(db, schema="att-db")
+        first_generation = db.execute(
+            'SELECT published_generation FROM "att-db".v_diskann_meta'
+        ).fetchone()[0]
+        c2 = open_db(str(attached))
+        try:
+            data_version = db.execute('PRAGMA "att-db".data_version').fetchone()[0]
+            generation = c2.execute(
+                "SELECT published_generation FROM v_diskann_meta"
+            ).fetchone()[0]
+            assert generation == first_generation
+            header = decode_code_header(
+                c2.execute(
+                    "SELECT payload FROM v_diskann_generation_codes WHERE slab_key=?",
+                    ((generation << 32),),
+                ).fetchone()[0]
+            )
+            first_code = header["param_chunks"] + 1
+            c2.execute(
+                "DELETE FROM v_diskann_generation_codes WHERE slab_key=?",
+                ((generation << 32) | first_code,),
+            )
+            assert (
+                db.execute('PRAGMA "att-db".data_version').fetchone()[0]
+                != data_version
+            )
+            before = _nav_cache_snapshot()
+            outcome, value = _capture(lambda: _phase3_signature(db, schema="att-db"))
+            delta = _nav_cache_delta(before, _nav_cache_snapshot())
+            assert outcome == "err", value
+            assert value.sqlite_errorcode & 255 == sqlite3.SQLITE_CORRUPT, value
+            if delta is not None:
+                assert delta["hits"] == 0, delta
+                assert delta["misses"] == 1, delta
+        finally:
+            c2.close()
+    finally:
+        db.close()
+
+    # Same-connection shadow DML in a freshly attached schema.
+    attached = tmp_path / "nav-attached-dml.sqlite"
+    db = open_db()
+    try:
+        db.execute('ATTACH ? AS "att-db"', (str(attached),))
+        _publish_fixture(
+            db,
+            rows=64,
+            dim=16,
+            metric="l2",
+            quantization="sq8",
+            options=_STREAM_OPTIONS,
+            schema="att-db",
+        )
+        baseline = _phase3_warm(db, schema="att-db")
+        assert baseline
+        generation = db.execute(
+            'SELECT published_generation FROM "att-db".v_diskann_meta'
+        ).fetchone()[0]
+        header = decode_code_header(
+            db.execute(
+                'SELECT payload FROM "att-db".v_diskann_generation_codes WHERE slab_key=?',
+                ((generation << 32),),
+            ).fetchone()[0]
+        )
+        first_code = header["param_chunks"] + 1
+        db.execute(
+            'DELETE FROM "att-db".v_diskann_generation_codes WHERE slab_key=?',
+            ((generation << 32) | first_code,),
+        )
+        before = _nav_cache_snapshot()
+        outcome, value = _capture(lambda: _phase3_signature(db, schema="att-db"))
+        delta = _nav_cache_delta(before, _nav_cache_snapshot())
+        assert outcome == "err", value
+        assert value.sqlite_errorcode & 255 == sqlite3.SQLITE_CORRUPT, value
+        if delta is not None:
+            assert delta["hits"] == 0, delta
+            assert delta["misses"] == 1, delta
+    finally:
+        db.close()
+
+    # The temp schema caches and invalidates the same way.
+    db = open_db()
+    try:
+        _publish_fixture(
+            db,
+            rows=64,
+            dim=16,
+            metric="l2",
+            quantization="sq8",
+            options=_STREAM_OPTIONS,
+            schema="temp",
+        )
+        baseline = _phase3_warm(db, schema="temp")
+        assert baseline
+        generation = db.execute(
+            "SELECT published_generation FROM temp.v_diskann_meta"
+        ).fetchone()[0]
+        header = decode_code_header(
+            db.execute(
+                "SELECT payload FROM temp.v_diskann_generation_codes WHERE slab_key=?",
+                ((generation << 32),),
+            ).fetchone()[0]
+        )
+        first_code = header["param_chunks"] + 1
+        db.execute(
+            "DELETE FROM temp.v_diskann_generation_codes WHERE slab_key=?",
+            ((generation << 32) | first_code,),
+        )
+        before = _nav_cache_snapshot()
+        outcome, value = _capture(lambda: _phase3_signature(db, schema="temp"))
+        delta = _nav_cache_delta(before, _nav_cache_snapshot())
+        assert outcome == "err", value
+        assert value.sqlite_errorcode & 255 == sqlite3.SQLITE_CORRUPT, value
+        if delta is not None:
+            assert delta["hits"] == 0, delta
+            assert delta["misses"] == 1, delta
     finally:
         db.close()

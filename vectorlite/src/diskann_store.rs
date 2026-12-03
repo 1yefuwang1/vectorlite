@@ -11,7 +11,7 @@ use crate::index_options::DiskAnnOptions;
 use crate::ops;
 use crate::sqlite::{qualified_name, quote_identifier, Connection, Statement, Step};
 use crate::vector_space::{DistanceType, NamedVectorSpace, VectorType};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::mem::size_of;
 type Result<T> = std::result::Result<T, IndexError>;
 pub(crate) const FORMAT_VERSION: i64 = 6;
@@ -33,6 +33,8 @@ pub(crate) mod import;
 pub(crate) mod jobs;
 #[path = "diskann_deferred/lifecycle.rs"]
 pub(crate) mod lifecycle;
+#[path = "diskann_deferred/nav_cache.rs"]
+pub(crate) mod nav_cache;
 #[path = "diskann_deferred/schema.rs"]
 mod schema;
 
@@ -98,14 +100,60 @@ pub(crate) struct DiskAnnTable {
     /// Non-Send retained writer statements, finalized in Drop before the
     /// borrowed host connection can close.
     writer: RefCell<WriterStatements>,
+    /// Connection-local, strictly non-authoritative navigation cache for the
+    /// generation this table last queried (D1). It holds only owned Rust buffers:
+    /// no SQLite handle, statement or BLOB survives a query in it.
+    nav_cache: RefCell<Option<nav_cache::NavCache>>,
+    /// True while a [`NavCacheLease`] owns the taken cache. A nested call then
+    /// runs uncached instead of borrowing the cell twice or double-spending the
+    /// same `cache_bytes` budget.
+    nav_cache_in_use: Cell<bool>,
 }
 impl Drop for DiskAnnTable {
     fn drop(&mut self) {
+        // The navigation cache is pure Rust memory, so it only has to be released
+        // before the fields it was budgeted against go away (D2.4).
+        self.evict_nav_cache();
         // D5: retained statements are finalized here, on the callback thread,
         // before the table (and its connection borrow) goes away. A deferred
         // finalize error is unreportable at this point and a statement is only
         // ever retained after it drained to DONE, so no step error can be lost.
         self.writer.get_mut().evict();
+    }
+}
+
+/// RAII lease over one table's navigation cache (D1).
+///
+/// While the lease is alive the table reports the cache as in use, so any nested
+/// entry point returns `None` and serves the uncached path rather than panicking
+/// on a `RefCell` borrow or spending the same budget twice. Dropping the lease
+/// without [`NavCacheLease::commit`] discards the taken cache - the shape every
+/// error, `SQLITE_BUSY` and write-transaction exit takes - and always restores
+/// the table's availability.
+pub(crate) struct NavCacheLease<'a> {
+    table: &'a DiskAnnTable,
+    cached: Option<nav_cache::NavCache>,
+}
+
+impl NavCacheLease<'_> {
+    /// Takes the leased cache out of the guard so the operation can mutate it.
+    pub(crate) fn take(&mut self) -> Option<nav_cache::NavCache> {
+        self.cached.take()
+    }
+
+    /// Restores a cache for the next operation, after the query proved that it
+    /// still describes the same, still-committed generation.
+    pub(crate) fn commit(mut self, cache: nav_cache::NavCache) {
+        self.cached = Some(cache);
+        *self.table.nav_cache.borrow_mut() = self.cached.take();
+    }
+}
+
+impl Drop for NavCacheLease<'_> {
+    fn drop(&mut self) {
+        // Unconditional, including the committing path: the next operation must
+        // always be able to lease again.
+        self.table.nav_cache_in_use.set(false);
     }
 }
 pub(crate) struct QueryRows {
@@ -581,6 +629,8 @@ impl DiskAnnTable {
             vector_bytes,
             adjacency_bytes,
             writer: RefCell::new(WriterStatements::new()),
+            nav_cache: RefCell::new(None),
+            nav_cache_in_use: Cell::new(false),
         };
         handle.check_workspace(0)?;
         if is_create {
@@ -612,6 +662,40 @@ impl DiskAnnTable {
     pub(crate) fn connection(&self) -> &Connection<'static> {
         &self.connection
     }
+    /// Starts one operation's exclusive lease over the navigation cache (D1).
+    ///
+    /// Returns `None` - never panics and never borrows the cell - while another
+    /// lease is outstanding, so a nested call simply runs the uncached Format 6
+    /// path with its own operation-local reads.
+    pub(crate) fn begin_nav_cache(&self) -> Option<NavCacheLease<'_>> {
+        if self.nav_cache_in_use.get() {
+            return None;
+        }
+        self.nav_cache_in_use.set(true);
+        let cached = self.nav_cache.borrow_mut().take();
+        Some(NavCacheLease {
+            table: self,
+            cached,
+        })
+    }
+    /// Releases the stored cache unless an operation is currently leasing it.
+    ///
+    /// Returns whether an entry was actually dropped. A leased cache cannot be
+    /// evicted here; the in-flight operation either commits it back only after
+    /// proving the generation is still current, or discards it.
+    pub(crate) fn evict_nav_cache(&self) -> bool {
+        if self.nav_cache_in_use.get() {
+            return false;
+        }
+        let dropped = self.nav_cache.borrow_mut().take();
+        // D2.4/D7: report the release through the same counters the query path
+        // uses, so a native host sees write, maintenance and lifecycle evictions.
+        if dropped.is_some() {
+            crate::diskann_query::note_nav_cache_eviction();
+            crate::diskann_query::note_nav_cache_bytes(0);
+        }
+        dropped.is_some()
+    }
     pub(crate) fn vector_bytes(&self) -> usize {
         self.vector_bytes
     }
@@ -635,6 +719,8 @@ impl DiskAnnTable {
     /// batch), so read-only operations - open, control status, maintenance steps
     /// and queries - keep preparing their statements exactly as they do today.
     fn arm_writer(&self, reservation: usize) -> Result<()> {
+        // D2.4: a write claims the budget the cached navigation state occupies.
+        self.evict_nav_cache();
         let allowance = writer_allowance(
             self.options.cache_bytes,
             self.workspace_floor()?,
@@ -657,6 +743,8 @@ impl DiskAnnTable {
     /// the carrier and the action, and the guard restores the previous state when
     /// it drops, so the next per-row write can retain again.
     pub(crate) fn suppress_writer_retention(&self) -> WriterSuppression<'_> {
+        // D2.4: maintenance and control actions invalidate navigation state too.
+        self.evict_nav_cache();
         {
             let mut writer = self.writer.borrow_mut();
             writer.suppressed = true;
@@ -1483,6 +1571,9 @@ impl DiskAnnTable {
         filter: SearchFilter<'_>,
         project_vector: bool,
     ) -> Result<QueryRows> {
+        // D2.4: an exact or rowid-constrained scan never uses the cached
+        // navigation state, so it releases the budget before reading per use.
+        self.evict_nav_cache();
         // D7: an exact scan reads per use; the write set must not hold budget
         // while it runs.
         self.release_writer();
@@ -1554,6 +1645,8 @@ impl DiskAnnTable {
         })
     }
     pub(crate) fn destroy(&self) -> Result<()> {
+        // D2.4: the generation a cached key names is about to stop existing.
+        self.evict_nav_cache();
         self.require_rollback_journal()?;
         self.validate_schema()?;
         let (m, a) = self.read_metadata()?;
@@ -1573,6 +1666,8 @@ impl DiskAnnTable {
     /// Reject active ownership rather than silently invalidating an in-flight job.
     /// Cancel first, rename, then prepare/restart with a fresh table-bound attempt.
     pub(crate) fn rename(&self, new_name: &str) -> Result<()> {
+        // D2.4: every cached shadow name and root page is about to change.
+        self.evict_nav_cache();
         self.require_rollback_journal()?;
         self.validate_schema()?;
         let (m, a) = self.read_metadata()?;
@@ -1946,5 +2041,139 @@ mod canonical_floor_tests {
         assert!(24_576 < floor);
         assert!(27_000 >= floor);
         assert!(27_000 < floor + 32 * 8);
+    }
+}
+
+#[cfg(test)]
+mod nav_cache_lease_tests {
+    use super::*;
+
+    /// A table stub that carries a dangling host connection.
+    ///
+    /// The navigation cache and the retained writer set are pure Rust state and
+    /// nothing in these tests issues SQL, so the dangling connection is never
+    /// dereferenced; it only satisfies the type.
+    fn stub() -> DiskAnnTable {
+        // SAFETY: no SQLite routine is called on this connection anywhere in this
+        // module, so the dangling pointer is never dereferenced.
+        let connection =
+            unsafe { Connection::borrow(std::ptr::NonNull::<ffi::sqlite3>::dangling().as_ptr()) }
+                .unwrap();
+        DiskAnnTable {
+            connection,
+            names: StorageNames::new("main", "v").unwrap(),
+            space: NamedVectorSpace {
+                vector_name: "embedding".into(),
+                dim: 8,
+                distance_type: DistanceType::L2,
+                vector_type: VectorType::Float32,
+            },
+            options: DiskAnnOptions::default(),
+            descriptor: serde_json::Value::Null,
+            vector_bytes: 32,
+            adjacency_bytes: 32,
+            writer: RefCell::new(WriterStatements::new()),
+            nav_cache: RefCell::new(None),
+            nav_cache_in_use: Cell::new(false),
+        }
+    }
+
+    fn key(generation_id: u64) -> nav_cache::CacheKey {
+        nav_cache::CacheKey {
+            instance_id: [0x41; 16],
+            generation_id,
+            source_revision: 1,
+            source_hash: [0x42; 32],
+            config_hash: [0x43; 32],
+            total_count: 16,
+            root_local_id: 0,
+            total_changes: 0,
+            shadow_stamp: nav_cache::ShadowStamp {
+                tables: 10,
+                rootpage_sum: 4_242,
+            },
+            data_version: 0,
+            schema_version: 0,
+        }
+    }
+
+    fn store(table: &DiskAnnTable, generation_id: u64) {
+        let lease = table.begin_nav_cache().expect("an idle table leases");
+        lease.commit(nav_cache::NavCache::new_unquantized(key(generation_id)));
+    }
+
+    #[test]
+    fn nested_begin_nav_cache_declines_without_panicking() {
+        let table = stub();
+        let mut lease = table.begin_nav_cache().expect("an idle table leases");
+        // A nested call must neither borrow the cell again nor spend the budget
+        // twice: it returns None and runs the uncached path.
+        assert!(table.begin_nav_cache().is_none());
+        assert!(
+            !table.evict_nav_cache(),
+            "a leased cache is never dropped underneath the operation"
+        );
+        // The outstanding lease is unaffected and still commits.
+        assert!(lease.take().is_none());
+        lease.commit(nav_cache::NavCache::new_unquantized(key(1)));
+        assert!(!table.nav_cache_in_use.get());
+        let mut next = table
+            .begin_nav_cache()
+            .expect("the committed cache leases again");
+        assert_eq!(next.take().expect("committed cache").key().generation_id, 1);
+    }
+
+    #[test]
+    fn dropping_a_lease_without_commit_discards_and_releases() {
+        let table = stub();
+        store(&table, 2);
+        {
+            let mut lease = table.begin_nav_cache().expect("a stored cache leases");
+            assert!(lease.take().is_some());
+            assert!(table.begin_nav_cache().is_none());
+        }
+        assert!(
+            !table.nav_cache_in_use.get(),
+            "Drop always restores availability"
+        );
+        assert!(
+            table.nav_cache.borrow().is_none(),
+            "an uncommitted cache is discarded, not restored"
+        );
+        let mut lease = table.begin_nav_cache().expect("the next call leases again");
+        assert!(lease.take().is_none(), "the discarded cache is gone");
+    }
+
+    #[test]
+    fn commit_restores_the_cache_for_the_next_lease() {
+        let table = stub();
+        store(&table, 3);
+        let mut lease = table.begin_nav_cache().expect("a stored cache leases");
+        let taken = lease.take().expect("the stored cache");
+        assert_eq!(taken.key().generation_id, 3);
+        // Hand it back exactly as the query path does once the key still holds.
+        lease.commit(taken);
+        assert!(!table.nav_cache_in_use.get());
+        let mut next = table.begin_nav_cache().expect("the restored cache leases");
+        assert_eq!(next.take().expect("restored cache").key().generation_id, 3);
+    }
+
+    #[test]
+    fn evict_nav_cache_drops_a_stored_cache_cleanly() {
+        let table = stub();
+        assert!(!table.evict_nav_cache(), "nothing is stored yet");
+        store(&table, 4);
+        assert!(table.evict_nav_cache(), "a stored cache is dropped");
+        assert!(table.nav_cache.borrow().is_none());
+        assert!(!table.evict_nav_cache(), "and the table is empty again");
+        let mut lease = table.begin_nav_cache().expect("an evicted table leases");
+        assert!(lease.take().is_none());
+    }
+
+    #[test]
+    fn dropping_a_table_with_a_stored_cache_is_clean() {
+        let table = stub();
+        store(&table, 6);
+        drop(table);
     }
 }

@@ -29,6 +29,33 @@
  *   - a partial-admission fixture with cache_bytes=71000 still fails with HEAD's
  *     SQLITE_TOOBIG scratch message, returns no rows and closes every statement.
  *
+ * Phase-3 navigation-cache evidence measured here (the cache is default-on,
+ * lazy-memoized and strictly non-authoritative, so Format 6's operation-local
+ * paths stay covered by the Debug bypass hook):
+ *   - cold query #1 on a freshly published table records nav_cache_misses == 1,
+ *     nav_cache_slab_misses > 0 and code_slab_blob_reads > 0 on quantized tables,
+ *     nav_cache_adj_misses > 0 and a non-empty nav_cache_bytes, with setup == 9
+ *     and balanced prepares/finalizes plus blob_opens/blob_closes;
+ *   - warm query #2 repeating the exact same (k, L) query records
+ *     nav_cache_hits == 1, nav_cache_slab_hits > 0 (quantized),
+ *     nav_cache_adj_hits == expansions, zero nav_cache_*_misses, node_expand == 0,
+ *     setup == 8, zero code-slab reads and zero BLOB opens, and returns
+ *     bit-identical (rowid, distance) rows;
+ *   - force_nav_cache_off() keeps Format 6 uncached: the SQ8 in-operation bulk
+ *     load (code_bulk_loads == 1), the SQ4 MemoizedBlob reader, the
+ *     quantization=none exact route (executions == terms) and the whole
+ *     InMemory -> BlobStreaming -> SqlStreaming ladder;
+ *   - the D10 owner-visit identity holds identically on cold, warm and uncached
+ *     windows, and the per-route statement identities match D6.4 exactly
+ *     (quantization=none cold terms + 2 / warm terms + 2 after adjacency hits /
+ *     uncached terms; quantized executions <= terms with
+ *     executions + nav_cache_adj_hits >= setup + expansions);
+ *   - a supported DML on the same connection evicts the entry, so the next query
+ *     is a cold miss and the write-then-read window balances every statement.
+ *
+ * counts_ok (SQ8), cq (SQ4) and counts_none each run a cold/warm/uncached
+ * L=10 window followed by a matching cold->warm pair at L=100.
+ *
  * Debug-only fail-reader-prepare hook mask semantics (ReaderShape::ALL bit
  * index): bit 0 NodeExpand, bit 1 RerankPoint, bit 2 NodeIdentity,
  * bit 3 ExactUnfiltered, bit 4 ExactPoint.
@@ -102,9 +129,12 @@ enum {
   FALLBACK_L = 4,
   STREAM_K = 10,
   STREAM_L = 40,
-  /* C3 statement-shape limits. */
-  PREPARE_LIMIT = 20,
-  PREPARE_DELTA_LIMIT = 8,
+  /* C3 statement-shape limits, sized from the measured counts_ok windows at
+   * 10,000 x 8 SQ8: the cold window (nine setup reads plus the two deferred
+   * cache-key pragmas) prepares 15, the uncached Format-6 window 14 and the warm
+   * hit 11. Kept tight so a new eager read or a leaked prepare cannot hide. */
+  PREPARE_LIMIT = 15,
+  PREPARE_DELTA_LIMIT = 4,
   /* Demotion must prepare far more than the retained reader set. */
   FORCED_DEMOTE_MIN_EXTRA_PREPARES = 8,
   /* Five header prepares plus at most the one admission-closing reader try. */
@@ -222,9 +252,19 @@ typedef struct TestApi {
   /* Owner visit totals. */
   uint64_t (*owner_visit_total)(void);
   uint64_t (*last_query_visits)(void);
+  /* Phase-3 D7 navigation-cache counters and the one-shot bypass hook. */
+  uint64_t (*nav_cache_hits)(void);
+  uint64_t (*nav_cache_misses)(void);
+  uint64_t (*nav_cache_evictions)(void);
+  uint64_t (*nav_cache_slab_hits)(void);
+  uint64_t (*nav_cache_slab_misses)(void);
+  uint64_t (*nav_cache_adj_hits)(void);
+  uint64_t (*nav_cache_adj_misses)(void);
+  uint64_t (*nav_cache_bytes)(void);
+  void (*force_nav_cache_off)(void);
 } TestApi;
 
-#define TEST_API_SYMBOL_COUNT 38
+#define TEST_API_SYMBOL_COUNT 47
 
 /* C3 verdict checks are non-fatal: every measurement is reported before the
  * host exits nonzero, so a failing gate still records its machine-checkable
@@ -407,6 +447,24 @@ static TestApi resolve_test_api(const char *extension) {
       module, "vectorlite_test_owner_visit_total");
   api.last_query_visits = (uint64_t (*)(void))require_symbol(
       module, "vectorlite_test_last_query_visits");
+  api.nav_cache_hits = (uint64_t (*)(void))require_symbol(
+      module, "vectorlite_test_nav_cache_hits");
+  api.nav_cache_misses = (uint64_t (*)(void))require_symbol(
+      module, "vectorlite_test_nav_cache_misses");
+  api.nav_cache_evictions = (uint64_t (*)(void))require_symbol(
+      module, "vectorlite_test_nav_cache_evictions");
+  api.nav_cache_slab_hits = (uint64_t (*)(void))require_symbol(
+      module, "vectorlite_test_nav_cache_slab_hits");
+  api.nav_cache_slab_misses = (uint64_t (*)(void))require_symbol(
+      module, "vectorlite_test_nav_cache_slab_misses");
+  api.nav_cache_adj_hits = (uint64_t (*)(void))require_symbol(
+      module, "vectorlite_test_nav_cache_adj_hits");
+  api.nav_cache_adj_misses = (uint64_t (*)(void))require_symbol(
+      module, "vectorlite_test_nav_cache_adj_misses");
+  api.nav_cache_bytes = (uint64_t (*)(void))require_symbol(
+      module, "vectorlite_test_nav_cache_bytes");
+  api.force_nav_cache_off = (void (*)(void))require_symbol(
+      module, "vectorlite_test_force_nav_cache_off");
   printf("SYMBOLS resolved %d Debug-only instrumentation exports from %s\n",
          TEST_API_SYMBOL_COUNT, extension);
   return api;
@@ -446,6 +504,16 @@ typedef struct QueryCounters {
   uint64_t blob_closes;
   uint64_t owner_visits;
   uint64_t last_query_visits;
+  /* Phase-3 D7 navigation-cache counters. The eight monotonic counters are read
+   * as deltas; nav_bytes is the post-query retained-byte gauge, not a delta. */
+  uint64_t nav_hits;
+  uint64_t nav_misses;
+  uint64_t nav_evictions;
+  uint64_t nav_slab_hits;
+  uint64_t nav_slab_misses;
+  uint64_t nav_adj_hits;
+  uint64_t nav_adj_misses;
+  uint64_t nav_bytes;
   uint64_t executions;
 } QueryCounters;
 
@@ -479,6 +547,14 @@ static QueryCounters read_query_counters(void) {
   counters.blob_closes = test_api.blob_closes();
   counters.owner_visits = test_api.owner_visit_total();
   counters.last_query_visits = test_api.last_query_visits();
+  counters.nav_hits = test_api.nav_cache_hits();
+  counters.nav_misses = test_api.nav_cache_misses();
+  counters.nav_evictions = test_api.nav_cache_evictions();
+  counters.nav_slab_hits = test_api.nav_cache_slab_hits();
+  counters.nav_slab_misses = test_api.nav_cache_slab_misses();
+  counters.nav_adj_hits = test_api.nav_cache_adj_hits();
+  counters.nav_adj_misses = test_api.nav_cache_adj_misses();
+  counters.nav_bytes = test_api.nav_cache_bytes();
   counters.executions = 0;
   return counters;
 }
@@ -515,6 +591,16 @@ static QueryCounters counter_delta(QueryCounters before, QueryCounters after) {
   delta.blob_closes = after.blob_closes - before.blob_closes;
   delta.owner_visits = after.owner_visits - before.owner_visits;
   delta.last_query_visits = after.last_query_visits;
+  delta.nav_hits = after.nav_hits - before.nav_hits;
+  delta.nav_misses = after.nav_misses - before.nav_misses;
+  delta.nav_evictions = after.nav_evictions - before.nav_evictions;
+  delta.nav_slab_hits = after.nav_slab_hits - before.nav_slab_hits;
+  delta.nav_slab_misses = after.nav_slab_misses - before.nav_slab_misses;
+  delta.nav_adj_hits = after.nav_adj_hits - before.nav_adj_hits;
+  delta.nav_adj_misses = after.nav_adj_misses - before.nav_adj_misses;
+  /* nav_bytes is the retained-byte gauge after the query, so it is copied as a
+   * snapshot instead of being differenced. */
+  delta.nav_bytes = after.nav_bytes;
   delta.executions = after.executions - before.executions;
   return delta;
 }
@@ -843,70 +929,36 @@ static void churn_rows(sqlite3 *db, const char *table, int64_t first,
   REQUIRE(sqlite3_finalize(statement) == SQLITE_OK);
 }
 
+/* Stages one row through the public virtual table (a plain application INSERT),
+ * which moves the connection's committed mutation stamp without touching the
+ * published generation. */
+static void insert_extra_row(sqlite3 *db, const char *table, int64_t rowid,
+                             const float *vector, int dimension) {
+  char sql[256];
+  sqlite3_stmt *statement = NULL;
+  int written = snprintf(sql, sizeof(sql),
+                         "INSERT INTO %s(rowid,embedding) VALUES(?1,?2)", table);
+  REQUIRE(written > 0 && (size_t)written < sizeof(sql));
+  REQUIRE(sqlite3_prepare_v2(db, sql, -1, &statement, NULL) == SQLITE_OK);
+  REQUIRE(sqlite3_bind_int64(statement, 1, rowid) == SQLITE_OK);
+  REQUIRE(sqlite3_bind_blob(statement, 2, vector,
+                            (int)((size_t)dimension * sizeof(float)),
+                            SQLITE_STATIC) == SQLITE_OK);
+  REQUIRE(sqlite3_step(statement) == SQLITE_DONE);
+  REQUIRE(sqlite3_finalize(statement) == SQLITE_OK);
+  REQUIRE(sqlite3_get_autocommit(db) != 0);
+}
+
 /* --- measured public KNN queries ----------------------------------------- */
 
-static void knn_sql(char *out, size_t capacity, const char *table, int k, int l) {
+static void knn_sql(char *out, size_t capacity, const char *table, int k,
+                    int l) {
   int written = snprintf(
       out, capacity,
       "SELECT rowid FROM %s WHERE knn_search(embedding, "
       "knn_param(?1,%d,'{\"search_list_size\":%d}'))",
       table, k, l);
   REQUIRE(written > 0 && (size_t)written < capacity);
-}
-
-typedef struct SuccessMeasurement {
-  int k;
-  int l;
-  size_t rows;
-  Counters counters;
-  uint64_t last_search_l;
-  uint64_t reader_executions_delta;
-  uint64_t batch_calls_delta;
-  QueryCounters query;
-  char sql[512];
-} SuccessMeasurement;
-
-/* Resets the statement counters, runs exactly the public C3 query, fetches and
- * discards every row, finalizes the host statement and reads the counters. */
-static SuccessMeasurement measure_success(sqlite3 *db, const char *table,
-                                          int k, int l, const float *vector,
-                                          int dimension) {
-  SuccessMeasurement measurement;
-  sqlite3_stmt *statement = NULL;
-  uint64_t readers_before;
-  uint64_t batches_before;
-  QueryCounters before;
-  int rc;
-  memset(&measurement, 0, sizeof(measurement));
-  measurement.k = k;
-  measurement.l = l;
-  knn_sql(measurement.sql, sizeof(measurement.sql), table, k, l);
-  test_api.reset_counters();
-  readers_before = test_api.reader_executions();
-  batches_before = test_api.batch_calls();
-  before = read_query_counters();
-  trace_statements = 0;
-  trace_counting = 1;
-  REQUIRE(sqlite3_trace_v2(db, SQLITE_TRACE_STMT, trace_callback, NULL) ==
-          SQLITE_OK);
-  REQUIRE(sqlite3_prepare_v2(db, measurement.sql, -1, &statement, NULL) ==
-          SQLITE_OK);
-  REQUIRE(sqlite3_bind_blob(statement, 1, vector,
-                            (int)((size_t)dimension * sizeof(float)),
-                            SQLITE_STATIC) == SQLITE_OK);
-  while ((rc = sqlite3_step(statement)) == SQLITE_ROW) ++measurement.rows;
-  REQUIRE(rc == SQLITE_DONE);
-  REQUIRE(sqlite3_finalize(statement) == SQLITE_OK);
-  trace_counting = 0;
-  REQUIRE(sqlite3_trace_v2(db, 0, NULL, NULL) == SQLITE_OK);
-  measurement.counters = read_counters();
-  measurement.last_search_l = test_api.last_search_l();
-  measurement.reader_executions_delta =
-      test_api.reader_executions() - readers_before;
-  measurement.batch_calls_delta = test_api.batch_calls() - batches_before;
-  measurement.query = counter_delta(before, read_query_counters());
-  measurement.query.executions = trace_statements;
-  return measurement;
 }
 
 typedef struct ErrorMeasurement {
@@ -997,6 +1049,8 @@ static int knn_lists_identical(const KnnList *expected, const KnnList *actual) {
 }
 
 typedef struct KnnMeasurement {
+  int k;
+  int l;
   size_t rows;
   int step_code;
   int extended_code;
@@ -1025,9 +1079,9 @@ static void knn_rows_sql(char *out, size_t capacity, const char *table, int k,
  * records every returned (rowid, distance) pair even on a failing step, and
  * reads the final counters after the host statement is finalized, so lifecycle
  * balance is measured after the cursor closes. */
-static KnnMeasurement measure_knn_rows(sqlite3 *db, const char *table, int k,
-                                       int l, const float *vector,
-                                       int dimension) {
+static KnnMeasurement measure_knn_window(sqlite3 *db, const char *table, int k,
+                                         int l, const float *vector,
+                                         int dimension, int reset) {
   KnnMeasurement measurement;
   sqlite3_stmt *statement = NULL;
   uint64_t readers_before;
@@ -1035,8 +1089,10 @@ static KnnMeasurement measure_knn_rows(sqlite3 *db, const char *table, int k,
   int rc;
   memset(&measurement, 0, sizeof(measurement));
   REQUIRE(k > 0 && k <= RESULT_SLOTS);
+  measurement.k = k;
+  measurement.l = l;
   knn_rows_sql(measurement.sql, sizeof(measurement.sql), table, k, l);
-  test_api.reset_counters();
+  if (reset) test_api.reset_counters();
   readers_before = test_api.reader_executions();
   before = read_query_counters();
   trace_statements = 0;
@@ -1074,7 +1130,34 @@ static KnnMeasurement measure_knn_rows(sqlite3 *db, const char *table, int k,
   return measurement;
 }
 
+/* Every ordinary window resets the Debug counters first. The invalidation window
+ * spans one DML plus the query it invalidated, so it keeps the counters running
+ * and proves the whole write-then-read pair balances its statements. */
+static KnnMeasurement measure_knn_rows(sqlite3 *db, const char *table, int k,
+                                       int l, const float *vector,
+                                       int dimension) {
+  return measure_knn_window(db, table, k, l, vector, dimension, 1);
+}
+
 /* --- C3 identity checks --------------------------------------------------- */
+
+/* The three Phase-3 windows measured for one public query shape. A cold window
+ * starts on a freshly published or freshly invalidated table, a warm window
+ * repeats the exact same (k, L) query on the same connection so the whole
+ * traversal is resident, and an uncached window arms the Debug
+ * force_nav_cache_off() hook so Format 6's operation-local code path (bulk
+ * InMemory / MemoizedBlob) stays covered. */
+typedef enum MeasuredRoute {
+  ROUTE_COLD = 0,
+  ROUTE_WARM = 1,
+  ROUTE_UNCACHED = 2
+} MeasuredRoute;
+
+static const char *route_name(MeasuredRoute route) {
+  if (route == ROUTE_COLD) return "cold";
+  if (route == ROUTE_WARM) return "warm";
+  return "uncached";
+}
 
 /* Right-sized R (D10 section 3), capped at the eligible set by the extension:
  * SQ8 (effective_kind 1) -> (2*k).max(20), SQ4 (3) -> (3*k).max(24),
@@ -1107,48 +1190,117 @@ static uint64_t expected_owner_visits(const QueryCounters *q, int k,
   return terms + 2 * (uint64_t)k;
 }
 
-/* Asserts the C3 instrumented identity and the recorded call-map semantics on
- * one measured quantized success query. The host trace supplies total statement
+/* Reports the full Phase-3 evidence of one measured query. Every number is
+ * printed before any verdict so a failing gate still records its measurements. */
+static void report_nav_cache(const char *label, MeasuredRoute route,
+                             const KnnMeasurement *m) {
+  const QueryCounters *q = &m->query;
+  uint64_t terms = q->setup + q->expansions + q->scored + q->decision +
+                   q->projection;
+  printf("C3_NAV_CACHE %s route=%s executions=%" PRIu64 " terms=%" PRIu64
+         " setup=%" PRIu64 " expansions=%" PRIu64 " scored=%" PRIu64
+         " decision=%" PRIu64 " projection=%" PRIu64 " rerank_reads=%" PRIu64
+         " node_expand=%" PRIu64 " nav_hits=%" PRIu64 " nav_misses=%" PRIu64
+         " nav_evictions=%" PRIu64 " nav_slab_hits=%" PRIu64
+         " nav_slab_misses=%" PRIu64 " nav_adj_hits=%" PRIu64
+         " nav_adj_misses=%" PRIu64 " nav_bytes=%" PRIu64 " code_bulk=%" PRIu64
+         " code_blob=%" PRIu64 " code_sql=%" PRIu64 " blob_opens=%" PRIu64
+         " blob_closes=%" PRIu64 " memused=%" PRIu64
+         " last_query_visits=%" PRIu64 " prepares=%" PRIu64
+         " finalizes=%" PRIu64 " rows=%zu\n",
+         label, route_name(route), q->executions, terms, q->setup,
+         q->expansions, q->scored, q->decision, q->projection, q->rerank,
+         q->node_expand, q->nav_hits, q->nav_misses, q->nav_evictions,
+         q->nav_slab_hits, q->nav_slab_misses, q->nav_adj_hits,
+         q->nav_adj_misses, q->nav_bytes, q->code_bulk, q->code_blob,
+         q->code_sql, q->blob_opens, q->blob_closes, q->memused,
+         q->last_query_visits, m->after_finalize.prepares,
+         m->after_finalize.finalizes, m->rows);
+}
+
+/* Phase-3 C3.2: cold query #1 on a freshly published or freshly invalidated
+ * table misses the entry, populates slabs and adjacency lazily and executes
+ * exactly the two cache-key pragma statements beyond Format 6's shape. */
+static void check_nav_cold(const KnnMeasurement *m, int quantized) {
+  const QueryCounters *q = &m->query;
+  CHECK(q->nav_misses == 1);
+  CHECK(q->nav_hits == 0);
+  CHECK(q->nav_adj_misses > 0);
+  CHECK(q->nav_bytes > 0);
+  CHECK(q->setup == 9);
+  CHECK(m->after_finalize.prepares == m->after_finalize.finalizes);
+  CHECK(q->blob_opens == q->blob_closes);
+  if (quantized) {
+    /* One lazy operation-local miss reader at most. */
+    CHECK(q->blob_opens <= 1);
+  } else {
+    CHECK(q->nav_slab_hits == 0);
+    CHECK(q->nav_slab_misses == 0);
+  }
+}
+
+/* Phase-3 C3.3: warm query #2 repeating the same (k, L) query. Every slab and
+ * adjacency entry the traversal touches is resident, so the operation executes
+ * no NodeExpand, reads no code slab and opens no BLOB handle. */
+static void check_nav_warm(const KnnMeasurement *m, int quantized) {
+  const QueryCounters *q = &m->query;
+  CHECK(q->nav_hits == 1);
+  CHECK(q->nav_misses == 0);
+  CHECK(q->nav_adj_hits == q->expansions);
+  CHECK(q->nav_adj_misses == 0);
+  CHECK(q->node_expand == 0);
+  CHECK(q->setup == 8);
+  CHECK(q->nav_bytes > 0);
+  CHECK(q->code_bulk == 0);
+  CHECK(q->code_blob == 0);
+  CHECK(q->code_sql == 0);
+  CHECK(q->blob_opens == 0);
+  CHECK(q->blob_closes == 0);
+  CHECK(m->after_finalize.prepares == m->after_finalize.finalizes);
+  if (quantized) {
+    CHECK(q->nav_slab_hits > 0);
+    CHECK(q->nav_slab_misses == 0);
+  } else {
+    CHECK(q->nav_slab_hits == 0);
+    CHECK(q->nav_slab_misses == 0);
+  }
+}
+
+/* Phase-3 C3.6: the Debug force_nav_cache_off() hook takes the live entry,
+ * drops it and runs Format 6's operation-local path, so the cache gauge starts
+ * empty and no navigation-cache read is recorded. The caller must run this
+ * window right after a warm query so a live entry exists to evict. */
+static void check_nav_uncached(const KnnMeasurement *m) {
+  const QueryCounters *q = &m->query;
+  CHECK(q->nav_hits == 0);
+  CHECK(q->nav_misses == 0);
+  CHECK(q->nav_evictions == 1);
+  CHECK(q->nav_bytes == 0);
+  CHECK(q->nav_slab_hits == 0);
+  CHECK(q->nav_slab_misses == 0);
+  CHECK(q->nav_adj_hits == 0);
+  CHECK(q->nav_adj_misses == 0);
+  CHECK(q->setup == 9);
+  CHECK(m->after_finalize.prepares == m->after_finalize.finalizes);
+}
+
+/* Asserts the Phase-3 route evidence and the D10 owner-visit identity on one
+ * measured quantized success query. The host trace supplies total statement
  * executions; every other term is an exported Debug-only counter. */
 static void check_c3_quantized_identity(const char *label,
-                                        const SuccessMeasurement *m,
-                                        int quantized_kind) {
+                                        const KnnMeasurement *m,
+                                        int quantized_kind,
+                                        MeasuredRoute route) {
   const QueryCounters *q = &m->query;
   uint64_t terms = q->setup + q->expansions + q->scored + q->decision +
                    q->projection;
   uint64_t owner_visits = expected_owner_visits(q, m->k, 1);
   uint64_t bound = rerank_bound(quantized_kind, m->k, m->l);
-  printf("C3_IDENTITY %s executions=%" PRIu64 " terms=%" PRIu64
-         " setup=%" PRIu64 " expansions=%" PRIu64 " scored=%" PRIu64
-         " decision=%" PRIu64 " projection=%" PRIu64
-         " rerank_reads=%" PRIu64 " rerank_bound=%" PRIu64
-         " code_bulk=%" PRIu64 " code_blob=%" PRIu64 " code_sql=%" PRIu64
-         " memused=%" PRIu64 " identity_3table=%" PRIu64
-         " fallback_3table=%" PRIu64 " carry_hits=%" PRIu64
-         " carry_misses=%" PRIu64 " pair_free=1"
-         " last_query_visits=%" PRIu64 " owner_visits_expected=%" PRIu64
-         " retired_admissions=%" PRIu64 " retired_fallbacks=%" PRIu64
-         " retired_size=%" PRIu64 "\n",
-         label, q->executions, terms, q->setup, q->expansions, q->scored,
-         q->decision, q->projection, q->rerank, bound, q->code_bulk,
-         q->code_blob, q->code_sql, q->memused, q->identity_3table,
-         q->fallback_3table, q->carry_hits, q->carry_misses,
-         q->last_query_visits, owner_visits, q->retired_admissions,
-         q->retired_fallbacks, q->retired_size);
+  report_nav_cache(label, route, m);
+  CHECK(m->step_code == SQLITE_DONE);
+  CHECK(m->rows == (size_t)m->k);
   CHECK(q->identity_3table == 0);
   CHECK(q->fallback_3table == 0);
-  /* Fixture-qualified constant (C3/D8): metadata, generation, root node,
-   * retired count, root identity, root state, root decision, stamp capture,
-   * stamp verify. */
-  CHECK(q->setup == 9);
-  /* Format 6 routes neighbour scoring through the pre-scored batch hook
-   * (score_vectors_batch), so one statement execution scores a whole batch: the
-   * host-observed execution count is bounded above by the per-shape term count
-   * and always covers at least every setup read and expansion. The exact
-   * per-candidate identity lives in the D10 owner-visit formula below, which is
-   * unchanged and must match bit for bit. */
-  CHECK(q->executions <= terms);
-  CHECK(q->executions >= q->setup + q->expansions);
   CHECK(q->scored > 0);
   CHECK(q->decision == (uint64_t)m->l);
   CHECK(q->projection == (uint64_t)m->k);
@@ -1162,38 +1314,78 @@ static void check_c3_quantized_identity(const char *label,
   CHECK(q->carry_hits == 0);
   CHECK(q->rerank <= bound);
   CHECK(q->rerank > 0);
-  CHECK(q->code_bulk > 0);
-  CHECK(q->code_blob == 0);
-  CHECK(q->code_sql == 0);
   CHECK(q->memused >= (uint64_t)MEMUSED_MIN_PER_QUERY);
   CHECK(q->memused <= (uint64_t)MEMUSED_MAX_PER_QUERY);
-  CHECK(q->blob_opens == q->blob_closes);
+  /* The D10 owner-visit identity is route-independent and must hold bit for
+   * bit on the cold, warm and uncached windows alike. */
   CHECK(q->last_query_visits == owner_visits);
   CHECK(m->last_search_l == (uint64_t)m->l);
-  CHECK(m->counters.prepares == m->counters.finalizes);
+  if (route == ROUTE_WARM) {
+    check_nav_warm(m, 1);
+    /* Format 6 scores through the pre-scored batch hook, so the host-observed
+     * execution count stays bounded by the per-shape term count, and every
+     * expansion not executed as NodeExpand is served from the adjacency cache. */
+    CHECK(q->executions <= terms);
+    CHECK(q->executions + q->nav_adj_hits >= q->setup + q->expansions);
+  } else if (route == ROUTE_COLD) {
+    check_nav_cold(m, 1);
+    /* Cold populates the slabs lazily through the operation-local miss reader
+     * and never bulk-loads the generation. */
+    CHECK(q->nav_slab_misses > 0);
+    CHECK(q->code_bulk == 0);
+    CHECK(q->code_blob > 0);
+    CHECK(q->code_sql == 0);
+    CHECK(q->executions <= terms);
+    CHECK(q->executions + q->nav_adj_hits >= q->setup + q->expansions);
+  } else {
+    check_nav_uncached(m);
+    /* The uncached window is Format 6 exactly: no pragma statements, and the
+     * pre-scored batch hook keeps the host-observed count inside the per-shape
+     * term count while still covering every setup read and expansion. */
+    CHECK(q->executions <= terms);
+    CHECK(q->executions + q->nav_adj_hits >= q->setup + q->expansions);
+    if (quantized_kind == 3) {
+      /* SQ4 above the bulk threshold: the MemoizedBlob reader serves every
+       * touched slab through one incremental-BLOB handle and never more than
+       * once per slab. */
+      CHECK(q->code_bulk == 0);
+      CHECK(q->code_blob > 0);
+      CHECK(q->code_blob <= (uint64_t)SQ4_CODE_SLABS);
+      CHECK(q->code_sql == 0);
+      CHECK(q->blob_opens == 1);
+      CHECK(q->blob_closes == 1);
+    } else {
+      /* SQ8 below the bulk threshold: one in-operation bulk load, zero slab
+       * reads. */
+      CHECK(q->code_bulk == 1);
+      CHECK(q->code_blob == 0);
+      CHECK(q->code_sql == 0);
+    }
+  }
 }
 
-/* Asserts the C3 identity for the quantization=none exact-FP32 route. */
+/* Asserts the Phase-3 route evidence and the C3 identity for the
+ * quantization=none exact-FP32 route.
+ *
+ * quantization=none never reads a code slab, so the only statement-count
+ * difference between the windows is the two cache-key pragma statements the
+ * host trace counts in executions (D2.2 keeps them out of setup):
+ *   cold      setup == 9, executions == terms + 2
+ *   warm      setup == 8, executions + nav_cache_adj_hits == terms + 2
+ *   uncached  setup == 9, executions == terms
+ */
 static void check_c3_exact_identity(const char *label,
-                                    const SuccessMeasurement *m) {
+                                    const KnnMeasurement *m,
+                                    MeasuredRoute route) {
   const QueryCounters *q = &m->query;
   uint64_t terms = q->setup + q->expansions + q->scored + q->decision +
                    q->projection;
   uint64_t owner_visits = expected_owner_visits(q, m->k, 0);
-  printf("C3_EXACT_IDENTITY %s executions=%" PRIu64 " terms=%" PRIu64
-         " setup=%" PRIu64 " expansions=%" PRIu64 " scored=%" PRIu64
-         " decision=%" PRIu64 " projection=%" PRIu64 " rerank_reads=%" PRIu64
-         " rerank_point=%" PRIu64 " code_bulk=%" PRIu64 " code_blob=%" PRIu64
-         " code_sql=%" PRIu64 " memused=%" PRIu64 " carry_hits=%" PRIu64
-         " last_query_visits=%" PRIu64 " owner_visits_expected=%" PRIu64 "\n",
-         label, q->executions, terms, q->setup, q->expansions, q->scored,
-         q->decision, q->projection, q->rerank, q->rerank_point, q->code_bulk,
-         q->code_blob, q->code_sql, q->memused, q->carry_hits,
-         q->last_query_visits, owner_visits);
+  report_nav_cache(label, route, m);
+  CHECK(m->step_code == SQLITE_DONE);
+  CHECK(m->rows == (size_t)m->k);
   CHECK(q->identity_3table == 0);
   CHECK(q->fallback_3table == 0);
-  CHECK(q->setup == 9);
-  CHECK(q->executions == terms);
   CHECK(q->decision == (uint64_t)m->l);
   CHECK(q->projection == (uint64_t)m->k);
   CHECK(q->carry_admissions == 1);
@@ -1209,67 +1401,18 @@ static void check_c3_exact_identity(const char *label,
   CHECK(q->code_sql == 0);
   CHECK(q->memused >= (uint64_t)MEMUSED_MIN_PER_QUERY);
   CHECK(q->memused <= (uint64_t)MEMUSED_MAX_PER_QUERY);
-  CHECK(q->blob_opens == q->blob_closes);
   CHECK(q->last_query_visits == owner_visits);
   CHECK(m->last_search_l == (uint64_t)m->l);
-  CHECK(m->counters.prepares == m->counters.finalizes);
-}
-
-/* Asserts the C3 identity for the SQ4 MemoizedBlob route.
- *
- * The generation's total code payload (1,575,000 B) is above the 1,500,000 B
- * bulk threshold, so the operation admits CodeStore::MemoizedBlob: one lazy
- * incremental-BLOB read per slab on first touch. Every slab is 525 two-row
- * tagless slabs, so a correct run never performs more slab reads than there are
- * slabs, however nonconsecutively the traversal revisits them.
- */
-static void check_c3_memoized_identity(const char *label,
-                                      const SuccessMeasurement *m,
-                                      int quantized_kind) {
-  const QueryCounters *q = &m->query;
-  uint64_t terms = q->setup + q->expansions + q->scored + q->decision +
-                   q->projection;
-  uint64_t owner_visits = expected_owner_visits(q, m->k, 1);
-  uint64_t bound = rerank_bound(quantized_kind, m->k, m->l);
-  printf("C3_MEMOIZED_IDENTITY %s executions=%" PRIu64 " terms=%" PRIu64
-         " setup=%" PRIu64 " expansions=%" PRIu64 " scored=%" PRIu64
-         " decision=%" PRIu64 " projection=%" PRIu64
-         " rerank_reads=%" PRIu64 " rerank_bound=%" PRIu64
-         " code_bulk=%" PRIu64 " code_blob=%" PRIu64 " code_sql=%" PRIu64
-         " code_slabs=%d memused=%" PRIu64 " blob_opens=%" PRIu64
-         " blob_closes=%" PRIu64 " last_query_visits=%" PRIu64
-         " owner_visits_expected=%" PRIu64 "\n",
-         label, q->executions, terms, q->setup, q->expansions, q->scored,
-         q->decision, q->projection, q->rerank, bound, q->code_bulk,
-         q->code_blob, q->code_sql, SQ4_CODE_SLABS, q->memused, q->blob_opens,
-         q->blob_closes, q->last_query_visits, owner_visits);
-  CHECK(q->identity_3table == 0);
-  CHECK(q->fallback_3table == 0);
-  CHECK(q->setup == 9);
-  CHECK(q->executions <= terms);
-  CHECK(q->executions >= q->setup + q->expansions);
-  CHECK(q->scored > 0);
-  CHECK(q->decision == (uint64_t)m->l);
-  CHECK(q->projection == (uint64_t)m->k);
-  CHECK(q->point_rerank_point == 1);
-  CHECK(q->point_node_score == 0);
-  CHECK(q->carry_admissions == 1);
-  CHECK(q->carry_hits == 0);
-  CHECK(q->rerank <= bound);
-  CHECK(q->rerank > 0);
-  /* MemoizedBlob: no bulk load, at least one lazy slab read, no SQL slab read,
-   * and never more reads than there are slabs. */
-  CHECK(q->code_bulk == 0);
-  CHECK(q->code_blob > 0);
-  CHECK(q->code_blob <= (uint64_t)SQ4_CODE_SLABS);
-  CHECK(q->code_sql == 0);
-  CHECK(q->blob_opens == 1);
-  CHECK(q->blob_opens == q->blob_closes);
-  CHECK(q->memused >= (uint64_t)MEMUSED_MIN_PER_QUERY);
-  CHECK(q->memused <= (uint64_t)MEMUSED_MAX_PER_QUERY);
-  CHECK(q->last_query_visits == owner_visits);
-  CHECK(m->last_search_l == (uint64_t)m->l);
-  CHECK(m->counters.prepares == m->counters.finalizes);
+  if (route == ROUTE_WARM) {
+    check_nav_warm(m, 0);
+    CHECK(q->executions + q->nav_adj_hits == terms + 2);
+  } else if (route == ROUTE_COLD) {
+    check_nav_cold(m, 0);
+    CHECK(q->executions == terms + 2);
+  } else {
+    check_nav_uncached(m);
+    CHECK(q->executions == terms);
+  }
 }
 
 /* --- test body ------------------------------------------------------------ */
@@ -1305,11 +1448,20 @@ typedef struct StreamProbe {
   uint64_t rerank;
   uint64_t opens;
   uint64_t closes;
+  /* Phase-3 navigation-cache evidence for the same measured query. */
+  uint64_t nav_hits;
+  uint64_t nav_misses;
+  uint64_t nav_slab_misses;
+  uint64_t nav_bytes;
   KnnList list;
 } StreamProbe;
 
+/* bypass_nav_cache arms the Debug force_nav_cache_off() hook so the probe keeps
+ * observing Format 6's exact InMemory -> BlobStreaming -> SqlStreaming ladder;
+ * the 0 arm exercises the default cached-lazy reader on the same fixture. */
 static StreamProbe probe_stream_budget(sqlite3 *db, uint64_t cache_bytes,
-                                       int force_blob_open_fail) {
+                                       int force_blob_open_fail,
+                                       int bypass_nav_cache) {
   StreamProbe probe;
   char options[OPTIONS_BYTES];
   char sql[256];
@@ -1327,6 +1479,7 @@ static StreamProbe probe_stream_budget(sqlite3 *db, uint64_t cache_bytes,
   create_and_publish(db, STREAM_TABLE, options, STREAM_ROWS, STREAM_DIMENSION,
                      NULL);
   if (force_blob_open_fail) test_api.force_blob_open_fail();
+  if (bypass_nav_cache) test_api.force_nav_cache_off();
   before = read_query_counters();
   opens_before = test_api.blob_opens();
   closes_before = test_api.blob_closes();
@@ -1361,6 +1514,11 @@ static StreamProbe probe_stream_budget(sqlite3 *db, uint64_t cache_bytes,
   probe.rerank = after.rerank - before.rerank;
   probe.opens = test_api.blob_opens() - opens_before;
   probe.closes = test_api.blob_closes() - closes_before;
+  probe.nav_hits = after.nav_hits - before.nav_hits;
+  probe.nav_misses = after.nav_misses - before.nav_misses;
+  probe.nav_slab_misses = after.nav_slab_misses - before.nav_slab_misses;
+  /* The retained-byte gauge after the query (a snapshot, not a delta). */
+  probe.nav_bytes = after.nav_bytes;
   probe.ok = 1;
   return probe;
 }
@@ -1383,12 +1541,23 @@ int main(int argc, char **argv) {
   int64_t partial_population;
   int64_t fallback_population;
   int64_t reference_population;
-  SuccessMeasurement low;
-  SuccessMeasurement high;
-  SuccessMeasurement none_low;
-  SuccessMeasurement none_high;
-  SuccessMeasurement sq4_low;
-  SuccessMeasurement sq4_high;
+  KnnMeasurement ok_cold_l10;
+  KnnMeasurement ok_warm_l10;
+  KnnMeasurement ok_uncached_l10;
+  KnnMeasurement ok_cold_l100;
+  KnnMeasurement ok_warm_l100;
+  KnnMeasurement none_cold_l10;
+  KnnMeasurement none_warm_l10;
+  KnnMeasurement none_uncached_l10;
+  KnnMeasurement none_cold_l100;
+  KnnMeasurement none_warm_l100;
+  KnnMeasurement sq4_cold_l10;
+  KnnMeasurement sq4_warm_l10;
+  KnnMeasurement sq4_uncached_l10;
+  KnnMeasurement sq4_cold_l100;
+  KnnMeasurement sq4_warm_l100;
+  KnnMeasurement invalidated_warm;
+  KnnMeasurement invalidated;
   ErrorMeasurement forced;
   KnnMeasurement normal_result;
   KnnMeasurement demoted;
@@ -1497,74 +1666,113 @@ int main(int argc, char **argv) {
           (uint64_t)(FALLBACK_ROWS - 10));
   REQUIRE(sqlite3_get_autocommit(db) != 0);
 
-  /* Warm the query shape once; the measured statements below are the exact
-   * public C3 SQL and are still the only statements counted. */
-  {
-    SuccessMeasurement warmup =
-        measure_success(db, SUCCESS_TABLE, SUCCESS_K, SUCCESS_LOW_L,
-                        query_vector, DIMENSION);
-    REQUIRE(warmup.rows == (size_t)SUCCESS_K);
-    SuccessMeasurement none_warmup =
-        measure_success(db, NONE_TABLE, SUCCESS_K, SUCCESS_LOW_L, query_vector,
-                        DIMENSION);
-    REQUIRE(none_warmup.rows == (size_t)SUCCESS_K);
-  }
-  low = measure_success(db, SUCCESS_TABLE, SUCCESS_K, SUCCESS_LOW_L,
-                        query_vector, DIMENSION);
-  high = measure_success(db, SUCCESS_TABLE, SUCCESS_K, SUCCESS_HIGH_L,
-                         query_vector, DIMENSION);
-  none_low = measure_success(db, NONE_TABLE, SUCCESS_K, SUCCESS_LOW_L,
-                             query_vector, DIMENSION);
-  none_high = measure_success(db, NONE_TABLE, SUCCESS_K, SUCCESS_HIGH_L,
-                              query_vector, DIMENSION);
-  printf("SQL_L10 %s\n", low.sql);
-  printf("SQL_L100 %s\n", high.sql);
+  /* --- Phase-3 C3, counts_ok (SQ8): cold query #1 on the freshly published
+   * table, warm query #2 repeating the exact same (k, L) on the same connection,
+   * the force_nav_cache_off() window that keeps Format 6's InMemory bulk load
+   * covered, and a second cold/warm pair at L=100. The uncached window drops the
+   * live entry, so the following L=100 query starts cold again. --- */
+  ok_cold_l10 = measure_knn_rows(db, SUCCESS_TABLE, SUCCESS_K, SUCCESS_LOW_L,
+                                 query_vector, DIMENSION);
+  ok_warm_l10 = measure_knn_rows(db, SUCCESS_TABLE, SUCCESS_K, SUCCESS_LOW_L,
+                                 query_vector, DIMENSION);
+  test_api.force_nav_cache_off();
+  ok_uncached_l10 = measure_knn_rows(db, SUCCESS_TABLE, SUCCESS_K,
+                                     SUCCESS_LOW_L, query_vector, DIMENSION);
+  ok_cold_l100 = measure_knn_rows(db, SUCCESS_TABLE, SUCCESS_K,
+                                  SUCCESS_HIGH_L, query_vector, DIMENSION);
+  ok_warm_l100 = measure_knn_rows(db, SUCCESS_TABLE, SUCCESS_K,
+                                  SUCCESS_HIGH_L, query_vector, DIMENSION);
+  printf("SQL_L10 %s\n", ok_cold_l10.sql);
+  printf("SQL_L100 %s\n", ok_cold_l100.sql);
   printf("MEASURED_L10 prepares=%" PRIu64 " finalizes=%" PRIu64
          " rows=%zu last_search_l=%" PRIu64 " reader_executions_delta=%" PRIu64
-         " batch_calls_delta=%" PRIu64 " memused=%" PRIu64
-         " rerank_reads=%" PRIu64 " code_bulk=%" PRIu64 "\n",
-         low.counters.prepares, low.counters.finalizes, low.rows,
-         low.last_search_l, low.reader_executions_delta,
-         low.batch_calls_delta, low.query.memused, low.query.rerank,
-         low.query.code_bulk);
+         " memused=%" PRIu64 " rerank_reads=%" PRIu64 " code_bulk=%" PRIu64
+         "\n",
+         ok_cold_l10.after_finalize.prepares,
+         ok_cold_l10.after_finalize.finalizes, ok_cold_l10.rows,
+         ok_cold_l10.last_search_l, ok_cold_l10.reader_executions_delta,
+         ok_cold_l10.query.memused, ok_cold_l10.query.rerank,
+         ok_cold_l10.query.code_bulk);
   printf("MEASURED_L100 prepares=%" PRIu64 " finalizes=%" PRIu64
          " rows=%zu last_search_l=%" PRIu64 " reader_executions_delta=%" PRIu64
-         " batch_calls_delta=%" PRIu64 " memused=%" PRIu64
-         " rerank_reads=%" PRIu64 " code_bulk=%" PRIu64 "\n",
-         high.counters.prepares, high.counters.finalizes, high.rows,
-         high.last_search_l, high.reader_executions_delta,
-         high.batch_calls_delta, high.query.memused, high.query.rerank,
-         high.query.code_bulk);
-  CHECK(low.rows == (size_t)SUCCESS_K);
-  CHECK(high.rows == (size_t)SUCCESS_K);
-  CHECK(low.counters.prepares <= PREPARE_LIMIT);
-  CHECK(high.counters.prepares <= PREPARE_LIMIT);
-  prepare_delta = low.counters.prepares > high.counters.prepares
-                      ? low.counters.prepares - high.counters.prepares
-                      : high.counters.prepares - low.counters.prepares;
+         " memused=%" PRIu64 " rerank_reads=%" PRIu64 " code_bulk=%" PRIu64
+         "\n",
+         ok_cold_l100.after_finalize.prepares,
+         ok_cold_l100.after_finalize.finalizes, ok_cold_l100.rows,
+         ok_cold_l100.last_search_l, ok_cold_l100.reader_executions_delta,
+         ok_cold_l100.query.memused, ok_cold_l100.query.rerank,
+         ok_cold_l100.query.code_bulk);
+  CHECK(ok_cold_l10.rows == (size_t)SUCCESS_K);
+  CHECK(ok_warm_l10.rows == (size_t)SUCCESS_K);
+  CHECK(ok_uncached_l10.rows == (size_t)SUCCESS_K);
+  CHECK(ok_cold_l100.rows == (size_t)SUCCESS_K);
+  CHECK(ok_warm_l100.rows == (size_t)SUCCESS_K);
+  /* The cold window prepares the two cache-key pragmas, so it is the widest
+   * prepare set this shape ever needs; every window must stay inside both the
+   * absolute limit and the cold-to-warm delta limit. */
+  CHECK(ok_cold_l10.after_finalize.prepares <= PREPARE_LIMIT);
+  CHECK(ok_cold_l100.after_finalize.prepares <= PREPARE_LIMIT);
+  CHECK(ok_warm_l10.after_finalize.prepares <= PREPARE_LIMIT);
+  CHECK(ok_warm_l100.after_finalize.prepares <= PREPARE_LIMIT);
+  CHECK(ok_uncached_l10.after_finalize.prepares <= PREPARE_LIMIT);
+  prepare_delta = ok_cold_l10.after_finalize.prepares >
+                          ok_warm_l10.after_finalize.prepares
+                      ? ok_cold_l10.after_finalize.prepares -
+                            ok_warm_l10.after_finalize.prepares
+                      : ok_warm_l10.after_finalize.prepares -
+                            ok_cold_l10.after_finalize.prepares;
   CHECK(prepare_delta <= PREPARE_DELTA_LIMIT);
-  CHECK(low.counters.prepares == low.counters.finalizes);
-  CHECK(high.counters.prepares == high.counters.finalizes);
-  CHECK(low.last_search_l == (uint64_t)SUCCESS_LOW_L);
-  CHECK(high.last_search_l == (uint64_t)SUCCESS_HIGH_L);
-  CHECK(low.reader_executions_delta > 0);
-  CHECK(high.reader_executions_delta > 0);
+  CHECK(ok_cold_l10.last_search_l == (uint64_t)SUCCESS_LOW_L);
+  CHECK(ok_cold_l100.last_search_l == (uint64_t)SUCCESS_HIGH_L);
+  CHECK(ok_cold_l10.reader_executions_delta > 0);
+  CHECK(ok_cold_l100.reader_executions_delta > 0);
   CHECK(test_api.reader_executions() > 0);
   /* Format 6 scores quantized neighbours through score_vectors_batch instead of
    * the Format-5 with_vectors_batch override, so the per-shape reader execution
-   * counters (NodeExpand / RerankPoint / NodeIdentity) are the mechanism proof. */
-  CHECK(low.query.node_expand > 0);
-  CHECK(high.query.node_expand > 0);
-  CHECK(low.query.code_bulk > 0);
-  CHECK(high.query.code_bulk > 0);
-  check_c3_quantized_identity("L10", &low, 1);
-  check_c3_quantized_identity("L100", &high, 1);
-  CHECK(none_low.rows == (size_t)SUCCESS_K);
-  CHECK(none_high.rows == (size_t)SUCCESS_K);
-  check_c3_exact_identity("none-L10", &none_low);
-  check_c3_exact_identity("none-L100", &none_high);
-  CHECK(none_low.counters.prepares == none_low.counters.finalizes);
-  CHECK(none_high.counters.prepares == none_high.counters.finalizes);
+   * counters (NodeExpand / RerankPoint / NodeIdentity) are the mechanism proof.
+   * Cold executes NodeExpand; warm resolves every expansion from AdjCache. */
+  CHECK(ok_cold_l10.query.node_expand > 0);
+  CHECK(ok_cold_l100.query.node_expand > 0);
+  CHECK(ok_uncached_l10.query.code_bulk == 1);
+  check_c3_quantized_identity("ok-cold-L10", &ok_cold_l10, 1, ROUTE_COLD);
+  check_c3_quantized_identity("ok-warm-L10", &ok_warm_l10, 1, ROUTE_WARM);
+  check_c3_quantized_identity("ok-uncached-L10", &ok_uncached_l10, 1,
+                              ROUTE_UNCACHED);
+  check_c3_quantized_identity("ok-cold-L100", &ok_cold_l100, 1, ROUTE_COLD);
+  check_c3_quantized_identity("ok-warm-L100", &ok_warm_l100, 1, ROUTE_WARM);
+  /* 0-ULP parity: the warm entry and the uncached Format-6 path both return the
+   * exact rowids, order and distance bits the cold query returned. */
+  CHECK(knn_lists_identical(&ok_cold_l10.list, &ok_warm_l10.list));
+  CHECK(knn_lists_identical(&ok_cold_l10.list, &ok_uncached_l10.list));
+  CHECK(knn_lists_identical(&ok_cold_l100.list, &ok_warm_l100.list));
+
+  /* --- Phase-3 C3, counts_none: the same cold/warm/uncached windows on the
+   * exact-FP32 route. The table stores no code artifact, so the only statement
+   * difference is the two cache-key pragmas counted in executions. --- */
+  none_cold_l10 = measure_knn_rows(db, NONE_TABLE, SUCCESS_K, SUCCESS_LOW_L,
+                                   query_vector, DIMENSION);
+  none_warm_l10 = measure_knn_rows(db, NONE_TABLE, SUCCESS_K, SUCCESS_LOW_L,
+                                   query_vector, DIMENSION);
+  test_api.force_nav_cache_off();
+  none_uncached_l10 = measure_knn_rows(db, NONE_TABLE, SUCCESS_K, SUCCESS_LOW_L,
+                                       query_vector, DIMENSION);
+  none_cold_l100 = measure_knn_rows(db, NONE_TABLE, SUCCESS_K, SUCCESS_HIGH_L,
+                                    query_vector, DIMENSION);
+  none_warm_l100 = measure_knn_rows(db, NONE_TABLE, SUCCESS_K, SUCCESS_HIGH_L,
+                                    query_vector, DIMENSION);
+  check_c3_exact_identity("none-cold-L10", &none_cold_l10, ROUTE_COLD);
+  check_c3_exact_identity("none-warm-L10", &none_warm_l10, ROUTE_WARM);
+  check_c3_exact_identity("none-uncached-L10", &none_uncached_l10,
+                          ROUTE_UNCACHED);
+  check_c3_exact_identity("none-cold-L100", &none_cold_l100, ROUTE_COLD);
+  check_c3_exact_identity("none-warm-L100", &none_warm_l100, ROUTE_WARM);
+  CHECK(none_cold_l10.after_finalize.prepares ==
+        none_cold_l10.after_finalize.finalizes);
+  CHECK(none_cold_l100.after_finalize.prepares ==
+        none_cold_l100.after_finalize.finalizes);
+  CHECK(knn_lists_identical(&none_cold_l10.list, &none_warm_l10.list));
+  CHECK(knn_lists_identical(&none_cold_l10.list, &none_uncached_l10.list));
+  CHECK(knn_lists_identical(&none_cold_l100.list, &none_warm_l100.list));
 
   /* --- SQ4 + MemoizedBlob: 1,050 x 3,000D resolves to the SQ4 plan with
    * 1,575,000 total code bytes, which is above the 1,500,000 bulk threshold, so
@@ -1579,37 +1787,64 @@ int main(int argc, char **argv) {
   /* effective_kind 3 is SQ4; the plan is header + 4 param chunks + 525 slabs. */
   REQUIRE(sq4_candidate.effective_quantizer == 3);
   REQUIRE(sq4_candidate.code_row_count == 1 + 4 + (uint64_t)SQ4_CODE_SLABS);
-  {
-    SuccessMeasurement warmup =
-        measure_success(db, SQ4_TABLE, SUCCESS_K, SUCCESS_LOW_L,
-                        sq4_query_vector, SQ4_DIMENSION);
-    REQUIRE(warmup.rows == (size_t)SUCCESS_K);
-  }
-  sq4_low = measure_success(db, SQ4_TABLE, SUCCESS_K, SUCCESS_LOW_L,
-                            sq4_query_vector, SQ4_DIMENSION);
-  sq4_high = measure_success(db, SQ4_TABLE, SUCCESS_K, SUCCESS_HIGH_L,
-                             sq4_query_vector, SQ4_DIMENSION);
+  /* --- Phase-3 C3 on the SQ4 plan: the same cold/warm/uncached windows. The
+   * uncached window is Format 6's MemoizedBlob reader (the generation's 1,575,000
+   * code bytes are above the 1,500,000 bulk threshold), while the cold and warm
+   * windows serve the same slabs from SlabCache. --- */
+  sq4_cold_l10 = measure_knn_rows(db, SQ4_TABLE, SUCCESS_K, SUCCESS_LOW_L,
+                                  sq4_query_vector, SQ4_DIMENSION);
+  sq4_warm_l10 = measure_knn_rows(db, SQ4_TABLE, SUCCESS_K, SUCCESS_LOW_L,
+                                  sq4_query_vector, SQ4_DIMENSION);
+  test_api.force_nav_cache_off();
+  sq4_uncached_l10 = measure_knn_rows(db, SQ4_TABLE, SUCCESS_K, SUCCESS_LOW_L,
+                                      sq4_query_vector, SQ4_DIMENSION);
+  sq4_cold_l100 = measure_knn_rows(db, SQ4_TABLE, SUCCESS_K, SUCCESS_HIGH_L,
+                                   sq4_query_vector, SQ4_DIMENSION);
+  sq4_warm_l100 = measure_knn_rows(db, SQ4_TABLE, SUCCESS_K, SUCCESS_HIGH_L,
+                                   sq4_query_vector, SQ4_DIMENSION);
   printf("MEASURED_SQ4_L10 rows=%zu prepares=%" PRIu64 " finalizes=%" PRIu64
          " rerank_reads=%" PRIu64 " code_bulk=%" PRIu64 " code_blob=%" PRIu64
          " code_sql=%" PRIu64 " blob_opens=%" PRIu64 " blob_closes=%" PRIu64
-         "\n",
-         sq4_low.rows, sq4_low.counters.prepares, sq4_low.counters.finalizes,
-         sq4_low.query.rerank, sq4_low.query.code_bulk, sq4_low.query.code_blob,
-         sq4_low.query.code_sql, sq4_low.query.blob_opens,
-         sq4_low.query.blob_closes);
+         " nav_hits=%" PRIu64 " nav_misses=%" PRIu64 "\n",
+         sq4_cold_l10.rows, sq4_cold_l10.after_finalize.prepares,
+         sq4_cold_l10.after_finalize.finalizes, sq4_cold_l10.query.rerank,
+         sq4_cold_l10.query.code_bulk, sq4_cold_l10.query.code_blob,
+         sq4_cold_l10.query.code_sql, sq4_cold_l10.query.blob_opens,
+         sq4_cold_l10.query.blob_closes, sq4_cold_l10.query.nav_hits,
+         sq4_cold_l10.query.nav_misses);
   printf("MEASURED_SQ4_L100 rows=%zu prepares=%" PRIu64 " finalizes=%" PRIu64
          " rerank_reads=%" PRIu64 " code_bulk=%" PRIu64 " code_blob=%" PRIu64
          " code_sql=%" PRIu64 " blob_opens=%" PRIu64 " blob_closes=%" PRIu64
+         " nav_hits=%" PRIu64 " nav_misses=%" PRIu64 "\n",
+         sq4_cold_l100.rows, sq4_cold_l100.after_finalize.prepares,
+         sq4_cold_l100.after_finalize.finalizes, sq4_cold_l100.query.rerank,
+         sq4_cold_l100.query.code_bulk, sq4_cold_l100.query.code_blob,
+         sq4_cold_l100.query.code_sql, sq4_cold_l100.query.blob_opens,
+         sq4_cold_l100.query.blob_closes, sq4_cold_l100.query.nav_hits,
+         sq4_cold_l100.query.nav_misses);
+  printf("MEASURED_SQ4_UNCACHED rows=%zu code_bulk=%" PRIu64 " code_blob=%" PRIu64
+         " code_sql=%" PRIu64 " blob_opens=%" PRIu64 " blob_closes=%" PRIu64
+         " nav_hits=%" PRIu64 " nav_misses=%" PRIu64 " nav_bytes=%" PRIu64
          "\n",
-         sq4_high.rows, sq4_high.counters.prepares,
-         sq4_high.counters.finalizes, sq4_high.query.rerank,
-         sq4_high.query.code_bulk, sq4_high.query.code_blob,
-         sq4_high.query.code_sql, sq4_high.query.blob_opens,
-         sq4_high.query.blob_closes);
-  CHECK(sq4_low.rows == (size_t)SUCCESS_K);
-  CHECK(sq4_high.rows == (size_t)SUCCESS_K);
-  check_c3_memoized_identity("sq4-L10", &sq4_low, 3);
-  check_c3_memoized_identity("sq4-L100", &sq4_high, 3);
+         sq4_uncached_l10.rows, sq4_uncached_l10.query.code_bulk,
+         sq4_uncached_l10.query.code_blob, sq4_uncached_l10.query.code_sql,
+         sq4_uncached_l10.query.blob_opens, sq4_uncached_l10.query.blob_closes,
+         sq4_uncached_l10.query.nav_hits, sq4_uncached_l10.query.nav_misses,
+         sq4_uncached_l10.query.nav_bytes);
+  CHECK(sq4_cold_l10.rows == (size_t)SUCCESS_K);
+  CHECK(sq4_warm_l10.rows == (size_t)SUCCESS_K);
+  CHECK(sq4_uncached_l10.rows == (size_t)SUCCESS_K);
+  CHECK(sq4_cold_l100.rows == (size_t)SUCCESS_K);
+  CHECK(sq4_warm_l100.rows == (size_t)SUCCESS_K);
+  check_c3_quantized_identity("sq4-cold-L10", &sq4_cold_l10, 3, ROUTE_COLD);
+  check_c3_quantized_identity("sq4-warm-L10", &sq4_warm_l10, 3, ROUTE_WARM);
+  check_c3_quantized_identity("sq4-uncached-L10", &sq4_uncached_l10, 3,
+                              ROUTE_UNCACHED);
+  check_c3_quantized_identity("sq4-cold-L100", &sq4_cold_l100, 3, ROUTE_COLD);
+  check_c3_quantized_identity("sq4-warm-L100", &sq4_warm_l100, 3, ROUTE_WARM);
+  CHECK(knn_lists_identical(&sq4_cold_l10.list, &sq4_warm_l10.list));
+  CHECK(knn_lists_identical(&sq4_cold_l10.list, &sq4_uncached_l10.list));
+  CHECK(knn_lists_identical(&sq4_cold_l100.list, &sq4_warm_l100.list));
 
   /* --- D3 three-table fallback route: the churned generation at the pinned
    * minimum budget cannot admit its retired set, so the whole query keeps the
@@ -1693,12 +1928,16 @@ int main(int argc, char **argv) {
   /* --- forced demotion: the next query demotes every admitted reader after its
    * first completed read, so it must answer the identical public query
    * bit-identically while preparing far more statements than the retained
-   * reader set. The hook is one-shot. --- */
+   * reader set. The hook is one-shot. All three windows bypass the navigation
+   * cache so they keep measuring Format 6's retained-reader behaviour. --- */
+  test_api.force_nav_cache_off();
   normal_result = measure_knn_rows(db, SUCCESS_TABLE, SUCCESS_K, SUCCESS_LOW_L,
                                    query_vector, DIMENSION);
+  test_api.force_nav_cache_off();
   test_api.force_demote();
   demoted = measure_knn_rows(db, SUCCESS_TABLE, SUCCESS_K, SUCCESS_LOW_L,
                              query_vector, DIMENSION);
+  test_api.force_nav_cache_off();
   recovered = measure_knn_rows(db, SUCCESS_TABLE, SUCCESS_K, SUCCESS_LOW_L,
                                query_vector, DIMENSION);
   printf("SQL_RESULT_L10 %s\n", normal_result.sql);
@@ -1730,18 +1969,22 @@ int main(int argc, char **argv) {
   CHECK(knn_lists_identical(&normal_result.list, &demoted.list));
   CHECK(demoted.after_finalize.prepares == demoted.after_finalize.finalizes);
   CHECK(demoted.after_finalize.prepares >
-        low.counters.prepares + (uint64_t)FORCED_DEMOTE_MIN_EXTRA_PREPARES);
+        ok_uncached_l10.after_finalize.prepares +
+            (uint64_t)FORCED_DEMOTE_MIN_EXTRA_PREPARES);
   CHECK(recovered.step_code == SQLITE_DONE &&
-        recovered.after_finalize.prepares == low.counters.prepares);
+        recovered.after_finalize.prepares ==
+            ok_uncached_l10.after_finalize.prepares);
 
   /* --- construction failure: every selected reader shape fails its next real
    * sqlite3_prepare_v2 dispatch and silently falls back to scalar. --- */
   test_api.reset_counters();
   test_api.fail_reader_prepare((uint64_t)READER_SHAPE_ALL);
+  test_api.force_nav_cache_off();
   construction_all = measure_knn_rows(db, SUCCESS_TABLE, SUCCESS_K,
                                       SUCCESS_LOW_L, query_vector, DIMENSION);
   test_api.reset_counters();
   test_api.fail_reader_prepare((uint64_t)READER_SHAPE_NODE_IDENTITY);
+  test_api.force_nav_cache_off();
   construction_identity = measure_knn_rows(db, SUCCESS_TABLE, SUCCESS_K,
                                            SUCCESS_LOW_L, query_vector,
                                            DIMENSION);
@@ -1799,6 +2042,98 @@ int main(int argc, char **argv) {
    * admission-closing reader try. Pinned so a new eager read cannot hide here. */
   CHECK(partial.prepare_attempts == (uint64_t)PARTIAL_ADMISSION_MAX_ATTEMPTS);
 
+  /* --- Phase-3 same-connection invalidation: a supported DML through the
+   * virtual table moves the connection's committed mutation stamp, so the entry
+   * the previous query committed can no longer describe the table. The next
+   * query must be a cold miss that still balances every prepared statement and
+   * every BLOB handle. --- */
+  invalidated_warm = measure_knn_rows(db, SUCCESS_TABLE, SUCCESS_K,
+                                      SUCCESS_LOW_L, query_vector, DIMENSION);
+  /* One counter window spans the DML and the query it invalidated, so the
+   * writer-retention statements the INSERT admits and the query's own re-arm
+   * must net out exactly. */
+  test_api.reset_counters();
+  insert_extra_row(db, SUCCESS_TABLE, SUCCESS_ROWS + 1, query_vector,
+                   DIMENSION);
+  invalidated = measure_knn_window(db, SUCCESS_TABLE, SUCCESS_K, SUCCESS_LOW_L,
+                                   query_vector, DIMENSION, 0);
+  printf("MEASURED_INVALIDATION warm_nav_bytes=%" PRIu64 " nav_hits=%" PRIu64
+         " nav_misses=%" PRIu64 " nav_evictions=%" PRIu64 " setup=%" PRIu64
+         " prepares=%" PRIu64 " finalizes=%" PRIu64 " blob_opens=%" PRIu64
+         " blob_closes=%" PRIu64 " rows_equal_warm=%d\n",
+         invalidated_warm.query.nav_bytes, invalidated.query.nav_hits,
+         invalidated.query.nav_misses, invalidated.query.nav_evictions,
+         invalidated.query.setup, invalidated.after_finalize.prepares,
+         invalidated.after_finalize.finalizes, invalidated.query.blob_opens,
+         invalidated.query.blob_closes,
+         knn_lists_identical(&invalidated_warm.list, &invalidated.list));
+  CHECK(invalidated_warm.query.nav_bytes > 0);
+  CHECK(invalidated.step_code == SQLITE_DONE);
+  CHECK(invalidated.rows == (size_t)SUCCESS_K);
+  /* The committed write evicted the entry, so the next query misses exactly
+   * once and repopulates from the new generation state. */
+  CHECK(invalidated.query.nav_misses == 1);
+  CHECK(invalidated.query.nav_hits == 0);
+  CHECK(invalidated.query.setup == 9);
+  CHECK(invalidated.query.nav_bytes > 0);
+  /* Every statement the write prepared is finalized by the query that follows,
+   * so the write-then-read window balances and leaves no handle behind. */
+  CHECK(invalidated.after_finalize.prepares ==
+        invalidated.after_finalize.finalizes);
+  CHECK(invalidated.query.blob_opens == invalidated.query.blob_closes);
+  /* The staged row is not published, so the answer is unchanged bit for bit. */
+  CHECK(knn_lists_identical(&invalidated_warm.list, &invalidated.list));
+
+  /* --- Phase-3 cross-connection invalidation: a second sqlite3 handle on the
+   * same database stages one row and commits it, which moves PRAGMA
+   * main.data_version without touching this connection's mutation stamp. The
+   * primary connection's next query must therefore miss, evict the entry its warm
+   * query committed, and re-read the new generation state, while the whole window
+   * (second handle's write plus this query) balances every prepared statement and
+   * every BLOB handle. --- */
+  {
+    KnnMeasurement cross_warm;
+    KnnMeasurement cross_invalidated;
+    sqlite3 *other;
+
+    cross_warm = measure_knn_rows(db, SUCCESS_TABLE, SUCCESS_K, SUCCESS_LOW_L,
+                                  query_vector, DIMENSION);
+    test_api.reset_counters();
+    other = open_host(extension, database);
+    insert_extra_row(other, SUCCESS_TABLE, SUCCESS_ROWS + 2, query_vector,
+                     DIMENSION);
+    REQUIRE(sqlite3_close(other) == SQLITE_OK);
+    cross_invalidated = measure_knn_window(db, SUCCESS_TABLE, SUCCESS_K,
+                                           SUCCESS_LOW_L, query_vector,
+                                           DIMENSION, 0);
+    printf("MEASURED_CROSS_INVALIDATION warm_nav_bytes=%" PRIu64
+           " nav_hits=%" PRIu64 " nav_misses=%" PRIu64
+           " nav_evictions=%" PRIu64 " prepares=%" PRIu64
+           " finalizes=%" PRIu64 " blob_opens=%" PRIu64 " blob_closes=%" PRIu64
+           " rows=%zu\n",
+           cross_warm.query.nav_bytes, cross_invalidated.query.nav_hits,
+           cross_invalidated.query.nav_misses,
+           cross_invalidated.query.nav_evictions,
+           cross_invalidated.after_finalize.prepares,
+           cross_invalidated.after_finalize.finalizes,
+           cross_invalidated.query.blob_opens,
+           cross_invalidated.query.blob_closes, cross_invalidated.rows);
+    CHECK(cross_warm.query.nav_bytes > 0);
+    CHECK(cross_invalidated.step_code == SQLITE_DONE);
+    CHECK(cross_invalidated.rows == (size_t)SUCCESS_K);
+    /* The other connection's commit invalidated the entry: exactly one cold miss
+     * and one eviction, with nothing served from the stale navigation state. */
+    CHECK(cross_invalidated.query.nav_misses == 1);
+    CHECK(cross_invalidated.query.nav_hits == 0);
+    CHECK(cross_invalidated.query.nav_evictions == 1);
+    CHECK(cross_invalidated.after_finalize.prepares ==
+          cross_invalidated.after_finalize.finalizes);
+    CHECK(cross_invalidated.query.blob_opens ==
+          cross_invalidated.query.blob_closes);
+    /* The staged row is not published, so the answer is unchanged bit for bit. */
+    CHECK(knn_lists_identical(&cross_warm.list, &cross_invalidated.list));
+  }
+
   /* --- three code-access paths: bulk (InMemory), BlobStreaming under a tight
    * cache_bytes, SqlStreaming when the Debug force_blob_open_fail hook is armed.
    * Every path must answer with bit-identical rows, honour the D10 rerank bound
@@ -1812,7 +2147,7 @@ int main(int argc, char **argv) {
     memset(&bulk, 0, sizeof(bulk));
     memset(&streamed, 0, sizeof(streamed));
     memset(&sql_streamed, 0, sizeof(sql_streamed));
-    bulk = probe_stream_budget(db, 67108864ULL, 0);
+    bulk = probe_stream_budget(db, 67108864ULL, 0, 1);
     printf("STREAM_BULK ok=%d rows=%zu bulk=%" PRIu64 " blob=%" PRIu64
            " sql=%" PRIu64 " rerank=%" PRIu64 " opens=%" PRIu64
            " closes=%" PRIu64 "\n",
@@ -1832,7 +2167,7 @@ int main(int argc, char **argv) {
        * declines quantization below it, streams inside it and flips to the bulk
        * in-memory store above it. */
       uint64_t candidate_bytes = 8847360ULL + (uint64_t)step * 16384ULL;
-      StreamProbe probe = probe_stream_budget(db, candidate_bytes, 0);
+      StreamProbe probe = probe_stream_budget(db, candidate_bytes, 0, 1);
       ++probes;
       if (probe.ok && probe.blob > 0) {
         streamed = probe;
@@ -1856,7 +2191,7 @@ int main(int argc, char **argv) {
     CHECK(streamed.opens == streamed.closes);
     CHECK(stream_probe_identical(&bulk, &streamed));
     if (streamed.ok && cache_bytes != 0) {
-      sql_streamed = probe_stream_budget(db, cache_bytes, 1);
+      sql_streamed = probe_stream_budget(db, cache_bytes, 1, 1);
       printf("STREAM_SQL ok=%d rows=%zu cache_bytes=%" PRIu64 " bulk=%" PRIu64
              " blob=%" PRIu64 " sql=%" PRIu64 " rerank=%" PRIu64
              " opens=%" PRIu64 " closes=%" PRIu64 "\n",
@@ -1870,6 +2205,36 @@ int main(int argc, char **argv) {
       CHECK(sql_streamed.rerank <= rerank_bound(1, STREAM_K, STREAM_L));
       CHECK(sql_streamed.opens == 0 && sql_streamed.closes == 0);
       CHECK(stream_probe_identical(&bulk, &sql_streamed));
+    }
+    /* Phase-3 parity: the same fixture without the bypass hook runs the default
+     * cached-lazy reader, which must return the exact rows the uncached
+     * Format-6 InMemory window returned while never bulk-loading the codes. */
+    {
+      StreamProbe cached_lazy = probe_stream_budget(db, 67108864ULL, 0, 0);
+      printf("STREAM_CACHED_LAZY ok=%d rows=%zu bulk=%" PRIu64 " blob=%" PRIu64
+             " sql=%" PRIu64 " rerank=%" PRIu64 " opens=%" PRIu64
+             " closes=%" PRIu64 " nav_hits=%" PRIu64 " nav_misses=%" PRIu64
+             " nav_slab_misses=%" PRIu64 " nav_bytes=%" PRIu64 " rows_equal=%d"
+             "\n",
+             cached_lazy.ok, cached_lazy.list.count, cached_lazy.bulk,
+             cached_lazy.blob, cached_lazy.sql, cached_lazy.rerank,
+             cached_lazy.opens, cached_lazy.closes, cached_lazy.nav_hits,
+             cached_lazy.nav_misses, cached_lazy.nav_slab_misses,
+             cached_lazy.nav_bytes,
+             stream_probe_identical(&bulk, &cached_lazy));
+      CHECK(cached_lazy.ok);
+      CHECK(cached_lazy.list.count == (size_t)STREAM_K);
+      CHECK(cached_lazy.bulk == 0);
+      CHECK(cached_lazy.blob > 0);
+      CHECK(cached_lazy.sql == 0);
+      CHECK(cached_lazy.nav_misses == 1);
+      CHECK(cached_lazy.nav_hits == 0);
+      CHECK(cached_lazy.nav_slab_misses > 0);
+      CHECK(cached_lazy.nav_bytes > 0);
+      CHECK(cached_lazy.opens > 0);
+      CHECK(cached_lazy.opens == cached_lazy.closes);
+      CHECK(cached_lazy.rerank <= rerank_bound(1, STREAM_K, STREAM_L));
+      CHECK(stream_probe_identical(&bulk, &cached_lazy));
     }
     execute(db, "DROP TABLE IF EXISTS cs");
   }
@@ -1899,20 +2264,33 @@ int main(int argc, char **argv) {
          " construction_failure_rows_equal=%d"
          " partial_admission_table=%s partial_admission_rows_published=%" PRIu64
          " partial_admission_attempts=%" PRIu64
-         " partial_admission_error_code=%d partial_admission_rows=%zu\n",
+         " partial_admission_error_code=%d partial_admission_rows=%zu"
+         " nav_cold_hits_l10=%" PRIu64 " nav_cold_misses_l10=%" PRIu64
+         " nav_cold_slab_misses_l10=%" PRIu64 " nav_cold_adj_misses_l10=%" PRIu64
+         " nav_cold_bytes_l10=%" PRIu64 " nav_warm_hits_l10=%" PRIu64
+         " nav_warm_adj_hits_l10=%" PRIu64 " nav_warm_adj_misses_l10=%" PRIu64
+         " nav_uncached_misses_l10=%" PRIu64 " nav_uncached_bytes_l10=%" PRIu64
+         " nav_invalidated_misses=%" PRIu64 " nav_total_evictions=%" PRIu64
+         " parity_rows_cold_vs_warm_l10=%d"
+         " parity_rows_cold_vs_uncached_l10=%d\n",
          SUCCESS_TABLE, (uint64_t)success_population,
          success_candidate.effective_quantizer,
          success_candidate.code_row_count, success_candidate.total_units,
-         low.counters.prepares, high.counters.prepares, low.counters.finalizes,
-         high.counters.finalizes, low.last_search_l, high.last_search_l,
-         low.query.rerank, high.query.rerank, low.query.code_bulk,
-         low.query.memused, high.query.memused, NONE_TABLE,
+         ok_cold_l10.after_finalize.prepares,
+         ok_cold_l100.after_finalize.prepares,
+         ok_cold_l10.after_finalize.finalizes,
+         ok_cold_l100.after_finalize.finalizes, ok_cold_l10.last_search_l,
+         ok_cold_l100.last_search_l, ok_cold_l10.query.rerank,
+         ok_cold_l100.query.rerank, ok_cold_l10.query.code_bulk,
+         ok_cold_l10.query.memused, ok_cold_l100.query.memused, NONE_TABLE,
          (uint64_t)none_population, none_candidate.code_row_count,
-         none_low.query.rerank, none_low.query.code_bulk, FORCED_ERROR_TABLE,
-         (uint64_t)error_population, forced.step_code,
+         none_cold_l10.query.rerank, none_cold_l10.query.code_bulk,
+         FORCED_ERROR_TABLE, (uint64_t)error_population, forced.step_code,
          forced.after_finalize.prepares, forced.after_finalize.finalizes,
-         low.counters.prepares == low.counters.finalizes,
-         high.counters.prepares == high.counters.finalizes,
+         ok_cold_l10.after_finalize.prepares ==
+             ok_cold_l10.after_finalize.finalizes,
+         ok_cold_l100.after_finalize.prepares ==
+             ok_cold_l100.after_finalize.finalizes,
          forced.after_finalize.prepares == forced.after_finalize.finalizes,
          normal_result.after_finalize.prepares, demoted.rows,
          demoted.after_finalize.prepares, demoted.after_finalize.finalizes,
@@ -1921,7 +2299,15 @@ int main(int argc, char **argv) {
          construction_all.prepare_attempts,
          knn_lists_identical(&normal_result.list, &construction_all.list),
          PARTIAL_ADMISSION_TABLE, (uint64_t)partial_population,
-         partial.prepare_attempts, partial.step_code, partial.rows);
+         partial.prepare_attempts, partial.step_code, partial.rows,
+         ok_cold_l10.query.nav_hits, ok_cold_l10.query.nav_misses,
+         ok_cold_l10.query.nav_slab_misses, ok_cold_l10.query.nav_adj_misses,
+         ok_cold_l10.query.nav_bytes, ok_warm_l10.query.nav_hits,
+         ok_warm_l10.query.nav_adj_hits, ok_warm_l10.query.nav_adj_misses,
+         ok_uncached_l10.query.nav_misses, ok_uncached_l10.query.nav_bytes,
+         invalidated.query.nav_misses, test_api.nav_cache_evictions(),
+         knn_lists_identical(&ok_cold_l10.list, &ok_warm_l10.list),
+         knn_lists_identical(&ok_cold_l10.list, &ok_uncached_l10.list));
   if (failures != 0) {
     printf("FAIL: %d of %d native query-count checks failed (SQLite %s)\n",
            failures, failures + checks, sqlite3_libversion());
