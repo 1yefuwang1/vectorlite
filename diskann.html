@@ -1,0 +1,1533 @@
+
+
+<!DOCTYPE html>
+<html class="writer-html5" lang="en" data-content_root="./">
+<head>
+  <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
+
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SQLite-backed DiskANN &mdash; vectorlite 0.3.0 documentation</title>
+      <link rel="stylesheet" type="text/css" href="_static/pygments.css?v=b86133f3" />
+      <link rel="stylesheet" type="text/css" href="_static/css/theme.css?v=9edc463e" />
+
+  
+      <script src="_static/jquery.js?v=5d32c60e"></script>
+      <script src="_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
+      <script src="_static/documentation_options.js?v=e259d695"></script>
+      <script src="_static/doctools.js?v=fd6eb6e6"></script>
+      <script src="_static/sphinx_highlight.js?v=6ffebe34"></script>
+    <script src="_static/js/theme.js"></script>
+    <link rel="index" title="Index" href="genindex.html" />
+    <link rel="search" title="Search" href="search.html" /> 
+</head>
+
+<body class="wy-body-for-nav"> 
+  <div class="wy-grid-for-nav">
+    <nav data-toggle="wy-nav-shift" class="wy-nav-side">
+      <div class="wy-side-scroll">
+        <div class="wy-side-nav-search" >
+
+          
+          
+          <a href="index.html" class="icon icon-home">
+            vectorlite
+          </a>
+<div role="search">
+  <form id="rtd-search-form" class="wy-form" action="search.html" method="get">
+    <input type="text" name="q" placeholder="Search docs" aria-label="Search docs" />
+    <input type="hidden" name="check_keywords" value="yes" />
+    <input type="hidden" name="area" value="default" />
+  </form>
+</div>
+        </div><div class="wy-menu wy-menu-vertical" data-spy="affix" role="navigation" aria-label="Navigation menu">
+              <p class="caption" role="heading"><span class="caption-text">Contents:</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="markdown/overview.html">Overview of vectorlite</a></li>
+<li class="toctree-l1"><a class="reference internal" href="markdown/api.html">API reference</a></li>
+<li class="toctree-l1"><a class="reference internal" href="markdown/getting-started.html">Getting started</a></li>
+<li class="toctree-l1"><a class="reference internal" href="markdown/news.html">News</a></li>
+</ul>
+
+        </div>
+      </div>
+    </nav>
+
+    <section data-toggle="wy-nav-shift" class="wy-nav-content-wrap"><nav class="wy-nav-top" aria-label="Mobile navigation menu" >
+          <i data-toggle="wy-nav-top" class="fa fa-bars"></i>
+          <a href="index.html">vectorlite</a>
+      </nav>
+
+      <div class="wy-nav-content">
+        <div class="rst-content">
+          <div role="navigation" aria-label="Page navigation">
+  <ul class="wy-breadcrumbs">
+      <li><a href="index.html" class="icon icon-home" aria-label="Home"></a></li>
+      <li class="breadcrumb-item active">SQLite-backed DiskANN</li>
+      <li class="wy-breadcrumbs-aside">
+            <a href="_sources/diskann.md.txt" rel="nofollow"> View page source</a>
+      </li>
+  </ul>
+  <hr/>
+</div>
+          <div role="main" class="document" itemscope="itemscope" itemtype="http://schema.org/Article">
+           <div itemprop="articleBody">
+             
+  <section id="sqlite-backed-diskann">
+<h1>SQLite-backed DiskANN<a class="headerlink" href="#sqlite-backed-diskann" title="Link to this heading"></a></h1>
+<p>The <code class="docutils literal notranslate"><span class="pre">diskann(...)</span></code> backend stores vectors in SQLite and builds its <strong>global
+DiskANN graph</strong> with unmodified Microsoft DiskANN 0.60.0 Rust algorithms. It is an
+alternative to HNSW, not a change to HNSW’s in-memory persistence or transaction
+behavior.</p>
+<p>This milestone is experimental and uses a <strong>store-first, deferred-indexing</strong> design:</p>
+<ol class="arabic simple">
+<li><p><strong>Ingest</strong> — ordinary INSERT/UPDATE/DELETE (including the native batch
+descriptor) commit canonical vectors transactionally. No graph is built.</p></li>
+<li><p><strong>Maintenance</strong> — an explicit SQL job builds one global graph from a frozen
+snapshot in owned RAM, then publishes it generation by generation.</p></li>
+</ol>
+<p>Vector search sees only a <strong>published</strong> generation. Until a generation is
+published, ingested vectors are stored and readable by rowid but do not appear in
+<code class="docutils literal notranslate"><span class="pre">knn_search</span></code> results.</p>
+<p>Supported: <code class="docutils literal notranslate"><span class="pre">float32</span></code> storage, squared L2 and cosine distance, interactive
+inserts/updates/deletes, native pointer-based batch ingestion, one native OneShot
+build worker, explicit publication, and <strong>quantized navigation with exact FP32
+reranking</strong> (<code class="docutils literal notranslate"><span class="pre">quantization=auto|none|sq8|sq4|pq</span></code>). Not included: quantized
+vector storage or quantized returned distances, half-precision storage, parallel
+native graph construction (<code class="docutils literal notranslate"><span class="pre">workers</span></code> must be 1), inner-product indexing,
+Merged/partitioned building, or background daemons.</p>
+<p>The DiskANN deferred layout is <strong>experimental and has never shipped</strong>; this
+build’s on-disk layout (its metadata records <code class="docutils literal notranslate"><span class="pre">format_version</span></code> 6, reported as
+<code class="docutils literal notranslate"><span class="pre">&quot;format&quot;:</span> <span class="pre">6</span></code> by <code class="docutils literal notranslate"><span class="pre">vectorlite_index_status</span></code>) is the only supported one. Because no
+earlier format was ever released, there is no migration path: connecting a
+database created by an older experimental build - Format 1 through Format 5, or
+an unreleased Format-6 development build that wrote the v1 tagged-slab layout -
+fails closed at connect time with <code class="docutils literal notranslate"><span class="pre">SQLITE_CORRUPT</span></code>, before any mutation, and the
+index must be recreated (drop the table and rebuild it). Format 6 marks its
+descriptor with <code class="docutils literal notranslate"><span class="pre">&quot;quantization_layout&quot;:</span> <span class="pre">&quot;v2-tagless&quot;</span></code>; a descriptor without that
+marker is rejected by <code class="docutils literal notranslate"><span class="pre">DiskAnnTable::open</span></code> before any row is read or written.</p>
+<p>The dependency is the published crates.io <code class="docutils literal notranslate"><span class="pre">diskann</span></code> / <code class="docutils literal notranslate"><span class="pre">diskann-providers</span></code> /
+<code class="docutils literal notranslate"><span class="pre">diskann-utils</span></code> / <code class="docutils literal notranslate"><span class="pre">diskann-vector</span></code> / <code class="docutils literal notranslate"><span class="pre">diskann-quantization</span></code> 0.60.0 packages,
+pinned exactly in <code class="docutils literal notranslate"><span class="pre">Cargo.lock</span></code>. No algorithm source is vendored or patched in
+this repository, and <code class="docutils literal notranslate"><span class="pre">DiskANNIndex::multi_insert</span></code> is not used. Quantizer training
+and encoding run through the unmodified <code class="docutils literal notranslate"><span class="pre">diskann-quantization</span></code> crate
+(<code class="docutils literal notranslate"><span class="pre">=0.60.0</span></code>) with <code class="docutils literal notranslate"><span class="pre">Parallelism::Sequential</span></code>: the extension is single-threaded on
+that path and executes no Rayon work.</p>
+<section id="create-a-table">
+<h2>Create a table<a class="headerlink" href="#create-a-table" title="Link to this heading"></a></h2>
+<p>Use a <strong>file-backed SQLite database</strong> for data larger than memory. <code class="docutils literal notranslate"><span class="pre">:memory:</span></code>
+and memory-backed temporary databases store their pages in RAM, and a second
+connection cannot open them — see <a class="reference internal" href="#maintenance-on-a-worker-connection"><span class="xref myst">Maintenance on a worker connection</span></a>.
+DiskANN requires SQLite 3.38.0 or newer; loading the extension for HNSW retains
+its existing minimum-version policy.</p>
+<div class="highlight-sql notranslate"><div class="highlight"><pre><span></span><span class="k">CREATE</span><span class="w"> </span><span class="n">VIRTUAL</span><span class="w"> </span><span class="k">TABLE</span><span class="w"> </span><span class="n">embeddings</span><span class="w"> </span><span class="k">USING</span><span class="w"> </span><span class="n">vectorlite</span><span class="p">(</span>
+<span class="w">    </span><span class="n">embedding</span><span class="w"> </span><span class="n">float32</span><span class="p">[</span><span class="mi">768</span><span class="p">]</span><span class="w"> </span><span class="n">cosine</span><span class="p">,</span>
+<span class="w">    </span><span class="n">diskann</span><span class="p">(</span><span class="n">degree</span><span class="o">=</span><span class="mi">32</span><span class="p">,</span><span class="w"> </span><span class="n">build_list_size</span><span class="o">=</span><span class="mi">100</span><span class="p">,</span>
+<span class="w">            </span><span class="n">search_list_size</span><span class="o">=</span><span class="mi">64</span><span class="p">,</span><span class="w"> </span><span class="n">cache_bytes</span><span class="o">=</span><span class="mi">67108864</span><span class="p">)</span>
+<span class="p">);</span>
+</pre></div>
+</div>
+<p>All options are optional; <code class="docutils literal notranslate"><span class="pre">diskann()</span></code> uses these defaults:</p>
+<table class="docutils align-default">
+<thead>
+<tr class="row-odd"><th class="head"><p>Option</p></th>
+<th class="head text-right"><p>Default</p></th>
+<th class="head"><p>Meaning</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">degree</span></code></p></td>
+<td class="text-right"><p>32</p></td>
+<td><p>Target pruned graph degree; physical lists allow the pinned algorithm’s 1.3× slack.</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">build_list_size</span></code></p></td>
+<td class="text-right"><p>100</p></td>
+<td><p>Candidate window during native graph insertion.</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">search_list_size</span></code></p></td>
+<td class="text-right"><p>64</p></td>
+<td><p>Default query window; effective size is at least effective k.</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">alpha</span></code></p></td>
+<td class="text-right"><p>1.2</p></td>
+<td><p>Finite pruning factor, at least 1.</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">cache_bytes</span></code></p></td>
+<td class="text-right"><p>67108864</p></td>
+<td><p>Adapter/query workspace budget in bytes.</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">max_visits</span></code></p></td>
+<td class="text-right"><p>65536</p></td>
+<td><p>Conservative per-operation/traversal work limit.</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">quantization</span></code></p></td>
+<td class="text-right"><p><code class="docutils literal notranslate"><span class="pre">auto</span></code></p></td>
+<td><p>Navigation code policy: <code class="docutils literal notranslate"><span class="pre">auto</span></code>, <code class="docutils literal notranslate"><span class="pre">none</span></code>, <code class="docutils literal notranslate"><span class="pre">sq8</span></code>, <code class="docutils literal notranslate"><span class="pre">sq4</span></code> or <code class="docutils literal notranslate"><span class="pre">pq</span></code>.</p></td>
+</tr>
+</tbody>
+</table>
+<p>Duplicate and unknown options are errors. Degree must be between 2 and 10000.
+List sizes must be positive and no greater than <code class="docutils literal notranslate"><span class="pre">max_visits</span></code>, which is at most
+<code class="docutils literal notranslate"><span class="pre">u32::MAX</span></code>. Cache values below 4096 are rejected. These options define the
+declaration descriptor; a graph built for one declaration is never published into
+a table with a different one.</p>
+<p><code class="docutils literal notranslate"><span class="pre">quantization</span></code> chooses how the build stores <strong>navigation</strong> codes; it never changes
+stored vectors, eligibility, or the distance computed for a returned row - only
+which candidates navigation reaches. The default <code class="docutils literal notranslate"><span class="pre">auto</span></code> resolves
+per declaration to:</p>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">sq8</span></code> for <code class="docutils literal notranslate"><span class="pre">dim</span> <span class="pre">&lt;=</span> <span class="pre">256</span></code> (one unsigned 8-bit code per dimension, plus a 4-byte
+cosine compensation);</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">sq4</span></code> for <code class="docutils literal notranslate"><span class="pre">dim</span> <span class="pre">&gt;=</span> <span class="pre">257</span></code> while one 3,840-byte slab still holds one whole code -
+<code class="docutils literal notranslate"><span class="pre">dim</span> <span class="pre">&lt;=</span> <span class="pre">7680</span></code> for squared L2 and <code class="docutils literal notranslate"><span class="pre">dim</span> <span class="pre">&lt;=</span> <span class="pre">7672</span></code> for cosine;</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">pq</span></code> above those ceilings, storing one product-quantization code byte per
+4-dimensional subspace.</p></li>
+</ul>
+<p>An explicit <code class="docutils literal notranslate"><span class="pre">sq8</span></code> accepts at most 3,840 L2 / 3,836 cosine dimensions and an
+explicit <code class="docutils literal notranslate"><span class="pre">sq4</span></code> at most 7,680 / 7,672; a wider declaration is rejected when the
+table is declared. An explicit <code class="docutils literal notranslate"><span class="pre">pq</span></code> is accepted at any dimension; a generation
+with fewer than 256 vectors uses the smallest valid codebook and falls back to a
+scalar code when one fits in a slab. <code class="docutils literal notranslate"><span class="pre">quantization=none</span></code> disables navigation codes entirely: it
+traverses with exact canonical FP32 vectors and writes <strong>zero</strong> rows to the code
+table. If a build’s numeric envelope cannot represent a valid quantizer (an
+extreme-norm L2 vector overflowing the scalar range, or a tiny positive cosine
+scale whose reciprocal overflows), the builder emits a one-row <code class="docutils literal notranslate"><span class="pre">effective_kind</span> <span class="pre">=</span> <span class="pre">0</span></code>
+header instead of failing: the generation then traverses with exact FP32 vectors
+and stores no parameter or code slabs.</p>
+<p>There is no HNSW-style preallocated <code class="docutils literal notranslate"><span class="pre">max_elements</span></code>. Sparse public rowids are
+looked up through SQLite’s index, and committed version identifiers are monotonic
+and never reused.</p>
+</section>
+<section id="how-indexing-works">
+<h2>How indexing works<a class="headerlink" href="#how-indexing-works" title="Link to this heading"></a></h2>
+<table class="docutils align-default">
+<thead>
+<tr class="row-odd"><th class="head"><p>Phase</p></th>
+<th class="head"><p>Command</p></th>
+<th class="head"><p>Committed work</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p>Prepare</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">index_prepare</span></code></p></td>
+<td><p>Creates a fenced job with a fixed cutoff and expected population.</p></td>
+</tr>
+<tr class="row-odd"><td><p>Snapshot</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">index_snapshot_step</span></code> (repeat)</p></td>
+<td><p>Records the frozen <code class="docutils literal notranslate"><span class="pre">version</span> <span class="pre">-&gt;</span> <span class="pre">entry</span></code> map and a resumable digest chain.</p></td>
+</tr>
+<tr class="row-even"><td><p>Claim</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">index_claim_build</span></code></p></td>
+<td><p>Marks the job as owned by one worker connection.</p></td>
+</tr>
+<tr class="row-odd"><td><p>Build</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">vectorlite_index_build(...)</span></code></p></td>
+<td><p>Materializes the snapshot into owned RAM and runs native OneShot in <strong>no</strong> SQLite transaction.</p></td>
+</tr>
+<tr class="row-even"><td><p>Import</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">index_import_step</span></code> (repeat)</p></td>
+<td><p>Validates and stages bounded graph chunks into a candidate generation.</p></td>
+</tr>
+<tr class="row-odd"><td><p>Validate</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">index_validate_step</span></code> (repeat)</p></td>
+<td><p>Re-reads staged rows against the in-memory candidate.</p></td>
+</tr>
+<tr class="row-even"><td><p>Publish</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">index_publish</span></code></p></td>
+<td><p>One fenced metadata transition makes the candidate the published generation.</p></td>
+</tr>
+<tr class="row-odd"><td><p>Cleanup</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">index_cleanup_step</span></code> (repeat)</p></td>
+<td><p>Bounded reclamation of garbage generations, graph nodes, code slabs and retired history.</p></td>
+</tr>
+</tbody>
+</table>
+<p>Two invariants matter:</p>
+<ul class="simple">
+<li><p><strong>Ingest never builds a graph.</strong> INSERT/UPDATE/DELETE only write canonical
+versioned rows, so they stay O(log N) index writes.</p></li>
+<li><p><strong>Build never borrows SQLite.</strong> The expensive phase runs in owned memory with
+the connection’s transaction state verified <code class="docutils literal notranslate"><span class="pre">NONE</span></code>; other connections can keep
+reading and writing, including WAL checkpoints, throughout the build.</p></li>
+</ul>
+<p>Everything remains inside your database file. There is no sidecar index file, no
+scratch directory, and no background thread started by the extension.</p>
+<section id="published-generations-format-6">
+<h3>Published generations (Format 6)<a class="headerlink" href="#published-generations-format-6" title="Link to this heading"></a></h3>
+<p>Every published graph-node row is a single-table record:
+<code class="docutils literal notranslate"><span class="pre">&lt;table&gt;_diskann_graph_nodes</span></code> is an ordinary rowid table whose <code class="docutils literal notranslate"><span class="pre">node_key</span></code>
+<code class="docutils literal notranslate"><span class="pre">INTEGER</span> <span class="pre">PRIMARY</span> <span class="pre">KEY</span></code> packs the generation and the node -
+<code class="docutils literal notranslate"><span class="pre">(generation_id</span> <span class="pre">*</span> <span class="pre">4294967296)</span> <span class="pre">+</span> <span class="pre">native_local_id</span></code> - and stores the canonical entry
+id, the public rowid, the node state, the adjacency and the vector. The adjacency
+column precedes the vector so expansion and identity reads never walk the payload
+tail. At <code class="docutils literal notranslate"><span class="pre">degree=32</span></code> the adjacency is at most 164 bytes, so a live node row is an
+identity prefix plus a small blob and stays inside one 4 KiB page; only the frozen
+start point also carries a <code class="docutils literal notranslate"><span class="pre">dim</span> <span class="pre">*</span> <span class="pre">4</span></code>-byte inline vector.</p>
+<p>The build relabels nodes in <strong>breadth-first order from the built medoid</strong> in owned
+RAM - appending any unreachable live node in ascending original order - and
+publishes that permutation. Neighbour ids are therefore small, dense and
+locality-preserving: a query expands one node with one packed 4-byte-id adjacency
+blob. The permutation is part of the build’s SHA-256 <code class="docutils literal notranslate"><span class="pre">topology_digest</span></code>, so staged
+import/validation can prove the published numbering byte for byte. On the delivery
+campaign’s 10,000-node fixtures the table occupied 388-389 B-tree pages (1.59 MB)
+instead of Format 5’s 1,433 pages (5.87 MB).</p>
+<p>Payload authority is split (see
+<a class="reference internal" href="#payload-authority-and-unsupported-shadow-edits"><span class="xref myst">Payload authority and unsupported shadow edits</span></a>):
+the node row is authoritative for <code class="docutils literal notranslate"><span class="pre">public_rowid</span></code>, <code class="docutils literal notranslate"><span class="pre">state</span></code> and adjacency, while a
+live node’s vector stays canonical in <code class="docutils literal notranslate"><span class="pre">&lt;table&gt;_diskann_entries</span></code>. A live data node
+(<code class="docutils literal notranslate"><span class="pre">state=0</span></code>) therefore carries its entry id, its public rowid and an adjacency blob,
+and its vector column is SQL NULL; its vector is read from the canonical entries
+row by the entry id the node row carries. Only the frozen start point (<code class="docutils literal notranslate"><span class="pre">state=2</span></code>,
+native id equal to the generation’s <code class="docutils literal notranslate"><span class="pre">total_count</span></code>) has no entry id or public rowid
+and keeps its vector inline as a bit-copy of the built medoid.</p>
+<p>Keeping live vectors canonical is what makes the published node rows page-local:
+a row is a small identity prefix plus a packed adjacency blob, so the hot graph-route
+read is a single-table point read per expanded node plus, per scored candidate,
+either one canonical <code class="docutils literal notranslate"><span class="pre">entries</span></code> point read (<code class="docutils literal notranslate"><span class="pre">quantization=none</span></code>) or one
+navigation-code read (quantized), instead of a per-neighbour three-table join.</p>
+<p>The adjacency is a blob of packed little-endian 4-byte <code class="docutils literal notranslate"><span class="pre">u32</span></code> <strong>native local ids</strong>,
+in the order the builder pruned them; it carries no entry ids. Import validates
+blob length (<code class="docutils literal notranslate"><span class="pre">%</span> <span class="pre">4</span> <span class="pre">==</span> <span class="pre">0</span></code>, at most <code class="docutils literal notranslate"><span class="pre">physical_degree</span> <span class="pre">*</span> <span class="pre">4</span></code>), id range, duplicates and
+self edges, and the query path decodes every id and returns valid targets
+unchanged, so retired nodes and the frozen root stay navigation bridges. A scored
+candidate’s canonical entry id comes from its own node row, so eligibility is
+still decided from the canonical <code class="docutils literal notranslate"><span class="pre">entries</span></code> row actually read (the retire-maintained
+set plus the interval rules), never from an adjacency id.</p>
+<p>A generation’s retired versions are recorded in
+<code class="docutils literal notranslate"><span class="pre">&lt;table&gt;_diskann_generation_retired</span></code> (WITHOUT ROWID, primary key
+<code class="docutils literal notranslate"><span class="pre">(generation_id,</span> <span class="pre">entry_id)</span></code>), and each row also carries the retired version’s
+<code class="docutils literal notranslate"><span class="pre">native_local_id</span></code>. The set is loaded with one indexed join to the published graph
+node on <code class="docutils literal notranslate"><span class="pre">(generation_id,</span> <span class="pre">entry_id)</span></code>, so a swapped or bogus stored native id fails
+closed with <code class="docutils literal notranslate"><span class="pre">SQLITE_CORRUPT</span></code> instead of silently re-labelling a bridge. It is
+written in the same journaled transition that decrements the generation’s
+<code class="docutils literal notranslate"><span class="pre">eligible_count</span></code> when a supported UPDATE/DELETE retires an already-imported
+version, and by import itself when a version was already retired before it was
+imported. For every staged or published generation:</p>
+<div class="highlight-default notranslate"><div class="highlight"><pre><span></span><span class="n">COUNT</span><span class="p">(</span><span class="n">generation_retired</span> <span class="n">rows</span> <span class="k">for</span> <span class="n">generation</span> <span class="n">g</span><span class="p">)</span> <span class="o">==</span> <span class="n">total_count</span> <span class="o">-</span> <span class="n">eligible_count</span>
+</pre></div>
+</div>
+<p>Import validation and publication assert that equality for the candidate, and the
+start of every graph-route query asserts it for the published generation;
+count-changing tampering with either side fails closed with <code class="docutils literal notranslate"><span class="pre">SQLITE_CORRUPT</span></code>.
+Bounded cleanup reclaims a garbage generation’s retired rows, graph nodes and code
+slabs in the same bounded steps, so the equality intentionally does not hold while
+a generation is being reclaimed.</p>
+<section id="quantized-navigation-codes">
+<h4>Quantized navigation codes<a class="headerlink" href="#quantized-navigation-codes" title="Link to this heading"></a></h4>
+<p>A quantized generation also stores navigation codes in its tenth shadow table,
+<code class="docutils literal notranslate"><span class="pre">&lt;table&gt;_diskann_generation_codes</span></code> (rowid table, <code class="docutils literal notranslate"><span class="pre">slab_key</span> <span class="pre">INTEGER</span> <span class="pre">PRIMARY</span> <span class="pre">KEY</span></code> =
+<code class="docutils literal notranslate"><span class="pre">(generation_id</span> <span class="pre">*</span> <span class="pre">4294967296)</span> <span class="pre">+</span> <span class="pre">slab_id</span></code>, <code class="docutils literal notranslate"><span class="pre">payload</span> <span class="pre">BLOB</span></code> of 1-3,840 bytes). The
+builder packs one generation as:</p>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">slab_id</span> <span class="pre">=</span> <span class="pre">0</span></code>: one fixed 64-byte little-endian <code class="docutils literal notranslate"><span class="pre">CodeHeader</span></code> - magic <code class="docutils literal notranslate"><span class="pre">VLQ6</span></code>,
+<code class="docutils literal notranslate"><span class="pre">header_version</span> <span class="pre">=</span> <span class="pre">2</span></code>, <code class="docutils literal notranslate"><span class="pre">effective_kind</span></code> (<code class="docutils literal notranslate"><span class="pre">0</span></code> none, <code class="docutils literal notranslate"><span class="pre">1</span></code> SQ8, <code class="docutils literal notranslate"><span class="pre">2</span></code> PQ, <code class="docutils literal notranslate"><span class="pre">3</span></code> SQ4),
+metric tag, dimension, population, code stride, vectors per slab, parameter chunk
+count, code slab count, PQ geometry, parameter byte length, the 64-bit
+<code class="docutils literal notranslate"><span class="pre">params_hash64</span></code> parameter checksum, a reserved-zero <code class="docutils literal notranslate"><span class="pre">codes_hash64</span></code>, and the
+trailing 64-bit <code class="docutils literal notranslate"><span class="pre">header_hash64</span></code>;</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">slab_id</span> <span class="pre">=</span> <span class="pre">1..=param_chunks</span></code>: the raw serialized quantizer parameters in
+consecutive <code class="docutils literal notranslate"><span class="pre">&lt;=</span> <span class="pre">3,840</span></code>-byte chunks;</p></li>
+<li><p>the remaining slabs: raw packed codes, exactly <code class="docutils literal notranslate"><span class="pre">slab_vec_count</span> <span class="pre">*</span> <span class="pre">code_stride</span></code>
+bytes each, with no per-slab tag or checksum.</p></li>
+</ul>
+<p>This v2-tagless layout keeps query-time code integrity cheap. The header and the
+parameter chunks are authenticated by <code class="docutils literal notranslate"><span class="pre">vlq6_hash64</span></code>, while every code slab byte is
+committed to the build digest (SHA-256 over the topology, including the BFS
+permutation and every slab) and compared byte for byte against the owned candidate
+during staged validation before publication. At query time each read slab is
+checked for its exact expected byte length and, on the SQL routes, for
+<code class="docutils literal notranslate"><span class="pre">typeof(payload)</span> <span class="pre">=</span> <span class="pre">'blob'</span></code>; a cosine generation also re-checks its compensation
+finiteness, a reduced-<code class="docutils literal notranslate"><span class="pre">K</span></code> PQ generation checks <code class="docutils literal notranslate"><span class="pre">code</span> <span class="pre">&lt;</span> <span class="pre">K</span></code>, and every generation
+runs a one-seek check that no undeclared trailing slab exists. Section
+<a class="reference internal" href="#payload-authority-and-unsupported-shadow-edits"><span class="xref myst">Payload authority and unsupported shadow edits</span></a>
+states exactly which post-publication code edits a query can and cannot observe.</p>
+<p><code class="docutils literal notranslate"><span class="pre">quantization=none</span></code> stores no code rows at all, and a numeric-envelope fallback
+stores exactly one <code class="docutils literal notranslate"><span class="pre">effective_kind</span> <span class="pre">=</span> <span class="pre">0</span></code> header row with no parameter or code
+slabs; both cases traverse with exact canonical FP32 vectors.</p>
+<p>Format 6 has ten shadow tables per index: <code class="docutils literal notranslate"><span class="pre">&lt;table&gt;_diskann_meta</span></code>,
+<code class="docutils literal notranslate"><span class="pre">_entries</span></code>, <code class="docutils literal notranslate"><span class="pre">_current</span></code>, <code class="docutils literal notranslate"><span class="pre">_generations</span></code>, <code class="docutils literal notranslate"><span class="pre">_graph_nodes</span></code>,
+<code class="docutils literal notranslate"><span class="pre">_generation_codes</span></code>, <code class="docutils literal notranslate"><span class="pre">_generation_retired</span></code>, <code class="docutils literal notranslate"><span class="pre">_jobs</span></code>, <code class="docutils literal notranslate"><span class="pre">_snapshot_map</span></code> and
+<code class="docutils literal notranslate"><span class="pre">_txn</span></code>. Format 5 had the same layout without <code class="docutils literal notranslate"><span class="pre">_generation_codes</span></code> (nine tables).
+All ten are registered shadow-table suffixes of the virtual table (the module’s
+<code class="docutils literal notranslate"><span class="pre">xShadowName</span></code> accepts each one), and none is an editing or import API - see
+<a class="reference internal" href="#payload-authority-and-unsupported-shadow-edits"><span class="xref myst">Payload authority and unsupported shadow edits</span></a>.</p>
+</section>
+</section>
+<section id="visibility-while-a-generation-is-pending">
+<h3>Visibility while a generation is pending<a class="headerlink" href="#visibility-while-a-generation-is-pending" title="Link to this heading"></a></h3>
+<ul class="simple">
+<li><p>A row inserted after the published generation was built is <strong>canonical but not
+searchable</strong>: <code class="docutils literal notranslate"><span class="pre">SELECT</span> <span class="pre">embedding</span> <span class="pre">...</span> <span class="pre">WHERE</span> <span class="pre">rowid</span> <span class="pre">=</span> <span class="pre">?</span></code> returns it, <code class="docutils literal notranslate"><span class="pre">knn_search</span></code>
+does not.</p></li>
+<li><p>An <strong>UPDATE</strong> immediately hides the old published version from search and the
+new version stays pending. The row disappears from vector search until the next
+publication rather than returning a stale vector.</p></li>
+<li><p>A <strong>DELETE</strong> removes the row from later queries according to ordinary SQLite
+snapshot visibility; it is not removed retroactively from an already-open
+cursor.</p></li>
+<li><p>Unchanged rows keep returning results from the published generation.</p></li>
+</ul>
+<p>Query the current state with <a class="reference internal" href="#status"><span class="xref myst"><code class="docutils literal notranslate"><span class="pre">vectorlite_index_status</span></code></span></a>.</p>
+</section>
+</section>
+<section id="ingest">
+<h2>Ingest<a class="headerlink" href="#ingest" title="Link to this heading"></a></h2>
+<div class="highlight-sql notranslate"><div class="highlight"><pre><span></span><span class="k">BEGIN</span><span class="p">;</span>
+<span class="k">INSERT</span><span class="w"> </span><span class="k">INTO</span><span class="w"> </span><span class="n">documents</span><span class="p">(</span><span class="n">id</span><span class="p">,</span><span class="w"> </span><span class="n">title</span><span class="p">)</span><span class="w"> </span><span class="k">VALUES</span><span class="w"> </span><span class="p">(</span><span class="mi">123</span><span class="p">,</span><span class="w"> </span><span class="s1">&#39;Example&#39;</span><span class="p">);</span>
+<span class="k">INSERT</span><span class="w"> </span><span class="k">INTO</span><span class="w"> </span><span class="n">embeddings</span><span class="p">(</span><span class="n">rowid</span><span class="p">,</span><span class="w"> </span><span class="n">embedding</span><span class="p">)</span><span class="w"> </span><span class="k">VALUES</span><span class="w"> </span><span class="p">(</span><span class="mi">123</span><span class="p">,</span><span class="w"> </span><span class="o">?</span><span class="p">);</span>
+<span class="k">COMMIT</span><span class="p">;</span>
+</pre></div>
+</div>
+<p>Public rowids are required, nonnegative, and no greater than <code class="docutils literal notranslate"><span class="pre">i64::MAX</span></code>; UPDATE
+cannot change a rowid. The vector, its immutable version record, the current
+rowid mapping, the canonical/eligible counters and the published/candidate
+generations’ retired-entry records all change inside the ordinary journaled
+statement, so a failed statement or a rolled-back transaction restores the
+previous canonical state exactly.</p>
+<p>Mutation requires a rollback-capable journal mode. <code class="docutils literal notranslate"><span class="pre">journal_mode=OFF</span></code> is rejected
+rather than silently changing host configuration. <code class="docutils literal notranslate"><span class="pre">MEMORY</span></code> provides statement
+rollback but no on-disk crash-recovery journal; commit/power-loss guarantees also
+depend on the host’s SQLite durability settings.</p>
+<p>Initial constraint handling is ABORT-only. A duplicate/constraint failure does not
+implement SQL <code class="docutils literal notranslate"><span class="pre">OR</span> <span class="pre">IGNORE</span></code>, <code class="docutils literal notranslate"><span class="pre">OR</span> <span class="pre">FAIL</span></code>, or <code class="docutils literal notranslate"><span class="pre">OR</span> <span class="pre">REPLACE</span></code> semantics. SQLite may roll
+back an entire transaction for I/O, interruption, or other severe errors: inspect
+the connection’s transaction state and handle SQLite’s error rather than assuming
+every failure preserves earlier statements.</p>
+<p>Virtual tables retain the existing direct-only restriction: access them from
+application SQL rather than through views or triggers. Join metadata by rowid and
+issue coordinated writes explicitly within your application transaction.</p>
+<section id="native-batch-insert">
+<h3>Native batch INSERT<a class="headerlink" href="#native-batch-insert" title="Link to this heading"></a></h3>
+<p>Native C/Rust callers can bind a <strong>tagged pointer to a versioned descriptor</strong>
+containing a contiguous row-major float32 matrix and explicit int64 rowids:</p>
+<div class="highlight-sql notranslate"><div class="highlight"><pre><span></span><span class="k">INSERT</span><span class="w"> </span><span class="k">INTO</span><span class="w"> </span><span class="n">embeddings</span><span class="p">(</span><span class="k">operation</span><span class="p">,</span><span class="w"> </span><span class="n">embedding</span><span class="p">)</span>
+<span class="k">VALUES</span><span class="w"> </span><span class="p">(</span><span class="s1">&#39;insert_batch&#39;</span><span class="p">,</span><span class="w"> </span><span class="o">?</span><span class="mi">1</span><span class="p">);</span>
+
+<span class="c1">-- Optional working-chunk size; default 8, accepted range 1 through 32.</span>
+<span class="k">INSERT</span><span class="w"> </span><span class="k">INTO</span><span class="w"> </span><span class="n">embeddings</span><span class="p">(</span><span class="k">operation</span><span class="p">,</span><span class="w"> </span><span class="n">embedding</span><span class="p">,</span><span class="w"> </span><span class="n">path</span><span class="p">)</span>
+<span class="k">VALUES</span><span class="w"> </span><span class="p">(</span><span class="s1">&#39;insert_batch&#39;</span><span class="p">,</span><span class="w"> </span><span class="o">?</span><span class="mi">1</span><span class="p">,</span><span class="w"> </span><span class="s1">&#39;{&quot;batch_size&quot;:8}&#39;</span><span class="p">);</span>
+</pre></div>
+</div>
+<p><code class="docutils literal notranslate"><span class="pre">?1</span></code> must be bound using <code class="docutils literal notranslate"><span class="pre">sqlite3_bind_pointer()</span></code> with type tag
+<code class="docutils literal notranslate"><span class="pre">vectorlite.batch.f32.v1</span></code>, not as an integer address or BLOB. The standalone
+<a class="reference download internal" download="" href="_downloads/ce7d72e9b3490a3e913dbcdff486a20e/vectorlite_batch.h"><span class="xref download myst">public native header</span></a> is installed
+under <code class="docutils literal notranslate"><span class="pre">vectorlite_py/include</span></code> with the extension:</p>
+<div class="highlight-c notranslate"><div class="highlight"><pre><span></span><span class="cp">#include</span><span class="w"> </span><span class="cpf">&lt;sqlite3.h&gt;</span>
+<span class="cp">#include</span><span class="w"> </span><span class="cpf">&quot;vectorlite_batch.h&quot;</span>
+
+<span class="kt">float</span><span class="w"> </span><span class="n">vectors</span><span class="p">[]</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="p">{</span><span class="mf">1.f</span><span class="p">,</span><span class="w"> </span><span class="mf">0.f</span><span class="p">,</span><span class="w"> </span><span class="mf">0.f</span><span class="p">,</span><span class="w"> </span><span class="mf">2.f</span><span class="p">,</span><span class="w"> </span><span class="mf">3.f</span><span class="p">,</span><span class="w"> </span><span class="mf">4.f</span><span class="p">};</span>
+<span class="kt">int64_t</span><span class="w"> </span><span class="n">rowids</span><span class="p">[]</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="p">{</span><span class="mi">123</span><span class="p">,</span><span class="w"> </span><span class="mi">456</span><span class="p">,</span><span class="w"> </span><span class="mi">789</span><span class="p">};</span>
+<span class="n">BatchF32V1</span><span class="w"> </span><span class="n">batch</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="n">VECTORLITE_BATCH_F32_V1_ABI_VERSION</span><span class="p">,</span><span class="w"> </span><span class="p">(</span><span class="kt">uint32_t</span><span class="p">)</span><span class="k">sizeof</span><span class="p">(</span><span class="n">BatchF32V1</span><span class="p">),</span>
+<span class="w">    </span><span class="mi">3</span><span class="p">,</span><span class="w"> </span><span class="mi">2</span><span class="p">,</span><span class="w"> </span><span class="n">vectors</span><span class="p">,</span><span class="w"> </span><span class="n">rowids</span>
+<span class="p">};</span>
+<span class="n">sqlite3_stmt</span><span class="w"> </span><span class="o">*</span><span class="n">stmt</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nb">NULL</span><span class="p">;</span>
+<span class="kt">int</span><span class="w"> </span><span class="n">rc</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">sqlite3_prepare_v2</span><span class="p">(</span><span class="n">db</span><span class="p">,</span>
+<span class="w">    </span><span class="s">&quot;INSERT INTO embeddings(operation,embedding) VALUES(&#39;insert_batch&#39;,?1)&quot;</span><span class="p">,</span>
+<span class="w">    </span><span class="mi">-1</span><span class="p">,</span><span class="w"> </span><span class="o">&amp;</span><span class="n">stmt</span><span class="p">,</span><span class="w"> </span><span class="nb">NULL</span><span class="p">);</span>
+<span class="k">if</span><span class="w"> </span><span class="p">(</span><span class="n">rc</span><span class="w"> </span><span class="o">==</span><span class="w"> </span><span class="n">SQLITE_OK</span><span class="p">)</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="n">rc</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">sqlite3_bind_pointer</span><span class="p">(</span><span class="n">stmt</span><span class="p">,</span><span class="w"> </span><span class="mi">1</span><span class="p">,</span><span class="w"> </span><span class="o">&amp;</span><span class="n">batch</span><span class="p">,</span>
+<span class="w">                             </span><span class="n">VECTORLITE_BATCH_F32_V1_TAG</span><span class="p">,</span><span class="w"> </span><span class="nb">NULL</span><span class="p">);</span>
+<span class="p">}</span>
+<span class="k">if</span><span class="w"> </span><span class="p">(</span><span class="n">rc</span><span class="w"> </span><span class="o">==</span><span class="w"> </span><span class="n">SQLITE_OK</span><span class="p">)</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="k">do</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="n">rc</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">sqlite3_step</span><span class="p">(</span><span class="n">stmt</span><span class="p">);</span><span class="w"> </span><span class="p">}</span><span class="w"> </span><span class="k">while</span><span class="w"> </span><span class="p">(</span><span class="n">rc</span><span class="w"> </span><span class="o">==</span><span class="w"> </span><span class="n">SQLITE_ROW</span><span class="p">);</span>
+<span class="w">    </span><span class="cm">/* Success is SQLITE_DONE. SQLITE_ROW may come from count_changes=ON. */</span>
+<span class="p">}</span>
+<span class="cm">/* Preserve any error before cleanup, and check finalize&#39;s result too. */</span>
+<span class="kt">int</span><span class="w"> </span><span class="n">finalize_rc</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">sqlite3_finalize</span><span class="p">(</span><span class="n">stmt</span><span class="p">);</span>
+</pre></div>
+</div>
+<p>The descriptor is 40 bytes on official 64-bit targets, with fields
+<code class="docutils literal notranslate"><span class="pre">uint32_t</span> <span class="pre">abi_version</span></code>, <code class="docutils literal notranslate"><span class="pre">uint32_t</span> <span class="pre">struct_size</span></code>, <code class="docutils literal notranslate"><span class="pre">uint64_t</span> <span class="pre">count</span></code>,
+<code class="docutils literal notranslate"><span class="pre">uint64_t</span> <span class="pre">dimension</span></code>, <code class="docutils literal notranslate"><span class="pre">const</span> <span class="pre">float</span> <span class="pre">*vectors</span></code>, and <code class="docutils literal notranslate"><span class="pre">const</span> <span class="pre">int64_t</span> <span class="pre">*rowids</span></code>.
+Rust callers use an exact <code class="docutils literal notranslate"><span class="pre">#[repr(C)]</span></code> counterpart and the same static tag.
+Native inputs are native IEEE-754 float32 values; stored/output BLOBs retain the
+little-endian float32 format.</p>
+<p><strong>The caller must keep the descriptor and both readable, aligned buffers alive
+and immutable until the binding is cleared, replaced, or finalized.</strong> Resetting
+the statement does not release bindings. With a NULL destructor the caller owns
+all buffers. Allocation validity and actual buffer length cannot be proved from a
+pointer tag; an arbitrary address with the correct tag violates the native
+contract and can cause undefined behavior. The extension checks version, layout,
+dimensions, nullness/alignment, length arithmetic and rowids before accessing the
+bounded input. It never interprets SQL numbers as addresses.</p>
+<p>Only <code class="docutils literal notranslate"><span class="pre">operation</span></code>, the vector column and optional <code class="docutils literal notranslate"><span class="pre">path</span></code> may be supplied; rowids
+come from the descriptor and a <code class="docutils literal notranslate"><span class="pre">distance</span></code> input is rejected. Duplicate rowids
+within/across chunks or already in the table abort the operation; this is
+insert-only, not upsert. Empty batches are no-ops. Numeric/range checks and cosine
+normalization follow ordinary DiskANN ingestion and do not modify caller buffers.</p>
+<p>A single INSERT may describe any number of vectors. The extension copies and
+normalizes bounded working chunks (8 by default, at most 32) and commits them as
+one statement: <strong>the entire INSERT has one rollback boundary</strong>, so a failure in a
+later chunk restores earlier chunks’ vectors, mappings and counters. Chunking
+does not commit partial results. Callers needing separate commits can issue
+several bounded INSERTs, optionally under one explicit application transaction.</p>
+<p>Canonical ingestion performs no graph work and needs no runtime: it is available
+from any SQLite callback context, including inside an application Tokio runtime.
+Python’s standard-library <code class="docutils literal notranslate"><span class="pre">sqlite3.execute()</span></code> cannot bind tagged native pointers;
+this interface is for native C/Rust clients, not a raw-address Python workaround.</p>
+</section>
+</section>
+<section id="maintenance-on-a-worker-connection">
+<h2>Maintenance on a worker connection<a class="headerlink" href="#maintenance-on-a-worker-connection" title="Link to this heading"></a></h2>
+<p>Build steps are ordinary SQL, issued by your application. This worker helper runs
+the whole lifecycle for a <strong>quiescent bulk load</strong> - the application has finished
+writing before maintenance starts - and elects a no-op if the table is empty.
+Writes that land on another connection after the captured cutoff are valid and
+simply stay pending; see <a class="reference internal" href="#post-cutoff-writes"><span class="xref myst">Post-cutoff writes</span></a>.</p>
+<div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="kn">import</span><span class="w"> </span><span class="nn">json</span>
+<span class="kn">import</span><span class="w"> </span><span class="nn">sqlite3</span>
+
+<span class="n">TABLE</span> <span class="o">=</span> <span class="s2">&quot;embeddings&quot;</span>          <span class="c1"># the DiskANN virtual table</span>
+<span class="n">SCHEMA</span> <span class="o">=</span> <span class="s2">&quot;main&quot;</span>
+<span class="n">PHASE_CAPTURING</span><span class="p">,</span> <span class="n">PHASE_IMPORT</span><span class="p">,</span> <span class="n">PHASE_VALIDATING</span><span class="p">,</span> <span class="n">PHASE_VALIDATED</span> <span class="o">=</span> <span class="mi">0</span><span class="p">,</span> <span class="mi">2</span><span class="p">,</span> <span class="mi">3</span><span class="p">,</span> <span class="mi">4</span>
+<span class="n">MAX_RECORDS</span> <span class="o">=</span> <span class="mi">256</span>             <span class="c1"># default bounded step size</span>
+<span class="n">BUDGET</span> <span class="o">=</span> <span class="mi">512</span> <span class="o">*</span> <span class="mi">1024</span> <span class="o">*</span> <span class="mi">1024</span>    <span class="c1"># admission estimate, not an RSS cap</span>
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">status</span><span class="p">(</span><span class="n">worker</span><span class="p">):</span>
+    <span class="c1"># Read-only and bounded. Always refresh from SQL after a committed step:</span>
+    <span class="c1"># the value you read before a step is stale once that step commits.</span>
+    <span class="k">return</span> <span class="n">json</span><span class="o">.</span><span class="n">loads</span><span class="p">(</span><span class="n">worker</span><span class="o">.</span><span class="n">execute</span><span class="p">(</span>
+        <span class="s2">&quot;SELECT vectorlite_index_status(?,?)&quot;</span><span class="p">,</span> <span class="p">(</span><span class="n">SCHEMA</span><span class="p">,</span> <span class="n">TABLE</span><span class="p">))</span><span class="o">.</span><span class="n">fetchone</span><span class="p">()[</span><span class="mi">0</span><span class="p">])</span>
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">control</span><span class="p">(</span><span class="n">worker</span><span class="p">,</span> <span class="n">operation</span><span class="p">,</span> <span class="o">**</span><span class="n">options</span><span class="p">):</span>
+    <span class="c1"># One autocommit statement per step; never wrap the campaign in BEGIN.</span>
+    <span class="n">worker</span><span class="o">.</span><span class="n">execute</span><span class="p">(</span><span class="sa">f</span><span class="s2">&quot;INSERT INTO </span><span class="si">{</span><span class="n">TABLE</span><span class="si">}</span><span class="s2">(operation, path) VALUES (?, ?)&quot;</span><span class="p">,</span>
+                   <span class="p">(</span><span class="n">operation</span><span class="p">,</span> <span class="n">json</span><span class="o">.</span><span class="n">dumps</span><span class="p">(</span><span class="n">options</span><span class="p">,</span> <span class="n">separators</span><span class="o">=</span><span class="p">(</span><span class="s2">&quot;,&quot;</span><span class="p">,</span> <span class="s2">&quot;:&quot;</span><span class="p">))))</span>
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">maintain</span><span class="p">(</span><span class="n">database</span><span class="p">,</span> <span class="n">extension</span><span class="p">):</span>
+    <span class="n">worker</span> <span class="o">=</span> <span class="n">sqlite3</span><span class="o">.</span><span class="n">connect</span><span class="p">(</span><span class="n">database</span><span class="p">,</span> <span class="n">isolation_level</span><span class="o">=</span><span class="kc">None</span><span class="p">)</span>
+    <span class="k">try</span><span class="p">:</span>
+        <span class="n">worker</span><span class="o">.</span><span class="n">enable_load_extension</span><span class="p">(</span><span class="kc">True</span><span class="p">)</span>
+        <span class="n">worker</span><span class="o">.</span><span class="n">load_extension</span><span class="p">(</span><span class="n">extension</span><span class="p">)</span>
+
+        <span class="c1"># This helper elects a no-op on an empty table: a bulk loader has nothing</span>
+        <span class="c1"># to capture. The protocol itself CAN publish an explicit empty generation</span>
+        <span class="c1"># (a build of population 0 yields zero graph nodes); it is just pointless</span>
+        <span class="c1"># work here.</span>
+        <span class="k">if</span> <span class="n">status</span><span class="p">(</span><span class="n">worker</span><span class="p">)[</span><span class="s2">&quot;canonical_count&quot;</span><span class="p">]</span> <span class="o">==</span> <span class="mi">0</span><span class="p">:</span>
+            <span class="k">return</span> <span class="n">status</span><span class="p">(</span><span class="n">worker</span><span class="p">)</span>
+
+        <span class="n">control</span><span class="p">(</span><span class="n">worker</span><span class="p">,</span> <span class="s2">&quot;index_prepare&quot;</span><span class="p">)</span>                 <span class="c1"># or &quot;consolidate&quot;</span>
+        <span class="n">current</span> <span class="o">=</span> <span class="n">status</span><span class="p">(</span><span class="n">worker</span><span class="p">)[</span><span class="s2">&quot;current_job&quot;</span><span class="p">]</span>
+        <span class="n">job</span><span class="p">,</span> <span class="n">fence</span> <span class="o">=</span> <span class="n">current</span><span class="p">[</span><span class="s2">&quot;job_id&quot;</span><span class="p">],</span> <span class="n">current</span><span class="p">[</span><span class="s2">&quot;fence&quot;</span><span class="p">]</span>
+
+        <span class="c1"># 1. Capture the frozen snapshot in bounded steps until it is sealed.</span>
+        <span class="k">while</span> <span class="n">status</span><span class="p">(</span><span class="n">worker</span><span class="p">)[</span><span class="s2">&quot;phase&quot;</span><span class="p">]</span> <span class="o">==</span> <span class="n">PHASE_CAPTURING</span><span class="p">:</span>
+            <span class="n">control</span><span class="p">(</span><span class="n">worker</span><span class="p">,</span> <span class="s2">&quot;index_snapshot_step&quot;</span><span class="p">,</span>
+                    <span class="n">job_id</span><span class="o">=</span><span class="n">job</span><span class="p">,</span> <span class="n">fence</span><span class="o">=</span><span class="n">fence</span><span class="p">,</span> <span class="n">max_records</span><span class="o">=</span><span class="n">MAX_RECORDS</span><span class="p">)</span>
+
+        <span class="c1"># 2. Claim the job for this connection, then build in owned RAM with no</span>
+        <span class="c1">#    SQLite transaction. The candidate token is bound to this connection.</span>
+        <span class="n">control</span><span class="p">(</span><span class="n">worker</span><span class="p">,</span> <span class="s2">&quot;index_claim_build&quot;</span><span class="p">,</span> <span class="n">job_id</span><span class="o">=</span><span class="n">job</span><span class="p">,</span> <span class="n">fence</span><span class="o">=</span><span class="n">fence</span><span class="p">)</span>
+        <span class="n">candidate</span> <span class="o">=</span> <span class="n">json</span><span class="o">.</span><span class="n">loads</span><span class="p">(</span><span class="n">worker</span><span class="o">.</span><span class="n">execute</span><span class="p">(</span>
+            <span class="s2">&quot;SELECT vectorlite_index_build(?,?,?)&quot;</span><span class="p">,</span>
+            <span class="p">(</span><span class="n">SCHEMA</span><span class="p">,</span> <span class="n">TABLE</span><span class="p">,</span> <span class="n">json</span><span class="o">.</span><span class="n">dumps</span><span class="p">(</span>
+                <span class="p">{</span><span class="s2">&quot;job_id&quot;</span><span class="p">:</span> <span class="n">job</span><span class="p">,</span> <span class="s2">&quot;fence&quot;</span><span class="p">:</span> <span class="n">fence</span><span class="p">,</span>
+                 <span class="s2">&quot;memory_budget_bytes&quot;</span><span class="p">:</span> <span class="n">BUDGET</span><span class="p">},</span> <span class="n">separators</span><span class="o">=</span><span class="p">(</span><span class="s2">&quot;,&quot;</span><span class="p">,</span> <span class="s2">&quot;:&quot;</span><span class="p">))),</span>
+        <span class="p">)</span><span class="o">.</span><span class="n">fetchone</span><span class="p">()[</span><span class="mi">0</span><span class="p">])</span>
+        <span class="n">token</span> <span class="o">=</span> <span class="n">candidate</span><span class="p">[</span><span class="s2">&quot;candidate_token&quot;</span><span class="p">]</span>
+
+        <span class="c1"># 3. Import bounded chunks, then validate every chunk. Both phases are</span>
+        <span class="c1">#    repeated: one step can never cover a population larger than a chunk.</span>
+        <span class="k">while</span> <span class="n">status</span><span class="p">(</span><span class="n">worker</span><span class="p">)[</span><span class="s2">&quot;phase&quot;</span><span class="p">]</span> <span class="o">==</span> <span class="n">PHASE_IMPORT</span><span class="p">:</span>
+            <span class="n">control</span><span class="p">(</span><span class="n">worker</span><span class="p">,</span> <span class="s2">&quot;index_import_step&quot;</span><span class="p">,</span> <span class="n">job_id</span><span class="o">=</span><span class="n">job</span><span class="p">,</span> <span class="n">fence</span><span class="o">=</span><span class="n">fence</span><span class="p">,</span>
+                    <span class="n">candidate_token</span><span class="o">=</span><span class="n">token</span><span class="p">,</span> <span class="n">max_records</span><span class="o">=</span><span class="n">MAX_RECORDS</span><span class="p">)</span>
+        <span class="k">while</span> <span class="n">status</span><span class="p">(</span><span class="n">worker</span><span class="p">)[</span><span class="s2">&quot;phase&quot;</span><span class="p">]</span> <span class="o">==</span> <span class="n">PHASE_VALIDATING</span><span class="p">:</span>
+            <span class="n">control</span><span class="p">(</span><span class="n">worker</span><span class="p">,</span> <span class="s2">&quot;index_validate_step&quot;</span><span class="p">,</span> <span class="n">job_id</span><span class="o">=</span><span class="n">job</span><span class="p">,</span> <span class="n">fence</span><span class="o">=</span><span class="n">fence</span><span class="p">,</span>
+                    <span class="n">candidate_token</span><span class="o">=</span><span class="n">token</span><span class="p">,</span> <span class="n">max_records</span><span class="o">=</span><span class="n">MAX_RECORDS</span><span class="p">)</span>
+
+        <span class="c1"># 4. Publish atomically, then release the retained candidate RAM only</span>
+        <span class="c1">#    after the publishing transaction has committed.</span>
+        <span class="n">control</span><span class="p">(</span><span class="n">worker</span><span class="p">,</span> <span class="s2">&quot;index_publish&quot;</span><span class="p">,</span> <span class="n">job_id</span><span class="o">=</span><span class="n">job</span><span class="p">,</span> <span class="n">fence</span><span class="o">=</span><span class="n">fence</span><span class="p">,</span>
+                <span class="n">candidate_token</span><span class="o">=</span><span class="n">token</span><span class="p">)</span>
+
+        <span class="c1"># Publication clears the active job and makes the captured population</span>
+        <span class="c1"># searchable. pending_count is whatever arrived after the cutoff, so it is</span>
+        <span class="c1"># reported rather than asserted: a concurrent writer legitimately leaves a</span>
+        <span class="c1"># backlog.</span>
+        <span class="n">final</span> <span class="o">=</span> <span class="n">status</span><span class="p">(</span><span class="n">worker</span><span class="p">)</span>
+        <span class="k">assert</span> <span class="n">final</span><span class="p">[</span><span class="s2">&quot;active_job&quot;</span><span class="p">]</span> <span class="ow">is</span> <span class="kc">None</span>
+        <span class="k">assert</span> <span class="n">final</span><span class="p">[</span><span class="s2">&quot;published_generation&quot;</span><span class="p">]</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span>
+        <span class="n">control</span><span class="p">(</span><span class="n">worker</span><span class="p">,</span> <span class="s2">&quot;index_cleanup_step&quot;</span><span class="p">,</span> <span class="n">max_records</span><span class="o">=</span><span class="n">MAX_RECORDS</span><span class="p">)</span>
+        <span class="k">return</span> <span class="n">final</span>
+    <span class="k">finally</span><span class="p">:</span>
+        <span class="n">worker</span><span class="o">.</span><span class="n">close</span><span class="p">()</span>   <span class="c1"># closing the connection also drops any candidate RAM</span>
+
+
+<span class="n">final</span> <span class="o">=</span> <span class="n">maintain</span><span class="p">(</span><span class="s2">&quot;vectors.db&quot;</span><span class="p">,</span> <span class="s2">&quot;vectorlite.dylib&quot;</span><span class="p">)</span>
+<span class="nb">print</span><span class="p">(</span><span class="n">final</span><span class="p">[</span><span class="s2">&quot;published_generation&quot;</span><span class="p">],</span> <span class="n">final</span><span class="p">[</span><span class="s2">&quot;eligible_count&quot;</span><span class="p">])</span>
+</pre></div>
+</div>
+<p>The phase numbers match the durable job encoding (0 capturing, 1 sealed, 2
+building/importing, 3 validating, 4 validated, 5 completed, 6 abandoned), and
+<code class="docutils literal notranslate"><span class="pre">index_status</span></code> reports them with the fence and cursors. Notes:</p>
+<ul class="simple">
+<li><p>Capturing is phase 0 and ends when the snapshot is sealed (phase 1); the loops
+above therefore stop on the first committed step that leaves their phase.</p></li>
+<li><p>Every loop condition is re-read from SQL after the previous step committed, so a
+finished phase is never re-run and a partially imported generation is never
+published.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">index_publish</span></code> only accepts a fully validated candidate, so the validation
+loop must terminate on phase 4 before publication; skipping it fails closed.</p></li>
+<li><p>A successful publication clears the active job, so <code class="docutils literal notranslate"><span class="pre">index_status</span></code> then reports
+<code class="docutils literal notranslate"><span class="pre">active_job:</span> <span class="pre">null</span></code> and a <code class="docutils literal notranslate"><span class="pre">published_generation</span></code>. <code class="docutils literal notranslate"><span class="pre">pending_count</span></code> is NOT
+necessarily 0 - it counts canonical rows the published generation does not cover,
+which includes everything written after the captured cutoff. Import and validation
+cursors count <strong>units</strong>, where one unit is one staged row: <code class="docutils literal notranslate"><span class="pre">node_count</span></code>
+(the captured population plus the retained frozen root) plus <code class="docutils literal notranslate"><span class="pre">code_row_count</span></code>
+(the quantization header, parameter chunks and code slabs; zero on an
+unquantized generation). Both cursors must reach <code class="docutils literal notranslate"><span class="pre">total_units</span></code> before
+<code class="docutils literal notranslate"><span class="pre">index_publish</span></code> accepts the candidate.</p></li>
+<li><p>A lost candidate (worker killed, connection closed, job superseded) needs
+<code class="docutils literal notranslate"><span class="pre">index_restart</span></code> with a fresh fence and a new build rather than reusing partial
+SQL progress. <code class="docutils literal notranslate"><span class="pre">index_cancel</span></code> abandons the job; <code class="docutils literal notranslate"><span class="pre">index_cleanup_step</span></code> reclaims
+garbage generations and retired history in bounded chunks.</p></li>
+<li><p>The example elects a no-op on an empty table because a bulk loader has nothing
+to index. The protocol itself supports population 0: prepare, capture (nothing to
+capture), claim, build (an explicit empty generation, no native constructor),
+import and validate (no nodes) and publish all succeed, which is how to publish
+an empty generation deliberately.</p></li>
+</ul>
+<section id="post-cutoff-writes">
+<h3>Post-cutoff writes<a class="headerlink" href="#post-cutoff-writes" title="Link to this heading"></a></h3>
+<p>Native compute holds no SQLite transaction, so it does not stop ingestion: a row
+committed on another connection after the job captured its cutoff is ordinary
+canonical data - readable by rowid, counted in <code class="docutils literal notranslate"><span class="pre">pending_count</span></code>, absent from
+<code class="docutils literal notranslate"><span class="pre">knn_search</span></code> results of the currently published generation, and picked up by the
+next maintenance cycle. The bounded capture, import, validation and publication
+steps are ordinary journaled SQLite statements, so like any writer they hold the
+database write lock briefly and a concurrent writer can see <code class="docutils literal notranslate"><span class="pre">SQLITE_BUSY</span></code>; that is
+ordinary locking, not maintenance blocking ingestion for a whole build. Publishing a candidate built from an older cutoff is therefore still a
+<strong>success</strong>; its post-publication status is <code class="docutils literal notranslate"><span class="pre">active_job:</span> <span class="pre">null</span></code>,
+<code class="docutils literal notranslate"><span class="pre">published_generation</span></code> set and <code class="docutils literal notranslate"><span class="pre">pending_count</span></code> equal to the rows written after
+the cutoff.</p>
+<p>An UPDATE behaves the same way for eligibility: the previous version stops
+matching the published generation’s eligibility immediately, so that row is
+absent from vector search until its new version is published. Rows the published
+generation does cover are unaffected.</p>
+<p>Rules that matter:</p>
+<ul class="simple">
+<li><p><strong>Do not wrap the campaign in one <code class="docutils literal notranslate"><span class="pre">BEGIN</span></code>/<code class="docutils literal notranslate"><span class="pre">COMMIT</span></code>.</strong> Each step must commit
+before it is durable. A control call that returns inside your transaction is
+not committed until you commit, and the writer lock is held until then.</p></li>
+<li><p><strong>Use a separate worker connection for a file-backed database.</strong> The build call
+occupies its own connection for the whole native build while holding no SQLite
+transaction; your application connection keeps working. <code class="docutils literal notranslate"><span class="pre">:memory:</span></code> and
+<code class="docutils literal notranslate"><span class="pre">TEMP</span></code> databases cannot be opened by a second connection, so run maintenance on
+the owning connection there.</p></li>
+<li><p><strong>The build call is compute-only.</strong> While it runs, the worker connection is
+busy inside that statement, but its transaction state must be <code class="docutils literal notranslate"><span class="pre">NONE</span></code>: it is
+rejected before any native construction if the connection is in an explicit
+transaction, inside a <code class="docutils literal notranslate"><span class="pre">SAVEPOINT</span></code>, holding another cursor, or already building.
+Those rejections are deliberate, not incidental.</p></li>
+<li><p><strong>The candidate lives in worker RAM.</strong> The opaque <code class="docutils literal notranslate"><span class="pre">candidate_token</span></code> is only
+valid for that connection, schema/table lifetime, job, fence and attempt. If the
+worker process exits, the candidate is gone: cancel or restart the job (which
+allocates a fresh fence) and run a new build; durable canonical data and the
+job’s SQL progress are unaffected.</p></li>
+<li><p><strong>Publication is a bounded metadata transition.</strong> It does not rescan the
+population; full validation happened in the bounded validation steps.</p></li>
+<li><p><strong>Loading the extension twice on one connection fails closed</strong> rather than
+overwriting the existing Vectorlite functions.</p></li>
+</ul>
+<p>Applications can also run these calls inline, for example once after a bulk
+import, accepting that the calling connection is busy during the build.</p>
+</section>
+<section id="control-operations">
+<h3>Control operations<a class="headerlink" href="#control-operations" title="Link to this heading"></a></h3>
+<p><code class="docutils literal notranslate"><span class="pre">path</span></code> is a TEXT JSON object. Every identifier is a JSON integer or string, never
+a pointer or address.</p>
+<table class="docutils align-default">
+<thead>
+<tr class="row-odd"><th class="head"><p>Operation</p></th>
+<th class="head"><p>JSON</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">index_prepare</span></code> (or <code class="docutils literal notranslate"><span class="pre">consolidate</span></code>, which is an alias)</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">{}</span></code></p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">index_snapshot_step</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">job_id</span></code>, <code class="docutils literal notranslate"><span class="pre">fence</span></code>; optional <code class="docutils literal notranslate"><span class="pre">max_records</span></code>, <code class="docutils literal notranslate"><span class="pre">max_bytes</span></code></p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">index_claim_build</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">job_id</span></code>, <code class="docutils literal notranslate"><span class="pre">fence</span></code></p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">index_import_step</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">job_id</span></code>, <code class="docutils literal notranslate"><span class="pre">fence</span></code>, <code class="docutils literal notranslate"><span class="pre">candidate_token</span></code>; optional <code class="docutils literal notranslate"><span class="pre">max_records</span></code>, <code class="docutils literal notranslate"><span class="pre">max_bytes</span></code></p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">index_validate_step</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">job_id</span></code>, <code class="docutils literal notranslate"><span class="pre">fence</span></code>, <code class="docutils literal notranslate"><span class="pre">candidate_token</span></code>; optional <code class="docutils literal notranslate"><span class="pre">max_records</span></code>, <code class="docutils literal notranslate"><span class="pre">max_bytes</span></code></p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">index_publish</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">job_id</span></code>, <code class="docutils literal notranslate"><span class="pre">fence</span></code>, <code class="docutils literal notranslate"><span class="pre">candidate_token</span></code></p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">index_cancel</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">job_id</span></code>, <code class="docutils literal notranslate"><span class="pre">fence</span></code>; optional <code class="docutils literal notranslate"><span class="pre">force</span></code> (default false)</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">index_restart</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">job_id</span></code>, <code class="docutils literal notranslate"><span class="pre">fence</span></code>; optional <code class="docutils literal notranslate"><span class="pre">force</span></code> (default false)</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">index_cleanup_step</span></code></p></td>
+<td><p>optional <code class="docutils literal notranslate"><span class="pre">max_records</span></code>, <code class="docutils literal notranslate"><span class="pre">max_bytes</span></code></p></td>
+</tr>
+</tbody>
+</table>
+<p><code class="docutils literal notranslate"><span class="pre">max_records</span></code> defaults to 256 and accepts 1 through 256. <code class="docutils literal notranslate"><span class="pre">max_bytes</span></code> defaults to
+1 MiB and must be positive and no larger than the declared <code class="docutils literal notranslate"><span class="pre">cache_bytes</span></code>.
+Only one job may be active per index. Stale fences, other connections’ claims and
+lost candidates are reported as conflicts (<code class="docutils literal notranslate"><span class="pre">SQLITE_BUSY</span></code>) rather than silently
+reused; state-changing calls always re-read the current owner and fence inside the
+journaled statement.</p>
+<p><code class="docutils literal notranslate"><span class="pre">consolidate</span></code> is retained as an alias for <code class="docutils literal notranslate"><span class="pre">index_prepare</span></code>: it no longer performs
+a synchronous rebuild.</p>
+</section>
+<section id="build">
+<h3>Build<a class="headerlink" href="#build" title="Link to this heading"></a></h3>
+<div class="highlight-sql notranslate"><div class="highlight"><pre><span></span><span class="k">SELECT</span><span class="w"> </span><span class="n">vectorlite_index_build</span><span class="p">(</span><span class="s1">&#39;main&#39;</span><span class="p">,</span><span class="w"> </span><span class="s1">&#39;embeddings&#39;</span><span class="p">,</span><span class="w"> </span><span class="o">?</span><span class="p">);</span>
+</pre></div>
+</div>
+<p>The third argument is a JSON object with required positive integers <code class="docutils literal notranslate"><span class="pre">job_id</span></code> and
+<code class="docutils literal notranslate"><span class="pre">fence</span></code>, required positive <code class="docutils literal notranslate"><span class="pre">memory_budget_bytes</span></code>, and optional <code class="docutils literal notranslate"><span class="pre">workers</span></code> which
+must be 1. The result is bounded JSON describing the candidate:</p>
+<div class="highlight-json notranslate"><div class="highlight"><pre><span></span><span class="p">{</span><span class="nt">&quot;candidate_token&quot;</span><span class="p">:</span><span class="s2">&quot;cand:...&quot;</span><span class="p">,</span><span class="nt">&quot;population&quot;</span><span class="p">:</span><span class="mi">10000</span><span class="p">,</span><span class="nt">&quot;node_count&quot;</span><span class="p">:</span><span class="mi">10001</span><span class="p">,</span><span class="nt">&quot;root&quot;</span><span class="p">:</span><span class="mi">10000</span><span class="p">,</span>
+<span class="w"> </span><span class="nt">&quot;medoid_ordinal&quot;</span><span class="p">:</span><span class="mi">123</span><span class="p">,</span><span class="nt">&quot;edge_count&quot;</span><span class="p">:</span><span class="mi">320032</span><span class="p">,</span><span class="nt">&quot;code_row_count&quot;</span><span class="p">:</span><span class="mi">340</span><span class="p">,</span>
+<span class="w"> </span><span class="nt">&quot;effective_quantizer&quot;</span><span class="p">:</span><span class="mi">3</span><span class="p">,</span><span class="nt">&quot;total_units&quot;</span><span class="p">:</span><span class="mi">10341</span><span class="p">,</span><span class="nt">&quot;input_hash&quot;</span><span class="p">:</span><span class="s2">&quot;...&quot;</span><span class="p">,</span><span class="nt">&quot;config_hash&quot;</span><span class="p">:</span><span class="s2">&quot;...&quot;</span><span class="p">,</span>
+<span class="w"> </span><span class="nt">&quot;candidate_hash&quot;</span><span class="p">:</span><span class="s2">&quot;...&quot;</span><span class="p">,</span><span class="nt">&quot;retained_bytes&quot;</span><span class="p">:</span><span class="mi">409152</span><span class="p">,</span><span class="nt">&quot;stats&quot;</span><span class="p">:{</span><span class="err">...</span><span class="p">}}</span>
+</pre></div>
+</div>
+<p><code class="docutils literal notranslate"><span class="pre">root</span></code> is the native frozen start point (equal to the population), and native
+node IDs <code class="docutils literal notranslate"><span class="pre">0..population-1</span></code> are ordinary data. An empty population produces an
+explicit empty generation with no native constructor call. <code class="docutils literal notranslate"><span class="pre">code_row_count</span></code> is
+the number of <code class="docutils literal notranslate"><span class="pre">diskann_generation_codes</span></code> rows this candidate staged (header,
+parameter chunks and code slabs; <code class="docutils literal notranslate"><span class="pre">0</span></code> for an unquantized generation),
+<code class="docutils literal notranslate"><span class="pre">effective_quantizer</span></code> is the stored code tag (<code class="docutils literal notranslate"><span class="pre">0</span></code> none or overflow fallback, <code class="docutils literal notranslate"><span class="pre">1</span></code>
+SQ8, <code class="docutils literal notranslate"><span class="pre">2</span></code> PQ, <code class="docutils literal notranslate"><span class="pre">3</span></code> SQ4), and <code class="docutils literal notranslate"><span class="pre">total_units</span></code> is <code class="docutils literal notranslate"><span class="pre">node_count</span> <span class="pre">+</span> <span class="pre">code_row_count</span></code>, the
+exact number of rows the import and validation cursors consume.</p>
+</section>
+<section id="status">
+<h3>Status<a class="headerlink" href="#status" title="Link to this heading"></a></h3>
+<div class="highlight-sql notranslate"><div class="highlight"><pre><span></span><span class="k">SELECT</span><span class="w"> </span><span class="n">vectorlite_index_status</span><span class="p">(</span><span class="s1">&#39;main&#39;</span><span class="p">,</span><span class="w"> </span><span class="s1">&#39;embeddings&#39;</span><span class="p">);</span>
+</pre></div>
+</div>
+<p>Read-only and bounded (no corpus count, no vector scan); it performs no recovery
+writes and can be called on a read-only connection:</p>
+<div class="highlight-json notranslate"><div class="highlight"><pre><span></span><span class="p">{</span><span class="nt">&quot;format&quot;</span><span class="p">:</span><span class="mi">6</span><span class="p">,</span><span class="nt">&quot;index_uuid&quot;</span><span class="p">:</span><span class="s2">&quot;idx:...&quot;</span><span class="p">,</span><span class="nt">&quot;canonical_count&quot;</span><span class="p">:</span><span class="mi">10100</span><span class="p">,</span>
+<span class="w"> </span><span class="nt">&quot;pending_count&quot;</span><span class="p">:</span><span class="mi">100</span><span class="p">,</span><span class="nt">&quot;eligible_count&quot;</span><span class="p">:</span><span class="mi">10000</span><span class="p">,</span><span class="nt">&quot;retired_count&quot;</span><span class="p">:</span><span class="mi">3</span><span class="p">,</span><span class="nt">&quot;revision&quot;</span><span class="p">:</span><span class="mi">412</span><span class="p">,</span>
+<span class="w"> </span><span class="nt">&quot;published_generation&quot;</span><span class="p">:</span><span class="mi">7</span><span class="p">,</span><span class="nt">&quot;published_count&quot;</span><span class="p">:</span><span class="mi">10000</span><span class="p">,</span><span class="nt">&quot;published_source_count&quot;</span><span class="p">:</span><span class="mi">10000</span><span class="p">,</span>
+<span class="w"> </span><span class="nt">&quot;published_source_hash&quot;</span><span class="p">:</span><span class="s2">&quot;...&quot;</span><span class="p">,</span><span class="nt">&quot;candidate_generation&quot;</span><span class="p">:</span><span class="kc">null</span><span class="p">,</span><span class="nt">&quot;active_job&quot;</span><span class="p">:</span><span class="kc">null</span><span class="p">,</span>
+<span class="w"> </span><span class="nt">&quot;current_job&quot;</span><span class="p">:</span><span class="kc">null</span><span class="p">,</span><span class="nt">&quot;phase&quot;</span><span class="p">:</span><span class="kc">null</span><span class="p">,</span><span class="nt">&quot;fence&quot;</span><span class="p">:</span><span class="kc">null</span><span class="p">,</span><span class="nt">&quot;failure&quot;</span><span class="p">:</span><span class="kc">null</span><span class="p">,</span><span class="nt">&quot;cleanup_entry_id&quot;</span><span class="p">:</span><span class="mi">0</span><span class="p">}</span>
+</pre></div>
+</div>
+<p><code class="docutils literal notranslate"><span class="pre">current_job</span></code>, when present, reports <code class="docutils literal notranslate"><span class="pre">job_id</span></code>, <code class="docutils literal notranslate"><span class="pre">generation_id</span></code>,
+<code class="docutils literal notranslate"><span class="pre">parent_generation</span></code>, <code class="docutils literal notranslate"><span class="pre">phase</span></code>, <code class="docutils literal notranslate"><span class="pre">fence</span></code>, <code class="docutils literal notranslate"><span class="pre">cutoff_revision</span></code>, <code class="docutils literal notranslate"><span class="pre">cutoff_entry_id</span></code>,
+<code class="docutils literal notranslate"><span class="pre">expected_count</span></code>, <code class="docutils literal notranslate"><span class="pre">captured_count</span></code>, <code class="docutils literal notranslate"><span class="pre">scan_entry_id</span></code>, <code class="docutils literal notranslate"><span class="pre">import_cursor</span></code>,
+<code class="docutils literal notranslate"><span class="pre">validation_cursor</span></code>, <code class="docutils literal notranslate"><span class="pre">cleanup_cursor</span></code>, <code class="docutils literal notranslate"><span class="pre">source_hash</span></code>, <code class="docutils literal notranslate"><span class="pre">config_hash</span></code>,
+<code class="docutils literal notranslate"><span class="pre">candidate_hash</span></code>, <code class="docutils literal notranslate"><span class="pre">snapshot_chain</span></code> and <code class="docutils literal notranslate"><span class="pre">failure_code</span></code>.</p>
+<p><code class="docutils literal notranslate"><span class="pre">pending_count</span> <span class="pre">=</span> <span class="pre">canonical_count</span> <span class="pre">-</span> <span class="pre">eligible_count</span></code> is the number of stored rows
+that no published generation currently covers. It is the freshness backlog.
+<code class="docutils literal notranslate"><span class="pre">format</span></code> is the durable layout version (<code class="docutils literal notranslate"><span class="pre">6</span></code> for this build). The deferred layout
+is experimental and has never shipped, so a database from an older experimental
+build (Format 1 through Format 5, or an unreleased v1-tagged Format-6 development
+build) fails closed at connect time with <code class="docutils literal notranslate"><span class="pre">SQLITE_CORRUPT</span></code> before any mutation and
+must be recreated.</p>
+</section>
+</section>
+<section id="query">
+<h2>Query<a class="headerlink" href="#query" title="Link to this heading"></a></h2>
+<div class="highlight-sql notranslate"><div class="highlight"><pre><span></span><span class="k">SELECT</span><span class="w"> </span><span class="n">rowid</span><span class="p">,</span><span class="w"> </span><span class="n">distance</span>
+<span class="k">FROM</span><span class="w"> </span><span class="n">embeddings</span>
+<span class="k">WHERE</span><span class="w"> </span><span class="n">knn_search</span><span class="p">(</span><span class="n">embedding</span><span class="p">,</span><span class="w"> </span><span class="n">knn_param</span><span class="p">(</span><span class="o">?</span><span class="p">,</span><span class="w"> </span><span class="mi">10</span><span class="p">));</span>
+
+<span class="c1">-- DiskANN&#39;s named speed/recall setting, applied to this query only.</span>
+<span class="k">SELECT</span><span class="w"> </span><span class="n">rowid</span><span class="p">,</span><span class="w"> </span><span class="n">distance</span>
+<span class="k">FROM</span><span class="w"> </span><span class="n">embeddings</span>
+<span class="k">WHERE</span><span class="w"> </span><span class="n">knn_search</span><span class="p">(</span><span class="n">embedding</span><span class="p">,</span>
+<span class="w">                 </span><span class="n">knn_param</span><span class="p">(</span><span class="o">?</span><span class="p">,</span><span class="w"> </span><span class="mi">10</span><span class="p">,</span><span class="w"> </span><span class="s1">&#39;{&quot;search_list_size&quot;:100}&#39;</span><span class="p">));</span>
+
+<span class="c1">-- Only matching rows may enter the output. Other graph nodes can still provide</span>
+<span class="c1">-- navigation bridges; this is not filtering an already-selected global top-k.</span>
+<span class="k">SELECT</span><span class="w"> </span><span class="n">rowid</span><span class="p">,</span><span class="w"> </span><span class="n">distance</span>
+<span class="k">FROM</span><span class="w"> </span><span class="n">embeddings</span>
+<span class="k">WHERE</span><span class="w"> </span><span class="n">knn_search</span><span class="p">(</span><span class="n">embedding</span><span class="p">,</span><span class="w"> </span><span class="n">knn_param</span><span class="p">(</span><span class="o">?</span><span class="p">,</span><span class="w"> </span><span class="mi">10</span><span class="p">))</span>
+<span class="w">  </span><span class="k">AND</span><span class="w"> </span><span class="n">rowid</span><span class="w"> </span><span class="k">IN</span><span class="w"> </span><span class="p">(</span><span class="mi">123</span><span class="p">,</span><span class="w"> </span><span class="mi">456</span><span class="p">,</span><span class="w"> </span><span class="mi">789</span><span class="p">);</span>
+</pre></div>
+</div>
+<p>The two-argument <code class="docutils literal notranslate"><span class="pre">knn_param(vector,</span> <span class="pre">k)</span></code> form works with either backend. A numeric
+third argument remains <strong>HNSW <code class="docutils literal notranslate"><span class="pre">ef</span></code></strong> and is rejected by DiskANN. DiskANN accepts a
+JSON object containing only a positive integer <code class="docutils literal notranslate"><span class="pre">search_list_size</span></code>.</p>
+<p>Like existing vectorlite tables, queries require a KNN or rowid equality/IN
+constraint. Arbitrary SQL predicates are not automatically pushed into graph
+search. Request <code class="docutils literal notranslate"><span class="pre">ORDER</span> <span class="pre">BY</span> <span class="pre">distance,</span> <span class="pre">rowid</span></code> when SQL-level ordering is required.</p>
+<p>On supported data, every KNN path restricts results to the published generation
+<strong>and</strong> to versions that are still current: pending, superseded and deleted
+versions are rejected before the top-k is truncated. This includes small rowid filters, large-k
+requests and underfilled filtered searches that take the exact streaming
+fallback, so approximate and exact paths agree on eligibility. Navigation may
+read retired immutable vectors as bridges, but they cannot appear as results. An
+empty published population returns an empty result even when rows are pending.</p>
+<p>Format 6 changes how the graph route proves liveness and where a scored vector
+comes from. It reads the published node row (identity, state, adjacency), decides
+eligibility from the per-generation retired table instead of joining <code class="docutils literal notranslate"><span class="pre">entries</span></code> and
+<code class="docutils literal notranslate"><span class="pre">current</span></code> for every neighbour and every scored candidate, and reads a scored
+candidate’s canonical vector from <code class="docutils literal notranslate"><span class="pre">entries</span></code> by the entry id its own node row
+carries.</p>
+<p>When the generation stores navigation codes (<code class="docutils literal notranslate"><span class="pre">quantization=auto|sq8|sq4|pq</span></code>),
+traversal scores the cheap quantized code and keeps only a bounded top-<code class="docutils literal notranslate"><span class="pre">R</span></code> set of
+candidate local ids - <code class="docutils literal notranslate"><span class="pre">R</span> <span class="pre">=</span> <span class="pre">(2*k).max(20)</span></code> for SQ8, <code class="docutils literal notranslate"><span class="pre">(3*k).max(24)</span></code> for SQ4,
+<code class="docutils literal notranslate"><span class="pre">(4*k).max(L)</span></code> for PQ, always capped at the eligible count. Exact FP32 <strong>rerank</strong>
+then re-reads those at most <code class="docutils literal notranslate"><span class="pre">R</span></code> canonical <code class="docutils literal notranslate"><span class="pre">entries</span></code> vectors with the same Highway
+kernel the exact routes use, and validates the full canonical rules (node
+identity, canonical interval, retirement-set agreement and <code class="docutils literal notranslate"><span class="pre">current</span></code> membership)
+on every reranked candidate before truncating to <code class="docutils literal notranslate"><span class="pre">k</span></code>; the accepted rows are
+projected and validated again. Returned distances are therefore canonical FP32 with zero ULP
+mismatch: a navigation code can never fabricate a rowid, return a retired row or
+emit an approximate or NaN distance. <code class="docutils literal notranslate"><span class="pre">quantization=none</span></code> - and every
+numeric-envelope fallback - skips codes entirely and scores canonical FP32 vectors
+on the traversal route through a two-table node/entries read.</p>
+<p>On supported data this is strictly equivalent to the join rule - same rowids,
+order and distance bits, on every route and at every budget. The exact routes keep
+the indexed <code class="docutils literal notranslate"><span class="pre">current</span></code> join and read the canonical <code class="docutils literal notranslate"><span class="pre">entries</span></code> payload through it;
+the fallback route used when the retired set cannot be admitted still joins both
+tables and keeps HEAD’s <code class="docutils literal notranslate"><span class="pre">current</span></code>-based classification. Navigation codes are a
+hint on every route, never payload. Without a cross-query cache - a fresh
+connection, a <code class="docutils literal notranslate"><span class="pre">cache_bytes</span></code> budget with no post-reader surplus, a declined
+quantizer slice, or a disabled cache - a query bulk-loads codes when they are
+small, memoizes touched slabs on demand for large generations, degrades to
+uncached streaming, or traverses exact canonical FP32 when the workspace cannot
+fit the code slice. With the
+<a class="reference internal" href="#cross-query-navigation-cache"><span class="xref myst">bounded cross-query navigation cache</span></a> described
+next, the touched slabs, 4-byte adjacency lists, parsed quantizer parameters and
+frozen root codes of one published generation are reused from owned Rust buffers,
+while every authoritative read still comes from SQLite. The unsupported
+states in which a direct shadow edit can make those routes disagree are enumerated
+in
+<a class="reference internal" href="#payload-authority-and-unsupported-shadow-edits"><span class="xref myst">Payload authority and unsupported shadow edits</span></a>.</p>
+<p>Projected vector bytes are materialized from the canonical <code class="docutils literal notranslate"><span class="pre">entries</span></code> payload (the
+frozen start point from its node row) together with their distances, so a later
+same-connection update cannot mix an old distance with a changed vector. A query also verifies two stamps before it returns rows -
+SQLite’s total-change counter and a shadow-schema <code class="docutils literal notranslate"><span class="pre">(count,</span> <span class="pre">sum(rootpage))</span></code> stamp
+over the ten shadow names - so a same-connection DML write, or a shadow-table
+rename/drop/CTAS-recreation, committed while the query runs fails closed with
+<code class="docutils literal notranslate"><span class="pre">SQLITE_BUSY</span></code> instead of returning a time-mixed answer. Both stamps are read by
+one prepared statement that is reused across capture and verification, and that
+statement binds all ten shadow names once. The guarantee covers
+changes observed after both stamps are captured; a write that lands before the
+captures complete is absorbed into the operation’s snapshot (an enumerated
+unsupported-state behaviour). Cursors retain a SQLite snapshot anchor; close them
+promptly to release WAL snapshots. Other connections follow ordinary SQLite
+isolation and <code class="docutils literal notranslate"><span class="pre">SQLITE_BUSY_SNAPSHOT</span></code> rules.</p>
+<section id="cross-query-navigation-cache">
+<h3>Cross-query navigation cache<a class="headerlink" href="#cross-query-navigation-cache" title="Link to this heading"></a></h3>
+<p>Phase 3 adds a <strong>bounded, connection-local, non-authoritative</strong> navigation cache
+that lives between <code class="docutils literal notranslate"><span class="pre">knn_search</span></code> calls, in owned Rust buffers on the connection’s
+<code class="docutils literal notranslate"><span class="pre">DiskAnnTable</span></code>. It keeps Format 6’s on-disk layout, descriptor and query
+semantics exactly: no format bump, no new SQL or DDL option, no new PRAGMA for the
+application, and no background thread.
+It retains <strong>zero</strong> SQLite handles across queries - no <code class="docutils literal notranslate"><span class="pre">Statement</span></code>, no
+incremental BLOB handle, no <code class="docutils literal notranslate"><span class="pre">Connection</span></code> - so every handle a query opens is
+finalized or closed before that query returns, and a cache never shares state
+between connections.</p>
+<p>What a connection keeps, lazily, for the one published generation its queries
+actually read:</p>
+<ul class="simple">
+<li><p>the immutable 64-byte <code class="docutils literal notranslate"><span class="pre">CodeHeader</span></code> of that generation;</p></li>
+<li><p>that generation’s parsed quantizer parameters plus the frozen root’s
+pre-encoded codes (<code class="docutils literal notranslate"><span class="pre">CachedQuantParams</span></code>), so a warm query builds its per-query
+scorer in RAM instead of re-reading and re-encoding the root;</p></li>
+<li><p>the packed code slab of each node whose navigation code the traversal scored
+(<code class="docutils literal notranslate"><span class="pre">SlabCache</span></code>);</p></li>
+<li><p>the 4-byte adjacency list of each node the traversal expanded, including the
+frozen root’s (<code class="docutils literal notranslate"><span class="pre">AdjCache</span></code>).</p></li>
+</ul>
+<p>What stays live, canonical and read fresh from SQLite on <strong>every</strong> query,
+including a fully warm one:</p>
+<ul class="simple">
+<li><p>the <code class="docutils literal notranslate"><span class="pre">read_metadata</span></code> snapshot anchor the operation pins, and the generation the
+anchor names;</p></li>
+<li><p>the <code class="docutils literal notranslate"><span class="pre">MutationGuard</span></code> stamps - SQLite’s <code class="docutils literal notranslate"><span class="pre">sqlite3_total_changes64</span></code> and the
+ten-table shadow <code class="docutils literal notranslate"><span class="pre">(count,</span> <span class="pre">sum(rootpage))</span></code> stamp - captured before and verified
+after the traversal;</p></li>
+<li><p>the retired count, the retired set and its published-node join validation;</p></li>
+<li><p>the exact canonical FP32 authority for every returned row: the top-<code class="docutils literal notranslate"><span class="pre">R</span></code>
+<code class="docutils literal notranslate"><span class="pre">RerankPoint</span></code> read (or the <code class="docutils literal notranslate"><span class="pre">NodeScore</span></code> read on <code class="docutils literal notranslate"><span class="pre">quantization=none</span></code>), the
+<code class="docutils literal notranslate"><span class="pre">entries</span></code> creation/retirement interval, agreement with <code class="docutils literal notranslate"><span class="pre">generation_retired</span></code>,
+the <code class="docutils literal notranslate"><span class="pre">current</span></code> mapping, and the <code class="docutils literal notranslate"><span class="pre">ExactPoint</span></code> projection.</p></li>
+</ul>
+<p>A cached slab or adjacency list is therefore a navigation hint: it can change
+which nodes the traversal reaches and scores, never a returned rowid, a liveness
+decision or a distance bit. Repeating a query warm and running the same query with
+the cache off return identical rows, identical order and 0-ULP identical FP32
+distance bits.</p>
+<p><strong>Budget.</strong> The cache never takes budget from what a query already admitted. Its
+ceiling is the post-reader surplus that remains after the owner reservation, the
+admitted prepared readers, the retired set, the carry, the exact-FP32 core floor,
+and - on a quantized generation - the per-query scorer scratch (its lookup table,
+the top-<code class="docutils literal notranslate"><span class="pre">R</span></code> rerank buffer, and at most one lazily opened miss reader). Sizing the
+graph’s core allowance at that floor keeps</p>
+<div class="highlight-text notranslate"><div class="highlight"><pre><span></span>owner + readers + core floor + per-query scratch + cached navigation bytes
+    &lt;= cache_bytes
+</pre></div>
+</div>
+<p>true at every point of lazy growth. <code class="docutils literal notranslate"><span class="pre">nav_cap</span></code> is therefore disjoint from the
+owner reservation, the retained readers, the core floor and the per-query
+<code class="docutils literal notranslate"><span class="pre">query_fixed</span></code> scratch: the cache cannot crowd out any of them. A miss is admitted
+only while <code class="docutils literal notranslate"><span class="pre">retained_bytes()</span> <span class="pre">+</span> <span class="pre">entry</span> <span class="pre">&lt;=</span> <span class="pre">nav_cap</span></code>; once the cache is full, later
+misses are served from the operation-local buffer and are simply not retained, so
+a full cache never fails a query. Before reuse a query calls <code class="docutils literal notranslate"><span class="pre">shrink_to(nav_cap)</span></code>,
+which drops most-recently-added leaf entries first - preserving the early
+medoid-adjacent upper-graph hubs every traversal starts from - and drops the whole
+entry when even its base no longer fits. The trim is deterministic and
+non-panicking: adjacency lists go before code slabs, always most-recently-added
+first, and surviving containers are rebuilt with fallible reservations rather than
+<code class="docutils literal notranslate"><span class="pre">shrink_to_fit</span></code>, so a rebuild that cannot allocate drops the entry instead of
+aborting the query or overspending the budget. A cache warmed by a small-<code class="docutils literal notranslate"><span class="pre">L</span></code> or
+unfiltered query therefore never makes a later larger-<code class="docutils literal notranslate"><span class="pre">L</span></code> or <code class="docutils literal notranslate"><span class="pre">IN</span></code>-filtered query
+exceed the budget it would have had uncached, and never fails one with
+<code class="docutils literal notranslate"><span class="pre">SQLITE_TOOBIG</span></code>.</p>
+<p><strong>Invalidation.</strong> An entry is reused only while its key and stamps still match.
+It is dropped or bypassed as soon as any of these is observed:</p>
+<ol class="arabic simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">instance_id</span></code>, the published generation id, <code class="docutils literal notranslate"><span class="pre">source_revision</span></code>, <code class="docutils literal notranslate"><span class="pre">source_hash</span></code>,
+<code class="docutils literal notranslate"><span class="pre">config_hash</span></code>, <code class="docutils literal notranslate"><span class="pre">total_count</span></code> or <code class="docutils literal notranslate"><span class="pre">root_local_id</span></code> changes;</p></li>
+<li><p>the connection is inside an uncommitted write transaction -
+<code class="docutils literal notranslate"><span class="pre">sqlite3_txn_state(db,</span> <span class="pre">NULL)</span></code> reporting <code class="docutils literal notranslate"><span class="pre">SQLITE_TXN_WRITE</span></code> (or an unavailable
+state): the operation bypasses and evicts the cache and never commits one, so
+<code class="docutils literal notranslate"><span class="pre">BEGIN</span></code>/<code class="docutils literal notranslate"><span class="pre">SAVEPOINT</span></code> followed by a write, a <code class="docutils literal notranslate"><span class="pre">knn_search</span></code> and
+<code class="docutils literal notranslate"><span class="pre">ROLLBACK</span></code>/<code class="docutils literal notranslate"><span class="pre">ROLLBACK</span> <span class="pre">TO</span></code> cannot leave rolled-back navigation state for a
+later query;</p></li>
+<li><p>this connection commits any SQL DML (<code class="docutils literal notranslate"><span class="pre">sqlite3_total_changes64</span></code> moved),
+including a direct shadow <code class="docutils literal notranslate"><span class="pre">UPDATE</span></code>/<code class="docutils literal notranslate"><span class="pre">DELETE</span></code>;</p></li>
+<li><p>this connection runs DDL, <code class="docutils literal notranslate"><span class="pre">VACUUM</span></code>, or a rootpage-reusing <code class="docutils literal notranslate"><span class="pre">DROP</span></code> + <code class="docutils literal notranslate"><span class="pre">CREATE</span></code>
+(<code class="docutils literal notranslate"><span class="pre">PRAGMA</span> <span class="pre">&lt;schema&gt;.schema_version</span></code> and the shadow stamp move);</p></li>
+<li><p>another connection commits a write, including a cross-connection
+<code class="docutils literal notranslate"><span class="pre">sqlite3_blob_write</span></code> or a <code class="docutils literal notranslate"><span class="pre">publish</span></code> (<code class="docutils literal notranslate"><span class="pre">PRAGMA</span> <span class="pre">&lt;schema&gt;.data_version</span></code> moves);</p></li>
+<li><p>a host authorizer denies <code class="docutils literal notranslate"><span class="pre">PRAGMA</span> <span class="pre">&lt;schema&gt;.data_version</span></code> or
+<code class="docutils literal notranslate"><span class="pre">PRAGMA</span> <span class="pre">&lt;schema&gt;.schema_version</span></code> with <code class="docutils literal notranslate"><span class="pre">SQLITE_AUTH</span></code>: the query degrades
+cleanly to the uncached Format 6 path instead of failing;</p></li>
+<li><p>the table’s own write, maintenance or lifecycle hooks run - <code class="docutils literal notranslate"><span class="pre">arm_writer</span></code>,
+<code class="docutils literal notranslate"><span class="pre">suppress_writer_retention</span></code>, <code class="docutils literal notranslate"><span class="pre">select_rowids</span></code>, <code class="docutils literal notranslate"><span class="pre">destroy</span></code>, <code class="docutils literal notranslate"><span class="pre">rename</span></code> and
+<code class="docutils literal notranslate"><span class="pre">Drop</span></code> - each evicts before it changes or releases anything, and so do the
+query routes that never probe an entry: <code class="docutils literal notranslate"><span class="pre">exact_route</span></code> (<code class="docutils literal notranslate"><span class="pre">rowid</span> <span class="pre">=</span> <span class="pre">?</span></code>, a small
+<code class="docutils literal notranslate"><span class="pre">IN</span></code> set, or a count covering the whole eligible set), <code class="docutils literal notranslate"><span class="pre">graph.fallback</span></code> (the
+three-table route a retired set the reader allowance cannot admit takes), an
+empty result (a query whose <code class="docutils literal notranslate"><span class="pre">k</span></code> admits no row), a table with no published
+generation, and an armed Debug <code class="docutils literal notranslate"><span class="pre">force_nav_cache_off()</span></code> hook - each drops a
+retained entry before it runs, so “off” means off for every route;</p></li>
+<li><p>the query fails for any reason, or the mutation guard’s verification fails
+with <code class="docutils literal notranslate"><span class="pre">SQLITE_BUSY</span></code>: the cache is stored back on the table only after that
+verification succeeds, so a failed or time-mixed operation never commits it.</p></li>
+</ol>
+<p>The two cache-key probes in items 4 and 5 run only on the non-fallback graph
+route, only after admission, and only when the post-reader surplus is positive, so
+a tight budget still prepares exactly what it prepared before; see
+<a class="reference internal" href="#query-accounting-debug-builds"><span class="xref myst">query accounting</span></a> for how they are counted. The
+window that remains - a page overwrite that moves none of those stamps - is
+enumerated in
+<a class="reference internal" href="#payload-authority-and-unsupported-shadow-edits"><span class="xref myst">Payload authority and unsupported shadow edits</span></a>.</p>
+</section>
+</section>
+<section id="payload-authority-and-unsupported-shadow-edits">
+<h2>Payload authority and unsupported shadow edits<a class="headerlink" href="#payload-authority-and-unsupported-shadow-edits" title="Link to this heading"></a></h2>
+<p>Format 6 splits payload authority by field, independently of the route:</p>
+<ul class="simple">
+<li><p><strong>Query-time payload authority:</strong> the published node row is authoritative for
+<code class="docutils literal notranslate"><span class="pre">public_rowid</span></code>, <code class="docutils literal notranslate"><span class="pre">state</span></code> and adjacency on every route (including the
+three-table fallback and the exact routes’ identity checks), while <strong>live
+vectors are authoritative in canonical <code class="docutils literal notranslate"><span class="pre">entries</span></code></strong> and are read by the entry id
+the node row carries on every route. Only the frozen start point keeps its
+vector inline and reads it from its node row. On <code class="docutils literal notranslate"><span class="pre">quantization=none</span></code> the
+traversal route scores a live candidate with one canonical <code class="docutils literal notranslate"><span class="pre">entries</span></code> point
+read; the exact and projection routes read canonical <code class="docutils literal notranslate"><span class="pre">e.vector</span></code> through their
+indexed join; the fallback projects <code class="docutils literal notranslate"><span class="pre">e.vector</span></code> for live rows and <code class="docutils literal notranslate"><span class="pre">n.vector</span></code> for
+the frozen start point. Authority is therefore route-independent.</p></li>
+<li><p><strong>Quantization codes are navigation hints, never payload authority.</strong> No returned
+distance, rowid or liveness decision is derived from a code byte. On a quantized
+generation (<code class="docutils literal notranslate"><span class="pre">auto|sq8|sq4|pq</span></code>) canonical <code class="docutils literal notranslate"><span class="pre">entries</span></code>, its creation/retirement
+interval and <code class="docutils literal notranslate"><span class="pre">generation_retired</span></code> agreement - plus the <code class="docutils literal notranslate"><span class="pre">current</span></code> mapping
+(<code class="docutils literal notranslate"><span class="pre">c.entry_id</span> <span class="pre">==</span> <span class="pre">n.entry_id</span></code>) - are validated on <strong>every top-<code class="docutils literal notranslate"><span class="pre">R</span></code> reranked
+candidate before truncation to <code class="docutils literal notranslate"><span class="pre">k</span></code></strong> and again on all <code class="docutils literal notranslate"><span class="pre">k</span></code> projected rows. A
+quantized query can therefore never return a retired row, fabricate a rowid, or
+emit an approximate or NaN distance.</p></li>
+<li><p><strong>Canonical <code class="docutils literal notranslate"><span class="pre">entries</span></code> and <code class="docutils literal notranslate"><span class="pre">current</span></code> are authoritative for ingest, build,
+snapshot/import validation and publication</strong>, exactly as before. The frozen start
+point follows the same rule Format 4 already used for its frozen vector.</p></li>
+</ul>
+<p>A practical consequence is that query-time corruption detection covers both halves
+of the split: damaged published node <code class="docutils literal notranslate"><span class="pre">public_rowid</span></code>/<code class="docutils literal notranslate"><span class="pre">state</span></code>/adjacency payloads
+and every canonical vector read a query actually uses fail closed inside the query
+(every read keeps its type, length, role and interval guards), while canonical-row
+damage the query never reads is caught by the next snapshot/build/import
+validation - only for the versions that validation actually reads. On a quantized
+generation the canonical half narrows to the reranked top-<code class="docutils literal notranslate"><span class="pre">R</span></code> set and the returned
+<code class="docutils literal notranslate"><span class="pre">k</span></code> rows: a node that is only scored from its navigation code is never canonical
+authority, so damage there is recall-only and is covered by
+<code class="docutils literal notranslate"><span class="pre">quantization=none</span></code>, by the exact routes, and by the next build or validate.
+Snapshot capture and import validation materialize a bounded, ordered window of
+versions and stop when the expected population is reached, so a trailing retired
+version can be skipped; canonical edits that satisfy those identity/window checks
+are not errors, they change what a later build captures.</p>
+<p><strong>Supported states are strictly equivalent within one declaration.</strong> For every
+state reachable through the supported SQL surface - INSERT/UPDATE/DELETE
+(including statement and savepoint rollback), the native batch INSERT, and the
+control/build/publication calls - and for a connection with no write during the
+operation, every KNN query returns the same rowids, in the same order, with the
+same distance bits on every route and at every budget, including tight budgets
+that force the three-table fallback or decline the quantizer slice.
+<code class="docutils literal notranslate"><span class="pre">quantization=none</span></code> additionally matches Format 5’s results byte for byte, while a
+quantized declaration returns canonical FP32 distances for the rows it selects
+(never a retired or fabricated row) with recall tracked within the measured
+bounds. <code class="docutils literal notranslate"><span class="pre">max_visits</span></code> outcomes are unchanged because owner visits for the same
+traversal are accounted the same way.</p>
+<p>Everything below is reachable <strong>only</strong> by direct shadow-table writes,
+shadow-table DDL, or reentrant host callbacks. None of it is reachable through
+the supported API. The previous backend observed several of these through its
+per-read <code class="docutils literal notranslate"><span class="pre">entries</span></code>/<code class="docutils literal notranslate"><span class="pre">current</span></code> joins (typically by erroring or excluding a row);
+the rows below state what Format 6 does instead and where, if anywhere, the state
+is caught. Phase 3’s <a class="reference internal" href="#cross-query-navigation-cache"><span class="xref myst">navigation cache</span></a> stores
+copies of navigation bytes and adds no authority of its own: it can only extend
+the window in which a hint that was already read is reused, and the last two rows
+enumerate where that window is not closed.</p>
+<table class="docutils align-default">
+<thead>
+<tr class="row-odd"><th class="head"><p>Unsupported state</p></th>
+<th class="head"><p>Format 6 behaviour</p></th>
+<th class="head"><p>Limit / where caught</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">entries.vector</span></code> damaged after publication (shadow UPDATE or <code class="docutils literal notranslate"><span class="pre">sqlite3_blob_write</span></code>)</p></td>
+<td><p>on a quantized generation every candidate that reaches top-<code class="docutils literal notranslate"><span class="pre">R</span></code> is reranked from its canonical <code class="docutils literal notranslate"><span class="pre">entries</span></code> vector under the usual type/length/identity/interval guards, so damage on a reranked or returned row fails closed with <code class="docutils literal notranslate"><span class="pre">SQLITE_CORRUPT</span></code>; a node that is only scored from its navigation code is never read canonically. <code class="docutils literal notranslate"><span class="pre">quantization=none</span></code>, the exact and fallback routes, and the accepted-row projection read canonical <code class="docutils literal notranslate"><span class="pre">e.vector</span></code> as before</p></td>
+<td><p>entries a query never reranks or projects are caught by the next snapshot/build/import validation, for the versions it reads; a same-length finite-byte rewrite is not detectable by type/length guards (the B1-accepted class) and is recall-only on quantized navigation</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">entries.retired_revision</span></code> edited, with or without deleting or restoring the matching <code class="docutils literal notranslate"><span class="pre">current</span></code> row</p></td>
+<td><p><strong>retire-direction</strong> (an unbooked retirement revision on a live entry, or a booked entry whose revision is cleared): a reranked candidate fails closed with <code class="docutils literal notranslate"><span class="pre">SQLITE_CORRUPT</span></code> - interval bounds first (creation inside the snapshot, retirement after creation and no later than the anchored metadata revision), then exact agreement between the entries revision and the retire-maintained set, where a present revision outside the set and a set member with a NULL revision are both corruption. <code class="docutils literal notranslate"><span class="pre">quantization=none</span></code> keeps the Format-5 traversal rules; the exact routes keep HEAD’s <code class="docutils literal notranslate"><span class="pre">retired_revision</span> <span class="pre">IS</span> <span class="pre">NULL</span></code> interval rule; the fallback keeps its classify asymmetry; a correctly booked non-current bridge stays navigable and is never returned because rerank keeps only live rows. <strong>Un-retire variant with a restored <code class="docutils literal notranslate"><span class="pre">current</span></code> row:</strong> a reranked candidate still fails closed, while the fallback and the exact point/small-<code class="docutils literal notranslate"><span class="pre">IN</span></code> shapes serve the stale row as HEAD’s join would and the unfiltered exact shape fails its population/<code class="docutils literal notranslate"><span class="pre">eligible_count</span></code> guard exactly as HEAD does</p></td>
+<td><p><strong>fail-closed on every reranked and returned row and on <code class="docutils literal notranslate"><span class="pre">quantization=none</span></code>; unobserved for a navigation-only node that never enters top-<code class="docutils literal notranslate"><span class="pre">R</span></code></strong>, route-divergent where HEAD is permissive, and never a wrong row for a quantized result; pinned per variant</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">current</span></code> row deleted or repointed without retiring the version</p></td>
+<td><p>on a quantized generation all top-<code class="docutils literal notranslate"><span class="pre">R</span></code> reranked candidates validate <code class="docutils literal notranslate"><span class="pre">c.entry_id</span> <span class="pre">==</span> <span class="pre">n.entry_id</span></code> <strong>before truncation to <code class="docutils literal notranslate"><span class="pre">k</span></code></strong>, so a deleted or repointed <code class="docutils literal notranslate"><span class="pre">current</span></code> row fails closed with <code class="docutils literal notranslate"><span class="pre">SQLITE_CORRUPT</span></code> even when the affected candidate is a runner-up that would not be returned; the <code class="docutils literal notranslate"><span class="pre">k</span></code> projected rows are validated again. <code class="docutils literal notranslate"><span class="pre">quantization=none</span></code> keeps Format-5’s projection-time detection; exact point/<code class="docutils literal notranslate"><span class="pre">IN</span></code> probes observe the edit and exclude the row; an unfiltered exact scan fails closed on its population/identity checks; the three-table fallback observes the edit</p></td>
+<td><p>documented divergence: the traversal route no longer joins <code class="docutils literal notranslate"><span class="pre">current</span></code> per neighbour, which is exactly the join this format removes; quantized generations additionally observe it on the whole top-<code class="docutils literal notranslate"><span class="pre">R</span></code> set</p></td>
+</tr>
+<tr class="row-odd"><td><p>Count-changing tamper with <code class="docutils literal notranslate"><span class="pre">generation_retired</span></code> or the generation counters</p></td>
+<td><p>graph-route queries fail closed with <code class="docutils literal notranslate"><span class="pre">SQLITE_CORRUPT</span></code> at the operation-start count invariant. <code class="docutils literal notranslate"><span class="pre">load_retired</span></code> additionally joins <code class="docutils literal notranslate"><span class="pre">generation_retired</span></code> to the published node on <code class="docutils literal notranslate"><span class="pre">(generation_id,</span> <span class="pre">entry_id)</span></code> and fails closed on a swapped <code class="docutils literal notranslate"><span class="pre">native_local_id</span></code>, a missing node, a non-<code class="docutils literal notranslate"><span class="pre">state=0</span></code> node or an out-of-range id (this join costs nothing when <code class="docutils literal notranslate"><span class="pre">retired_count</span> <span class="pre">==</span> <span class="pre">0</span></code>); exact routes keep their <code class="docutils literal notranslate"><span class="pre">current</span></code>/population behaviour</p></td>
+<td><p>a <strong>count-preserving</strong> substitution of one retired id for another passes the count, but the substituted node’s rerank validates its own set membership, so it is never returned; navigation-only misclassification of a bridge is recall-only</p></td>
+</tr>
+<tr class="row-even"><td><p>Published node row deleted, then traversed</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">SQLITE_CORRUPT</span></code> on the actual adjacency/state/identity read (the start point’s vector for the frozen root); on a quantized generation a deleted row that reaches top-<code class="docutils literal notranslate"><span class="pre">R</span></code> also fails the rerank node read</p></td>
+<td><p>a deleted edge target the traversal never visits or scores can go unobserved; import validated every adjacency id. A live row’s vector column is not query authority on the traversal route; the fallback’s role check still requires it to be NULL</p></td>
+</tr>
+<tr class="row-odd"><td><p>Reentrant same-connection write, or shadow-object-relocating DDL (rename, drop, CTAS recreation) during an operation</p></td>
+<td><p>fails closed with <code class="docutils literal notranslate"><span class="pre">SQLITE_BUSY</span></code> and no rows, from the two stamps: SQLite’s total-change counter and a shadow-schema <code class="docutils literal notranslate"><span class="pre">(count,</span> <span class="pre">sum(rootpage))</span></code> stamp over the ten shadow names</p></td>
+<td><p>the guarantee covers changes observed after both stamps are captured; a write that lands before the captures complete is absorbed (next row)</p></td>
+</tr>
+<tr class="row-even"><td><p>Write landing between the metadata anchor opening and the completed stamp captures</p></td>
+<td><p>absorbed into the operation’s snapshot: the query runs on a self-consistent post-write state instead of <code class="docutils literal notranslate"><span class="pre">SQLITE_BUSY</span></code>. The pinned fixture’s outcome is the traversal route accepting a row whose accepted-row projection then fails closed</p></td>
+<td><p>other collateral outcomes, including ordinary SQL errors, remain possible in this window</p></td>
+</tr>
+<tr class="row-odd"><td><p>Root-preserving shadow-definition change (column rename, <code class="docutils literal notranslate"><span class="pre">ADD</span> <span class="pre">COLUMN</span> <span class="pre">...</span> <span class="pre">GENERATED</span> <span class="pre">...</span> <span class="pre">VIRTUAL</span></code> substitution)</p></td>
+<td><p>the stamps do not move; routes that read the altered column serve the substituted values, while a substitution on the no-longer-query-read live vector column changes no served row - so there is <strong>no</strong> wrong-rows guarantee for this class. In Format 6 both <code class="docutils literal notranslate"><span class="pre">NodeScore</span></code> (two-table) and <code class="docutils literal notranslate"><span class="pre">RerankPoint</span></code> (three-table) cross-check <code class="docutils literal notranslate"><span class="pre">e.public_rowid</span> <span class="pre">==</span> <span class="pre">n.public_rowid</span></code>, so a generated substitution on <code class="docutils literal notranslate"><span class="pre">graph_nodes.public_rowid</span></code> fails closed with <code class="docutils literal notranslate"><span class="pre">SQLITE_CORRUPT</span></code> during scoring/rerank even when the query is unprojected, not only at the accepted-row projection</p></td>
+<td><p>enumerated undetected divergence for every other substituted column; a fresh statement after the change fails closed through the schema validation</p></td>
+</tr>
+<tr class="row-even"><td><p>Permutation of shadow-table names that preserves the aggregate <code class="docutils literal notranslate"><span class="pre">rootpage</span></code> sum (for example an <code class="docutils literal notranslate"><span class="pre">entries</span></code>&lt;-&gt;<code class="docutils literal notranslate"><span class="pre">current</span></code> swap)</p></td>
+<td><p>for the pinned <code class="docutils literal notranslate"><span class="pre">entries</span></code>&lt;-&gt;<code class="docutils literal notranslate"><span class="pre">current</span></code> swap the swapped <code class="docutils literal notranslate"><span class="pre">entries</span></code> name has no <code class="docutils literal notranslate"><span class="pre">vector</span></code>/<code class="docutils literal notranslate"><span class="pre">created_revision</span></code> column, so the vector-bearing exact-point, small-<code class="docutils literal notranslate"><span class="pre">IN</span></code>, unfiltered-exact and three-table fallback plans all fail closed at the collateral reprepare with an ordinary <code class="docutils literal notranslate"><span class="pre">no</span> <span class="pre">such</span> <span class="pre">column</span></code> SQL error and serve no rows (the pre-lean stale-row outcome required the inline-vector payload); a permutation that preserves every column a route reads can still compile and is not detected</p></td>
+<td><p>enumerated undetected divergence; deterministic probes pin every documented outcome per route</p></td>
+</tr>
+<tr class="row-odd"><td><p>Published adjacency or node payload rewritten in place with the same length (shadow UPDATE or <code class="docutils literal notranslate"><span class="pre">sqlite3_blob_write</span></code>)</p></td>
+<td><p>the expansion decoder validates <code class="docutils literal notranslate"><span class="pre">length</span> <span class="pre">%</span> <span class="pre">4</span> <span class="pre">==</span> <span class="pre">0</span></code>, at most <code class="docutils literal notranslate"><span class="pre">physical_degree</span></code> entries, every id <code class="docutils literal notranslate"><span class="pre">&lt;=</span> <span class="pre">root</span></code>, no self edge and no duplicate, and fails closed with <code class="docutils literal notranslate"><span class="pre">SQLITE_CORRUPT</span></code> otherwise. A rewrite that stays structurally valid changes which nodes the traversal visits - recall-only, exactly like a graph edit - while identity, state and <code class="docutils literal notranslate"><span class="pre">public_rowid</span></code> are re-read per node, so a relabelled node still fails the identity/role checks and cannot fabricate a returned rowid</p></td>
+<td><p>structurally valid same-length adjacency rewrites are not detectable and are this row’s B1 class; the node row is an ordinary rowid table in Format 6, so a host <code class="docutils literal notranslate"><span class="pre">sqlite3_blob_write</span></code> can open its payload (Format 5’s <code class="docutils literal notranslate"><span class="pre">WITHOUT</span> <span class="pre">ROWID</span></code> node table could not)</p></td>
+</tr>
+<tr class="row-even"><td><p>Reentrant <code class="docutils literal notranslate"><span class="pre">sqlite3_blob_write</span></code> or second-connection UPDATE on a scored canonical vector mid-operation</p></td>
+<td><p>the in-flight statement keeps its SQLite snapshot (pre-mutation bytes); a fresh statement reads the rewritten bytes, and a same-length finite rewrite passes the type/length guards, so no query-time detection is promised for the second-connection case (the B1-accepted same-length-rewrite class). A same-connection write fails closed with <code class="docutils literal notranslate"><span class="pre">SQLITE_BUSY</span></code> through the change counter</p></td>
+<td><p>pinned per class. On a quantized generation the rewrite is observed by the top-<code class="docutils literal notranslate"><span class="pre">R</span></code> rerank, which is canonical authority for every row the query can return</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">generation_codes</span></code> header or parameter chunk edited after publication</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">SQLITE_CORRUPT</span></code> at query start: the 64-byte header is authenticated by <code class="docutils literal notranslate"><span class="pre">header_hash64</span></code> and every parameter chunk by <code class="docutils literal notranslate"><span class="pre">params_hash64</span></code>, and <code class="docutils literal notranslate"><span class="pre">header_version</span></code> must be <code class="docutils literal notranslate"><span class="pre">2</span></code> with a zero reserved <code class="docutils literal notranslate"><span class="pre">codes_hash64</span></code>; magic, version, reserved byte, geometry and population/dimension/metric mismatches all fail closed</p></td>
+<td><p>header/parameter damage is always observed by a quantized query; the generation fails closed rather than silently losing navigation codes</p></td>
+</tr>
+<tr class="row-even"><td><p>Structurally valid same-length rewrite of <strong>code-slab bytes</strong> after publication</p></td>
+<td><p><strong>recall-only, like <code class="docutils literal notranslate"><span class="pre">entries.vector</span></code></strong>: a query verifies each slab’s exact expected byte length, the SQL routes’ <code class="docutils literal notranslate"><span class="pre">typeof(payload)</span> <span class="pre">=</span> <span class="pre">'blob'</span></code>, cosine compensation finiteness, PQ <code class="docutils literal notranslate"><span class="pre">code</span> <span class="pre">&lt;</span> <span class="pre">K</span></code> bounds and the one-seek trailing-slab absence, then scores navigation codes; changed bytes change only which candidates reach top-<code class="docutils literal notranslate"><span class="pre">R</span></code>, never a distance or rowid, because every returned row is reranked from canonical FP32 with the full canonical validation described above. Wrong length, non-blob storage on the SQL routes, a missing touched slab, a non-finite cosine compensation, an out-of-range PQ code or an undeclared trailing slab still fails closed with <code class="docutils literal notranslate"><span class="pre">SQLITE_CORRUPT</span></code></p></td>
+<td><p>same-length code-byte rewrites are explicitly not detectable (v2-tagless drops the per-slab tag); on <code class="docutils literal notranslate"><span class="pre">MemoizedBlob</span></code>/<code class="docutils literal notranslate"><span class="pre">BlobStreaming</span></code>/<code class="docutils literal notranslate"><span class="pre">SqlStreaming</span></code> a missing or short <strong>untouched</strong> slab is naturally unobserved until touched, and is caught on touch, on a later <code class="docutils literal notranslate"><span class="pre">InMemory</span></code> bulk load, or by the next build/validate. <code class="docutils literal notranslate"><span class="pre">quantization=none</span></code> stores no code rows and is unaffected; a slab this connection already cached as a navigation hint is not re-read until that entry is invalidated, which the next two rows cover</p></td>
+</tr>
+<tr class="row-odd"><td><p>Optional <code class="docutils literal notranslate"><span class="pre">sqlite3_blob_*</span></code> internal read path</p></td>
+<td><p>when the host exposes it, the extension opens <code class="docutils literal notranslate"><span class="pre">generation_codes.payload</span></code> <strong>read-only</strong> (<code class="docutils literal notranslate"><span class="pre">flags</span> <span class="pre">=</span> <span class="pre">0</span></code>) and only for internal slab reads; <code class="docutils literal notranslate"><span class="pre">diskann_entries</span></code> is never opened this way, so canonical eligibility SQL is never bypassed. <code class="docutils literal notranslate"><span class="pre">sqlite3_blob_open</span></code> does not fire SQLite’s <code class="docutils literal notranslate"><span class="pre">SQLITE_READ</span></code> authorizer callback</p></td>
+<td><p>a pure optimization: a <code class="docutils literal notranslate"><span class="pre">SQLITE_OMIT_INCRBLOB</span></code> host, or a host that denies the open, routes to bounded SQL slab reads with identical rows and distance bits. A failed <code class="docutils literal notranslate"><span class="pre">reopen</span></code> invalidates and closes the handle; ordinary host errors (<code class="docutils literal notranslate"><span class="pre">SQLITE_INTERRUPT</span></code>, I/O, <code class="docutils literal notranslate"><span class="pre">SQLITE_NOMEM</span></code>, busy/locked/full/auth) propagate verbatim, and only an ambiguous <code class="docutils literal notranslate"><span class="pre">SQLITE_ABORT</span></code>/<code class="docutils literal notranslate"><span class="pre">SQLITE_ERROR</span></code> runs one bounded guarded probe to confirm a missing or malformed slab (<code class="docutils literal notranslate"><span class="pre">SQLITE_CORRUPT</span></code>). Pinned by Debug counters (<code class="docutils literal notranslate"><span class="pre">blob_opens</span> <span class="pre">==</span> <span class="pre">blob_closes</span></code>) and by forced-error and fallback queries</p></td>
+</tr>
+<tr class="row-even"><td><p>Same-connection <code class="docutils literal notranslate"><span class="pre">sqlite3_blob_write</span></code> on a navigation byte this connection already cached (<code class="docutils literal notranslate"><span class="pre">generation_codes.payload</span></code> slab or published adjacency)</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">sqlite3_blob_write</span></code> overwrites pages through the BLOB handle without changing <code class="docutils literal notranslate"><span class="pre">sqlite3_total_changes64</span></code>, <code class="docutils literal notranslate"><span class="pre">PRAGMA</span> <span class="pre">&lt;schema&gt;.data_version</span></code> or <code class="docutils literal notranslate"><span class="pre">PRAGMA</span> <span class="pre">&lt;schema&gt;.schema_version</span></code>, so a slab or adjacency list already held by the connection can keep serving the pre-edit hint until one of the invalidation triggers fires. The write must keep the same length, and a structurally valid adjacency rewrite is the recall-only class of the row above. Changed hint bytes change only which candidates reach top-<code class="docutils literal notranslate"><span class="pre">R</span></code>: every returned rowid, its liveness and its FP32 distance are re-read from canonical <code class="docutils literal notranslate"><span class="pre">entries</span></code> + <code class="docutils literal notranslate"><span class="pre">current</span></code> on the same query</p></td>
+<td><p>residual unsupported class, matching Format 6’s classification of same-length code/adjacency rewrites: no rowid, retired row or approximate distance becomes reachable, only navigation (recall) can differ. A fresh connection, or any trigger listed under <a class="reference internal" href="#cross-query-navigation-cache"><span class="xref myst">cross-query navigation cache</span></a>, drops the hint</p></td>
+</tr>
+<tr class="row-odd"><td><p>Same-connection <code class="docutils literal notranslate"><span class="pre">sqlite3_backup</span></code> into an already-open destination connection</p></td>
+<td><p>the backup writes pages through the destination pager, so it moves none of <code class="docutils literal notranslate"><span class="pre">sqlite3_total_changes64</span></code>, <code class="docutils literal notranslate"><span class="pre">PRAGMA</span> <span class="pre">&lt;schema&gt;.data_version</span></code> or <code class="docutils literal notranslate"><span class="pre">PRAGMA</span> <span class="pre">&lt;schema&gt;.schema_version</span></code> either. An already-cached slab, adjacency list, header or quantizer parameter set can serve pre-backup navigation until invalidated; a backup that changes the schema, a rootpage or the stamp-visible shadow names is caught by <code class="docutils literal notranslate"><span class="pre">schema_version</span></code> and the shadow stamp on the next query, and a query that reads a slab the overwrite truncated fails its length/type guard with <code class="docutils literal notranslate"><span class="pre">SQLITE_CORRUPT</span></code></p></td>
+<td><p>same residual recall-only class. The destination connection’s canonical rerank and projection still read whatever <code class="docutils literal notranslate"><span class="pre">entries</span></code>/<code class="docutils literal notranslate"><span class="pre">current</span></code> the query’s snapshot holds, so it returns either validated canonical rows or an error - never an unvalidated row taken from a cached hint</p></td>
+</tr>
+</tbody>
+</table>
+<p>These limitations are why the application-facing rule stays unchanged: write
+only through the virtual table. Direct shadow edits are not a supported API, and
+the table above is the complete enumeration of what can diverge when that rule is
+bypassed.</p>
+</section>
+<section id="vector-representation-and-numeric-policy">
+<h2>Vector representation and numeric policy<a class="headerlink" href="#vector-representation-and-numeric-policy" title="Link to this heading"></a></h2>
+<p>SQL inputs and outputs remain little-endian float32 BLOBs. L2 stores float32
+values unchanged and reports <strong>squared</strong> distance. Cosine normalizes both stored
+vectors and queries once, at ingest, using the existing SIMD policy and reports
+<code class="docutils literal notranslate"><span class="pre">1</span> <span class="pre">-</span> <span class="pre">dot</span></code>; reading the vector column returns the normalized representation, not
+the original unscaled input. Zero vectors retain the existing zero-normalization
+behavior. A build consumes already-normalized bytes and never renormalizes them.</p>
+<p>DiskANN rejects NaN/infinity and dimensions that do not match the declaration. To
+avoid overflow in graph distances, L2 inputs require squared norm no greater than
+<code class="docutils literal notranslate"><span class="pre">f32::MAX</span> <span class="pre">/</span> <span class="pre">4</span></code>. Cosine inputs require a finite float32-compatible norm. Nonfinite
+computed distances are errors. These DiskANN checks do not change HNSW’s numeric
+policy.</p>
+</section>
+<section id="memory-and-limits">
+<h2>Memory and limits<a class="headerlink" href="#memory-and-limits" title="Link to this heading"></a></h2>
+<p><code class="docutils literal notranslate"><span class="pre">cache_bytes</span></code> is an <strong>adapter/query workspace</strong> budget: admitted result sets,
+filter/projection accounting, and the bounded SQL-adapter buffers described
+below. It is not a process-wide RSS cap. <code class="docutils literal notranslate"><span class="pre">max_visits</span></code> bounds traversal work per
+operation across roughly shared allowances. Exceeding a limit returns an explicit
+error; nothing is silently truncated.</p>
+<p>A query admits its prepared readers from this workspace after the owner
+reservation and, on the graph route, the core scratch floor, with a 256 KiB
+aggregate reserve bound and 16 KiB reserved for transparent reprepare. The
+<code class="docutils literal notranslate"><span class="pre">MEMUSED</span></code> sample for a retained shape is taken once at admission and is
+<strong>re-measured only when SQLite reports that the statement reprepared</strong> (the
+statement’s <code class="docutils literal notranslate"><span class="pre">reprepares</span></code> counter changed), so an unreprepared reader is never
+measured twice; a re-measure that cannot produce a sample finalizes the reader and
+demotes that shape to its scalar path.</p>
+<p>There are five reader shapes: <strong>NodeExpand</strong> (published node identity plus
+adjacency, no vector), <strong>NodeIdentity</strong> (published node identity columns only - the
+smallest prefix, used for state/role checks, carry misses and decision reads), the
+two indexed exact shapes that join canonical <code class="docutils literal notranslate"><span class="pre">entries</span></code> and <code class="docutils literal notranslate"><span class="pre">current</span></code> -
+<strong>ExactUnfiltered</strong> and the <strong>ExactPoint</strong> shape shared by point probes, <code class="docutils literal notranslate"><span class="pre">IN</span></code>
+probes and the accepted-row projection - and <strong>Slot 1</strong>, whose prepared form
+depends on the declared policy. With <code class="docutils literal notranslate"><span class="pre">quantization=none</span></code> Slot 1 is a 9-column
+two-table <strong>NodeScore</strong> read (published node left-joined to canonical <code class="docutils literal notranslate"><span class="pre">entries</span></code>,
+no <code class="docutils literal notranslate"><span class="pre">current</span></code> join), so exact-FP32 traversal scores a candidate in one statement.
+With <code class="docutils literal notranslate"><span class="pre">quantization</span> <span class="pre">!=</span> <span class="pre">none</span></code> Slot 1 is a 10-column three-table <strong>RerankPoint</strong> read
+(node, canonical <code class="docutils literal notranslate"><span class="pre">entries</span></code>, <code class="docutils literal notranslate"><span class="pre">current</span></code>) used by the exact top-<code class="docutils literal notranslate"><span class="pre">R</span></code> rerank, and
+reused without the <code class="docutils literal notranslate"><span class="pre">current</span></code> requirement when a quantized generation declines its
+code slice or stores an <code class="docutils literal notranslate"><span class="pre">effective_kind</span> <span class="pre">=</span> <span class="pre">0</span></code> fallback, so the exact-FP32 path
+keeps Format 5’s projection-time semantics and never costs a second prepare. Every
+reader is retained only for the duration of one operation and finalized before it
+returns. When a shape cannot be prepared or admitted, that shape silently falls
+back to its scalar prepare/step/finalize path, so admission never changes results.</p>
+<p>The graph route admits two more operation-local shapes from the same allowance:</p>
+<ul class="simple">
+<li><p><strong>The published generation’s retired-entry set.</strong> One indexed count, then the
+sorted ids and native ids when the set is non-empty; a non-empty set is validated
+against the published graph nodes as described above. The load and its
+validation charge no owner visits. If the set cannot be admitted, the whole query
+switches to the three-table reader, which keeps <code class="docutils literal notranslate"><span class="pre">current</span></code>-based eligibility, the
+root-only inline payload and canonical <code class="docutils literal notranslate"><span class="pre">e.vector</span></code> projection, so no eligibility
+rule weakens at any budget.</p></li>
+<li><p><strong>A fixed-capacity carry of accepted-row rowids</strong>, at most the effective search
+list plus one entries, populated only by post-processing decision reads. It
+removes the top-k loop’s duplicate identity reads without changing visits or
+results. At tight budgets the allowance can decline it - declining never closes
+admission for anything else - and the final loop performs ordinary charged
+identity reads instead; correctness and visit totals are unchanged either way.</p></li>
+</ul>
+<p>The reader shapes and the retired set are cleared at operation end: no admitted
+reader, statement or BLOB handle survives the query that opened it, and no
+canonical vector payload is retained between queries. The only cross-query state is
+the <a class="reference internal" href="#cross-query-navigation-cache"><span class="xref myst">bounded navigation cache</span></a> described below,
+which holds non-authoritative code and adjacency buffers.</p>
+<p><strong>The quantizer slice is admitted separately, after the readers.</strong> The reader
+bound and policy above are unchanged; a quantized generation then uses its own
+post-reader surplus and admits, in order, the exact top-<code class="docutils literal notranslate"><span class="pre">R</span></code> rerank buffer, the
+scorer’s retained state (a scalar scorer keeps only the encoded query code and a
+few floats after its temporary quantizer is dropped; a PQ scorer keeps only its
+lookup table) and the operation’s code store:</p>
+<ul class="simple">
+<li><p><strong><code class="docutils literal notranslate"><span class="pre">InMemory</span></code></strong> - when the generation’s packed codes total at most 1.5 MB, one
+sequential scan verifies every slab’s storage type and exact length and copies
+all raw codes into one owned buffer.</p></li>
+<li><p><strong><code class="docutils literal notranslate"><span class="pre">MemoizedBlob</span></code></strong> - for larger generations, the slabs a query touches are read
+on demand through a read-only incremental BLOB handle into one preallocated buffer,
+at most once per touched slab, so untouched slabs cost no I/O and a
+non-consecutive revisit costs no second read.</p></li>
+<li><p><strong><code class="docutils literal notranslate"><span class="pre">BlobStreaming</span></code> / <code class="docutils literal notranslate"><span class="pre">SqlStreaming</span></code></strong> - when the surplus cannot hold the whole
+generation, one bounded slab scratch is reused, read either through the
+incremental BLOB handle or through one bounded SQL statement.</p></li>
+</ul>
+<p>If even that does not fit, the generation <strong>declines quantization and traverses
+exact canonical FP32</strong>, so a tight query never fails merely because its navigation
+codes did not fit. The store choice follows only from size and budget; all four
+routes produce identical rows, order and distance bits. Without the cross-query
+cache these stores are strictly operation-local: their buffers are released before
+exact rerank reads a canonical row.</p>
+<p>With the cache active the traversed slabs are served from it instead, and the four
+stores above remain the path whenever the cache is disabled, declined by a tight
+budget, or missing. The cache is the last claim on the same surplus:</p>
+<div class="highlight-text notranslate"><div class="highlight"><pre><span></span>quantized:          nav_cap = post_reader_core - core_floor - query_fixed
+                    query_fixed = scorer lookup table + top-R buffer
+                                  + one streaming miss reader
+quantization=none:  nav_cap = post_reader_core - core_floor
+</pre></div>
+</div>
+<p><code class="docutils literal notranslate"><span class="pre">post_reader_core</span></code> is what remains of the core allowance after the owner
+reservation and the admitted readers. A cold cache is admitted only when the
+scorer’s build peak and the cache’s own base footprint plus at least one packed
+code slab fit that ceiling; otherwise the generation takes the operation-local
+stores above, or exact FP32, exactly as it did before. A warm entry is shrunk to
+the current ceiling before it is reused. Because the cache lives strictly inside
+this surplus, <code class="docutils literal notranslate"><span class="pre">cache_bytes</span></code> stays the same adapter/query workspace budget it was
+in Format 6 - still not an RSS cap, and still the only knob.</p>
+<p>The build has a separate, explicit <code class="docutils literal notranslate"><span class="pre">memory_budget_bytes</span></code> covering the owned
+snapshot copy, native provider storage (including the frozen dense buffer), graph
+and construction scratch, extraction overlap and the retained candidate. It is an
+admission estimate, not an allocator-enforced RSS cap, and it does not include the
+2 MiB worker stack or the native coordinator stack, which admission accounts for
+separately. Two coexistence costs are charged before the native constructor runs:
+the guard’s owned worker stack and any other retained candidate on the connection.</p>
+<p>Practical consequences:</p>
+<ul class="simple">
+<li><p>If admission rejects the build with <code class="docutils literal notranslate"><span class="pre">SQLITE_TOOBIG</span></code>, raise
+<code class="docutils literal notranslate"><span class="pre">memory_budget_bytes</span></code> or reduce the population; the previous published
+generation and all canonical rows are untouched, and those rows stay pending.</p></li>
+<li><p>Native allocation failures and panics are <strong>not</strong> recoverable errors. This
+library is built with <code class="docutils literal notranslate"><span class="pre">panic</span> <span class="pre">=</span> <span class="pre">&quot;abort&quot;</span></code>, and the native builder uses infallible
+Rust allocations, so an out-of-memory condition can terminate the host process.
+Applications that cannot accept that should run maintenance in their own worker
+process. The database file is unaffected because the build holds no SQLite
+transaction.</p></li>
+<li><p>Cancellation is cooperative: it is checked between completed native phases and
+fenced at publication, and it does not preempt arbitrary native CPU. To stop a
+build hard, terminate the worker process.</p></li>
+</ul>
+<section id="query-accounting-debug-builds">
+<h3>Query accounting (Debug builds)<a class="headerlink" href="#query-accounting-debug-builds" title="Link to this heading"></a></h3>
+<p>Debug builds export <code class="docutils literal notranslate"><span class="pre">vectorlite_test_*</span></code> counters so the native test host can
+account for one query exactly; release artifacts export none of them. On the
+unchurned graph-route fixture (10,000 published rows, no filter, no projection)
+the host asserts the identity</p>
+<div class="highlight-default notranslate"><div class="highlight"><pre><span></span><span class="n">total</span> <span class="n">statement</span> <span class="n">executions</span> <span class="o">==</span> <span class="n">setup</span> <span class="n">reads</span> <span class="o">+</span> <span class="n">expansions</span> <span class="o">+</span> <span class="n">scored</span> <span class="n">candidates</span>
+                            <span class="o">+</span> <span class="n">decision</span> <span class="n">reads</span> <span class="o">+</span> <span class="n">rerank</span> <span class="n">reads</span> <span class="o">+</span> <span class="n">projection</span> <span class="n">reads</span>
+                            <span class="o">+</span> <span class="n">cache</span><span class="o">-</span><span class="n">key</span> <span class="n">probes</span>
+</pre></div>
+</div>
+<p>for the route under test, where</p>
+<ul class="simple">
+<li><p><strong>setup reads</strong> are the fixed non-traversal executions (metadata, generation,
+root node, retired count, root identity, root state, root decision, code header,
+trailing-slab probe, stamp capture, stamp verification; other routes and
+scalar-only admissions keep their own counts). A warm navigation-cache hit skips
+the root node read, so that route’s setup reads count 8 instead of 9;</p></li>
+<li><p><strong>cache-key probes</strong> are the two <code class="docutils literal notranslate"><span class="pre">PRAGMA</span> <span class="pre">&lt;schema&gt;.data_version</span></code> and
+<code class="docutils literal notranslate"><span class="pre">PRAGMA</span> <span class="pre">&lt;schema&gt;.schema_version</span></code> statements a cached navigation route runs once
+to decide whether it may reuse the connection’s cache. They are 0 on the uncached
+path, on the exact routes, and whenever a tight budget leaves no post-reader
+surplus, and they are not counted as setup reads;</p></li>
+<li><p><strong>expansions</strong> are adjacency reads, one per expanded node;</p></li>
+<li><p><strong>scored candidates</strong> are candidate scoring reads: a canonical <code class="docutils literal notranslate"><span class="pre">entries</span></code> point
+read per scored candidate on <code class="docutils literal notranslate"><span class="pre">quantization=none</span></code>, or a navigation-code read per
+scored candidate on a quantized generation (the root is served from its node
+row, and batch scoring charges its rowid and vector visits exactly as before);</p></li>
+<li><p><strong>decision reads</strong> are the post-processing <code class="docutils literal notranslate"><span class="pre">rowid()</span></code> resolutions, which equal
+the effective search list on that fixture;</p></li>
+<li><p><strong>rerank reads</strong> are the exact top-<code class="docutils literal notranslate"><span class="pre">R</span></code> rerank reads on a quantized generation -
+at most <code class="docutils literal notranslate"><span class="pre">R</span> <span class="pre">=</span> <span class="pre">(2*k).max(20)</span></code> for SQ8, <code class="docutils literal notranslate"><span class="pre">(3*k).max(24)</span></code> for SQ4 and
+<code class="docutils literal notranslate"><span class="pre">(4*k).max(L)</span></code> for PQ, capped at the eligible count - and zero on
+<code class="docutils literal notranslate"><span class="pre">quantization=none</span></code>, on a declined quantizer slice and on an
+<code class="docutils literal notranslate"><span class="pre">effective_kind</span> <span class="pre">=</span> <span class="pre">0</span></code> fallback;</p></li>
+<li><p><strong>projection reads</strong> are the accepted-row projections. Every public
+<code class="docutils literal notranslate"><span class="pre">knn_search(embedding,</span> <span class="pre">...)</span></code> references the vector column, so the adapter
+always materializes each accepted row and this term equals k.</p></li>
+</ul>
+<p>Admitting and loading the retired set, admitting the carry, admitting the
+quantizer slice and loading or streaming codes charge no owner visits. The carry
+resolves the final top-k loop with zero SQL while its <code class="docutils literal notranslate"><span class="pre">rowid()</span></code> calls still charge
+the same owner visits; a carry miss (reachable only when a tight budget disabled
+the carry) performs the ordinary charged identity read. On a quantized generation
+an in-RAM liveness decision for an unfiltered query charges one decision visit and
+no SQL, and a filtered query resolves the same <code class="docutils literal notranslate"><span class="pre">public_rowid</span></code> through
+<code class="docutils literal notranslate"><span class="pre">NodeIdentity</span></code>, so owner-visit totals stay exact. The pinned owner-visit totals
+are therefore:</p>
+<div class="highlight-default notranslate"><div class="highlight"><pre><span></span>quantization=none:  expansions + 2*scored + decision + 2*k
+quantized:          expansions + 2*scored + decision + rerank_reads
+                    + (project_vector ? k : 0)
+</pre></div>
+</div>
+<p>where <code class="docutils literal notranslate"><span class="pre">scored</span></code> counts scored candidates - that owner-visit charge is unconditional,
+whether the bytes came from SQLite or from the navigation cache - <code class="docutils literal notranslate"><span class="pre">decision</span></code> is the
+number of post-processing decisions (<code class="docutils literal notranslate"><span class="pre">&lt;=</span> <span class="pre">L</span></code> when the liveness hint is available), and
+<code class="docutils literal notranslate"><span class="pre">rerank_reads</span></code> is the number of exact rerank reads. Every visit is checked
+against <code class="docutils literal notranslate"><span class="pre">max_visits</span></code>, so a tight <code class="docutils literal notranslate"><span class="pre">max_visits</span></code> fixture still fails closed with
+<code class="docutils literal notranslate"><span class="pre">SQLITE_TOOBIG</span></code>. <code class="docutils literal notranslate"><span class="pre">MEMUSED</span></code> sampling is reprepare-gated: one sample at admission,
+then a re-measure only when a statement’s <code class="docutils literal notranslate"><span class="pre">reprepares()</span></code> value changes, so an
+unchurned query performs a single sample per admitted shape (the native fixture
+asserts <code class="docutils literal notranslate"><span class="pre">1</span> <span class="pre">&lt;=</span> <span class="pre">memused_samples</span> <span class="pre">&lt;=</span> <span class="pre">16</span></code>). On a completed query
+<code class="docutils literal notranslate"><span class="pre">prepares</span> <span class="pre">==</span> <span class="pre">finalizes</span></code> and <code class="docutils literal notranslate"><span class="pre">blob_opens</span> <span class="pre">==</span> <span class="pre">blob_closes</span></code> after the cursor closes,
+on success, on a deterministic forced-error query and on every fallback query.</p>
+<p>Phase 3 adds eight navigation-cache counters and one test hook, all Debug-only:
+<code class="docutils literal notranslate"><span class="pre">vectorlite_test_nav_cache_hits</span></code>, <code class="docutils literal notranslate"><span class="pre">..._misses</span></code>, <code class="docutils literal notranslate"><span class="pre">..._evictions</span></code>,
+<code class="docutils literal notranslate"><span class="pre">..._slab_hits</span></code>, <code class="docutils literal notranslate"><span class="pre">..._slab_misses</span></code>, <code class="docutils literal notranslate"><span class="pre">..._adj_hits</span></code>, <code class="docutils literal notranslate"><span class="pre">..._adj_misses</span></code> and
+<code class="docutils literal notranslate"><span class="pre">..._bytes</span></code>, plus <code class="docutils literal notranslate"><span class="pre">vectorlite_test_force_nav_cache_off()</span></code>, which drops this
+connection’s live entry for one operation so a measurement takes the uncached
+Format 6 path. The eight counters reset with the other query counters, so a
+per-query delta starts at zero.</p>
+<p>The native host pins the warm and cold shapes with them. A cold query on a freshly
+published or freshly invalidated table records <code class="docutils literal notranslate"><span class="pre">nav_cache_misses</span> <span class="pre">==</span> <span class="pre">1</span></code>, a
+non-zero <code class="docutils literal notranslate"><span class="pre">nav_cache_adj_misses</span></code> and a non-zero <code class="docutils literal notranslate"><span class="pre">nav_cache_bytes</span></code> - plus
+<code class="docutils literal notranslate"><span class="pre">nav_cache_slab_misses</span></code> and <code class="docutils literal notranslate"><span class="pre">code_slab_blob_reads</span></code> on a quantized generation -
+with <code class="docutils literal notranslate"><span class="pre">setup</span> <span class="pre">==</span> <span class="pre">9</span></code> and balanced <code class="docutils literal notranslate"><span class="pre">prepares</span> <span class="pre">==</span> <span class="pre">finalizes</span></code> and
+<code class="docutils literal notranslate"><span class="pre">blob_opens</span> <span class="pre">==</span> <span class="pre">blob_closes</span></code>. Repeating the same query warm records
+<code class="docutils literal notranslate"><span class="pre">nav_cache_hits</span> <span class="pre">==</span> <span class="pre">1</span></code>, adjacency hits equal to the expansions, slab hits with
+zero slab misses and zero code-slab reads, <code class="docutils literal notranslate"><span class="pre">node_expand</span> <span class="pre">==</span> <span class="pre">0</span></code>,
+<code class="docutils literal notranslate"><span class="pre">blob_opens</span> <span class="pre">==</span> <span class="pre">0</span></code>, <code class="docutils literal notranslate"><span class="pre">setup</span> <span class="pre">==</span> <span class="pre">8</span></code>, and bit-identical rows. Running the same query under <code class="docutils literal notranslate"><span class="pre">force_nav_cache_off()</span></code> records
+one eviction, a zero byte gauge and no cache hits or misses while Format 6’s bulk
+load, memoized BLOB and streaming paths run, which is how that coverage stays
+pinned. Release artifacts export none of these symbols.</p>
+</section>
+<section id="performance-tuning-sqlite-pragmas">
+<h3>Performance tuning (SQLite PRAGMAs)<a class="headerlink" href="#performance-tuning-sqlite-pragmas" title="Link to this heading"></a></h3>
+<p>SQLite pager memory is separate from both vectorlite budgets, and the extension
+<strong>never</strong> changes an application’s PRAGMAs - journal, synchronous, spill, cache or
+mmap policy all stay host-owned. The Format-6 measurements in this document were
+taken with host defaults (<code class="docutils literal notranslate"><span class="pre">cache_size</span> <span class="pre">=</span> <span class="pre">-2000</span></code>, i.e. 2 MiB, and <code class="docutils literal notranslate"><span class="pre">mmap_size</span> <span class="pre">=</span> <span class="pre">0</span></code>)
+precisely so they are reproducible without tuning. When the graph and code pages a
+query touches exceed that default cache, the cheapest application-side improvement
+is to raise one of them:</p>
+<div class="highlight-sql notranslate"><div class="highlight"><pre><span></span><span class="n">PRAGMA</span><span class="w"> </span><span class="n">main</span><span class="p">.</span><span class="n">cache_size</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="o">-</span><span class="mi">16384</span><span class="p">;</span><span class="w">    </span><span class="c1">-- 16 MiB pager cache</span>
+<span class="c1">-- or, for a read-mostly database, let the OS map the file instead:</span>
+<span class="n">PRAGMA</span><span class="w"> </span><span class="n">main</span><span class="p">.</span><span class="n">mmap_size</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mi">268435456</span><span class="p">;</span><span class="w">  </span><span class="c1">-- 256 MiB mapping limit</span>
+</pre></div>
+</div>
+<p>Negative <code class="docutils literal notranslate"><span class="pre">cache_size</span></code> is KiB; both settings are hints, not hard RSS caps. They
+affect every table in that schema on that connection, so budget concurrent
+connections separately, use the attached schema name instead of <code class="docutils literal notranslate"><span class="pre">main</span></code>, and pick
+one setting: a larger <code class="docutils literal notranslate"><span class="pre">mmap_size</span></code> mostly removes page copies on the read path,
+while <code class="docutils literal notranslate"><span class="pre">cache_size</span></code> also helps writers and checkpoints. Keep durability settings
+fixed when comparing builds.</p>
+<p>As a sizing example from the delivery campaign at <code class="docutils literal notranslate"><span class="pre">10,000</span> <span class="pre">x</span> <span class="pre">768</span></code> with L=100
+(k=10, WAL/<code class="docutils literal notranslate"><span class="pre">synchronous=FULL</span></code>, <code class="docutils literal notranslate"><span class="pre">quantization=auto</span></code> resolving to SQ4), the default
+2 MiB cache measured <strong>1.154 ms p50</strong> - 4.46x faster than the frozen Format-5
+baseline - and a 16 MiB <code class="docutils literal notranslate"><span class="pre">cache_size</span></code> measured <strong>0.75 ms p50 (6.90x)</strong>. That
+supplementary measurement was diagnostic only: every gated run kept host defaults
+on both sides.</p>
+</section>
+</section>
+<section id="failure-recovery-and-cleanup">
+<h2>Failure, recovery and cleanup<a class="headerlink" href="#failure-recovery-and-cleanup" title="Link to this heading"></a></h2>
+<ul class="simple">
+<li><p><strong>Statement/transaction rollback</strong> restores canonical rows and counters exactly,
+including inside <code class="docutils literal notranslate"><span class="pre">SAVEPOINT</span></code>s.</p></li>
+<li><p><strong>A failed build</strong> abandons the candidate and reports the failure; the previously
+published generation keeps serving queries and canonical rows stay pending.
+Repeat computation needs an explicit fresh fence (<code class="docutils literal notranslate"><span class="pre">index_restart</span></code>), never reuse
+of a partly imported candidate.</p></li>
+<li><p><strong>A worker crash</strong> leaves SQL progress durable but the RAM candidate lost. Reopen
+the database, read <code class="docutils literal notranslate"><span class="pre">vectorlite_index_status</span></code> to confirm the job’s phase and
+fence, then continue with <code class="docutils literal notranslate"><span class="pre">index_restart</span></code> (fresh fence) followed by a new build,
+import and publish. A crashed build never exposes a partial graph.</p></li>
+<li><p><strong>SQLite rollback cannot undo RAM side effects.</strong> If a transaction that released
+candidate memory later rolls back, the restored job cannot reuse that memory;
+cancel/restart and build again. Commit publication before calling
+<code class="docutils literal notranslate"><span class="pre">index_cleanup_step</span></code> so the retained candidate is still available for a retry.</p></li>
+<li><p><strong>Read-only connections</strong> can open, read, query the published generation and call
+<code class="docutils literal notranslate"><span class="pre">vectorlite_index_status</span></code>; build and control operations need a writable
+connection and fail with <code class="docutils literal notranslate"><span class="pre">SQLITE_READONLY</span></code>.</p></li>
+<li><p><strong>Retired history</strong> is reclaimed only by bounded <code class="docutils literal notranslate"><span class="pre">index_cleanup_step</span></code> calls,
+never by unbounded <code class="docutils literal notranslate"><span class="pre">DELETE</span></code>/<code class="docutils literal notranslate"><span class="pre">DROP</span></code>. Active jobs, the current mapping, published
+and staged graph references, retired-entry records and snapshot inputs are
+protected.</p></li>
+</ul>
+<p>Data automatically reopens with the database; there is no external index
+<code class="docutils literal notranslate"><span class="pre">save</span></code>/<code class="docutils literal notranslate"><span class="pre">load</span></code> command. Use normal SQLite backup/checkpoint procedures — the
+canonical vectors, published graph and job progress are all inside the database
+file. A running WAL database can have ordinary SQLite WAL/shared-memory files;
+these are not separate ANN index sidecars. The transaction guarantees above apply
+to DiskANN and ordinary SQLite tables, <strong>not</strong> to HNSW mutations in the same
+transaction.</p>
+<p>The ten internal shadow tables, journal-carrier rows, the private atomic function
+and the candidate token internals are <strong>not a supported editing/import API</strong>.
+Changing them directly can invalidate the index; attempted guard corruption or
+unexpected guard triggers are rejected before or within the mutation, and a
+same-connection write or shadow-table relocation committed while a query runs
+fails closed with <code class="docutils literal notranslate"><span class="pre">SQLITE_BUSY</span></code>. Invalid record lengths, node IDs, mappings or
+formats fail closed when accessed and are never reported as missing rows. See
+<a class="reference internal" href="#payload-authority-and-unsupported-shadow-edits"><span class="xref myst">Payload authority and unsupported shadow edits</span></a>
+for the complete list of behaviours reachable only by bypassing the API.</p>
+</section>
+<section id="platforms-and-validation">
+<h2>Platforms and validation<a class="headerlink" href="#platforms-and-validation" title="Link to this heading"></a></h2>
+<p>The release targets remain Linux x64, Windows x64, and macOS arm64 ≥11. Native
+macOS dependencies must be built with the pinned deployment floor, not merely
+relinked into a dylib tagged 11.0. CI/package checks inspect the resulting native
+artifacts and notices. Tests on a current macOS host are not evidence of execution
+on an actual macOS 11 machine.</p>
+<p>Performance is workload-dependent. Report, separately: canonical ingest latency and
+lock hold time, maintenance phase times, time-to-searchable and freshness coverage
+(<code class="docutils literal notranslate"><span class="pre">pending_count</span></code>), native build wall time and peak admission, query latency and
+recall, and database/WAL size. Recall must be compared against unmodified native
+DiskANN OneShot at matched inputs and settings; a database merely larger than the
+pager cache does not establish a physical beyond-RAM benchmark. Do not interpret
+the repository’s historical HNSW figures as new DiskANN performance results.</p>
+<section id="measured-query-latency-format-6-experimental-one-host">
+<h3>Measured query latency (Format 6, experimental, one host)<a class="headerlink" href="#measured-query-latency-format-6-experimental-one-host" title="Link to this heading"></a></h3>
+<p>The Format-6 campaign (Apple M4, macOS arm64, Release build, file-backed
+WAL/<code class="docutils literal notranslate"><span class="pre">synchronous=FULL</span></code>, <strong>host-default</strong> <code class="docutils literal notranslate"><span class="pre">cache_size</span> <span class="pre">=</span> <span class="pre">-2000</span></code> and <code class="docutils literal notranslate"><span class="pre">mmap_size</span> <span class="pre">=</span> <span class="pre">0</span></code>,
+100 seeded queries, k=10, degree 32, build list 100, <code class="docutils literal notranslate"><span class="pre">quantization=auto</span></code>, five
+interleaved AB/BA pairs, median of per-run p50) measured SQL <code class="docutils literal notranslate"><span class="pre">knn_search</span></code> p50 in
+milliseconds, with the speedup against the frozen Format-5 baseline measured in the
+same session:</p>
+<table class="docutils align-default">
+<thead>
+<tr class="row-odd"><th class="head"><p>Cell</p></th>
+<th class="head text-right"><p>L=10</p></th>
+<th class="head text-right"><p>L=50</p></th>
+<th class="head text-right"><p>L=100</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p>3,000 x 128</p></td>
+<td class="text-right"><p>0.265 (2.05x)</p></td>
+<td class="text-right"><p>0.361 (3.86x)</p></td>
+<td class="text-right"><p>0.470 (4.60x)</p></td>
+</tr>
+<tr class="row-odd"><td><p>10,000 x 128</p></td>
+<td class="text-right"><p>0.417 (1.90x)</p></td>
+<td class="text-right"><p>0.546 (4.11x)</p></td>
+<td class="text-right"><p>0.711 (5.23x)</p></td>
+</tr>
+<tr class="row-even"><td><p>10,000 x 768</p></td>
+<td class="text-right"><p>0.461 (2.17x)</p></td>
+<td class="text-right"><p>0.874 (3.58x)</p></td>
+<td class="text-right"><p>1.154 (4.46x)</p></td>
+</tr>
+</tbody>
+</table>
+<p>The baseline p50 was 0.794 / 2.243 / 3.721 ms at 10,000 x 128 and 1.000 / 3.126 /
+5.144 ms at 10,000 x 768. Across <code class="docutils literal notranslate"><span class="pre">auto</span></code>, <code class="docutils literal notranslate"><span class="pre">sq8</span></code>, <code class="docutils literal notranslate"><span class="pre">sq4</span></code>, <code class="docutils literal notranslate"><span class="pre">pq</span></code> and <code class="docutils literal notranslate"><span class="pre">none</span></code>, in both
+metrics and at all three dataset sizes, every one of 90,000 candidate distances
+(108,000 including the baseline rows) matched the extension’s exact canonical
+FP32 route bit for bit (0 ULP). Recall&#64;10 for the
+gated modes stayed inside the per-cell <code class="docutils literal notranslate"><span class="pre">-0.015</span></code> bound and their mean deltas were
+positive (<code class="docutils literal notranslate"><span class="pre">auto</span></code> +0.0023, <code class="docutils literal notranslate"><span class="pre">sq8</span></code> +0.0011, <code class="docutils literal notranslate"><span class="pre">sq4</span></code> +0.0005); <code class="docutils literal notranslate"><span class="pre">quantization=none</span></code>
+returned byte-identical results to Format 5 on every cell and wrote 0 code rows.</p>
+<p>The 128D cells keep their packed codes in memory (1.28 MB, under the bulk
+threshold), while the 768D cells resolve to SQ4 (3.84 MB) and read touched slabs
+on demand, which is where the L=50/L=100 cost comes from - hence the
+<a class="reference internal" href="#performance-tuning-sqlite-pragmas"><span class="xref myst">PRAGMA</span></a> note above. The exact opt-out
+(<code class="docutils literal notranslate"><span class="pre">quantization=none</span></code>) runs at 0.79x-0.91x of Format 5’s query speed, the accepted
+two-table trade-off for a graph that is now 3.7x smaller on disk
+(388-389 pages versus 1,433 at 10,000 nodes). Maintenance stays build-dominated:
+at 10,000 x 768 the <code class="docutils literal notranslate"><span class="pre">auto</span></code> build took 3.08 s, import 0.17 s, validate 0.11 s and
+publication under 1 ms; the 768D code payload adds about 3.8 MB of staged pages
+with no overflow pages (each slab is at most one page).</p>
+</section>
+<section id="measured-query-latency-phase-3-navigation-cache-experimental-one-host">
+<h3>Measured query latency (Phase 3 navigation cache, experimental, one host)<a class="headerlink" href="#measured-query-latency-phase-3-navigation-cache-experimental-one-host" title="Link to this heading"></a></h3>
+<p>The Phase-3 campaign repeated that protocol on the same host - Apple M4,
+macOS arm64, Release build, file-backed WAL/<code class="docutils literal notranslate"><span class="pre">synchronous=FULL</span></code>, host-default
+<code class="docutils literal notranslate"><span class="pre">cache_size</span> <span class="pre">=</span> <span class="pre">-2000</span></code> and <code class="docutils literal notranslate"><span class="pre">mmap_size</span> <span class="pre">=</span> <span class="pre">0</span></code> with no host PRAGMA added on either
+side, 100 seeded queries (seed 43), k=10, degree 32, build list 100,
+<code class="docutils literal notranslate"><span class="pre">quantization=auto</span></code>, five interleaved AB/BA pairs <code class="docutils literal notranslate"><span class="pre">A1</span> <span class="pre">B1</span> <span class="pre">B2</span> <span class="pre">A2</span> <span class="pre">...</span></code>, median of
+per-run p50 - and compared the frozen Format-6 baseline (<code class="docutils literal notranslate"><span class="pre">76fd2494...</span></code>) with the
+Phase-3 candidate (<code class="docutils literal notranslate"><span class="pre">cb6e7e7e...</span></code>) in the same session. Warm-connection p50 in
+milliseconds, with the speedup against that baseline:</p>
+<table class="docutils align-default">
+<thead>
+<tr class="row-odd"><th class="head"><p>Cell</p></th>
+<th class="head text-right"><p>L=10</p></th>
+<th class="head text-right"><p>L=50</p></th>
+<th class="head text-right"><p>L=100</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p>3,000 x 128</p></td>
+<td class="text-right"><p>0.167 (1.62x)</p></td>
+<td class="text-right"><p>0.228 (1.64x)</p></td>
+<td class="text-right"><p>0.285 (1.69x)</p></td>
+</tr>
+<tr class="row-odd"><td><p>10,000 x 128</p></td>
+<td class="text-right"><p>0.186 (2.32x)</p></td>
+<td class="text-right"><p>0.261 (2.15x)</p></td>
+<td class="text-right"><p>0.339 (2.10x)</p></td>
+</tr>
+<tr class="row-even"><td><p>10,000 x 768</p></td>
+<td class="text-right"><p>0.243 (2.01x)</p></td>
+<td class="text-right"><p>0.332 (2.74x)</p></td>
+<td class="text-right"><p>0.427 (2.81x)</p></td>
+</tr>
+</tbody>
+</table>
+<p>The baseline p50 was 0.272 / 0.374 / 0.482 ms at 3,000 x 128, 0.432 / 0.561 /
+0.712 ms at 10,000 x 128 and 0.487 / 0.911 / 1.201 ms at 10,000 x 768, and all
+nine cells met their pre-registered warm gates. p95 follows p50: 0.413 ms against
+0.953 ms at 10,000 x 128 L=100, and 0.561 ms against 1.752 ms at 10,000 x 768
+L=100.</p>
+<p>Recall&#64;10 was identical to Format 6 on all nine cells (0.0000 delta), and
+<code class="docutils literal notranslate"><span class="pre">quantization=none</span></code> warm latency on the same five-pair AB/BA schedule stayed
+inside noise - 0.99x to 1.01x across all nine cells - so the exact-FP32 route did
+not regress.</p>
+<p>Parity was measured rather than assumed: across <code class="docutils literal notranslate"><span class="pre">auto|sq8|sq4|pq|none</span></code>,
+<code class="docutils literal notranslate"><span class="pre">l2|cosine</span></code>, all three datasets and L=10/50/100, <strong>27,000 of 27,000</strong> returned
+distances matched the baseline and the extension’s exact canonical FP32 route bit
+for bit, with zero row mismatches and zero bit mismatches. Every AB/BA
+<code class="docutils literal notranslate"><span class="pre">quantization=auto</span></code> campaign configuration also re-ran the Format-6 checks, with
+670 of 670 passing.</p>
+<p>A fresh connection still pays for its first query - at about what Format 6 charged,
+or slightly less: over 25 interleaved fresh-connection samples per cell, query #1 at
+10,000 x 128 measured <strong>0.711 vs 0.923 ms (1.30x)</strong> at L=10 and <strong>1.107 vs
+1.216 ms (1.10x)</strong> at L=100, and at 10,000 x 768 <strong>0.827 vs 0.819 ms (0.99x)</strong>
+at L=10 and <strong>1.529 vs 1.479 ms (0.97x)</strong> at L=100 - inside the 5% non-regression
+bound, because the lazy warm-up no longer zero-fills the whole code region up
+front.</p>
+<p>These are single-host, warm-cache measurements on one Apple M4, not a platform,
+cold-disk or beyond-RAM claim, and not evidence of execution on any other CPU, OS
+or storage.</p>
+<p>The SQL surface, the supported-state eligibility rule (published generation plus
+current version), <code class="docutils literal notranslate"><span class="pre">max_visits</span></code> and <code class="docutils literal notranslate"><span class="pre">cache_bytes</span></code> remain unchanged. Query
+readers still exist only for the duration of one operation, and there is no
+cross-query <strong>authoritative</strong> vector or identity cache: metadata, the snapshot
+anchor, the mutation stamps, the retired set, and every returned row’s canonical
+FP32 rerank and projection are read through SQLite on every query, so each query
+observes its own snapshot. The only state that outlives a query is the
+<a class="reference internal" href="#cross-query-navigation-cache"><span class="xref myst">bounded navigation cache</span></a> - non-authoritative
+quantizer parameters, packed code slabs and 4-byte adjacency lists, held in owned
+Rust buffers per connection inside <code class="docutils literal notranslate"><span class="pre">cache_bytes</span></code>, and dropped or bypassed by the
+triggers listed there. When two faults coincide (for example corruption at a node
+whose visit would also exhaust <code class="docutils literal notranslate"><span class="pre">max_visits</span></code>), the reported error may differ from
+earlier versions. A failing query never returns rows, and on supported states
+stale or superseded versions are never returned; the shadow-edit cases that can
+return stale/retired rows are enumerated in
+<a class="reference internal" href="#payload-authority-and-unsupported-shadow-edits"><span class="xref myst">Payload authority and unsupported shadow edits</span></a>.</p>
+</section>
+</section>
+</section>
+
+
+           </div>
+          </div>
+          <footer>
+
+  <hr/>
+
+  <div role="contentinfo">
+    <p>&#169; Copyright vectorlite contributors.</p>
+  </div>
+
+  Built with <a href="https://www.sphinx-doc.org/">Sphinx</a> using a
+    <a href="https://github.com/readthedocs/sphinx_rtd_theme">theme</a>
+    provided by <a href="https://readthedocs.org">Read the Docs</a>.
+   
+
+</footer>
+        </div>
+      </div>
+    </section>
+  </div>
+  <script>
+      jQuery(function () {
+          SphinxRtdTheme.Navigation.enable(true);
+      });
+  </script> 
+
+</body>
+</html>
