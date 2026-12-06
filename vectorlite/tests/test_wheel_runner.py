@@ -1,5 +1,6 @@
 """Regression coverage for installed-wheel imports during pytest collection."""
 
+import importlib.util
 import os
 from pathlib import Path
 import subprocess
@@ -117,3 +118,16 @@ def test_propagates_pytest_failures(wheel_environment):
     result = run_tests(environment)
     assert result.returncode == 1
     assert "1 failed, 2 passed" in result.stdout
+
+
+def test_strip_xdist_args_detects_and_removes_worker_flags():
+    spec = importlib.util.spec_from_file_location("run_wheel_tests", RUNNER)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    assert module._strip_xdist_args(["-q"]) == (False, ["-q"])
+    assert module._strip_xdist_args(["-n", "auto", "-q"]) == (True, ["-q"])
+    assert module._strip_xdist_args(["-n4", "--dist=loadscope", "-k", "foo"]) == (
+        True,
+        ["-k", "foo"],
+    )
+    assert module._strip_xdist_args(["--numprocesses=2", "-q"]) == (True, ["-q"])

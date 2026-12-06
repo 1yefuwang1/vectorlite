@@ -59,6 +59,27 @@ def test_native_setup_replaces_deprecated_actions_without_losing_linker_pin():
     assert (ROOT / "scripts/setup_msvc.ps1").is_file()
 
 
+def test_ci_caching_and_linux_wheel_vcpkg_prerequisites():
+    workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    install_rust = (ROOT / "scripts/install_rust.sh").read_text(encoding="utf-8")
+    configuration = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    linux_env = configuration["tool"]["cibuildwheel"]["linux"]["environment"]
+
+    # Linux manylinux_2_28 must install zip so vcpkg binary cache archives save.
+    assert "command -v zip" in install_rust
+    assert "dnf install -y zip" in install_rust
+    # Linux wheel builds use Release-only vcpkg ports and mounted cache dirs outside /project.
+    assert linux_env["VCPKG_TARGET_TRIPLET"] == "x64-linux-release"
+    assert linux_env["VCPKG_DEFAULT_BINARY_CACHE"] == "/vcpkg-binary-cache"
+    assert linux_env["VECTORLITE_CARGO_TARGET_DIR"] == "/cargo-target"
+    # CI configures Cargo caching and parallel pytest in both stages.
+    assert "cargo-native-" in workflow
+    assert "cargo-wheel-linux-manylinux_2_28-" in workflow
+    assert "cargo-wheel-" in workflow
+    assert "-n auto" in workflow
+    assert "scripts/run_wheel_tests.py -n auto" in workflow
+
+
 @pytest.fixture
 def ninja_setup(tmp_path, monkeypatch):
     spec = importlib.util.spec_from_file_location("setup_ninja", ROOT / "scripts/setup_ninja.py")
