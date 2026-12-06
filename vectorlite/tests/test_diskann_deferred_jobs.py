@@ -133,9 +133,9 @@ def snapshot(db, j, records=1, **kwargs):
     pytest.fail("snapshot did not finish within fixture's bounded history")
 
 
-def candidate(db, j, schema="main", name="v"):
+def candidate(db, j, schema="main", name="v", budget=128 * 1024 * 1024):
     control(db, "index_claim_build", schema=schema, name=name, job_id=j["job_id"])
-    row = db.execute("SELECT vectorlite_index_build(?,?,?)", (schema, name, json.dumps({"job_id": j["job_id"], "fence": j["fence"], "memory_budget_bytes": 128 * 1024 * 1024, "workers": 1}))).fetchone()
+    row = db.execute("SELECT vectorlite_index_build(?,?,?)", (schema, name, json.dumps({"job_id": j["job_id"], "fence": j["fence"], "memory_budget_bytes": budget, "workers": 1}))).fetchone()
     result = json.loads(row[0])
     assert isinstance(result["candidate_token"], str)
     return result
@@ -726,3 +726,192 @@ def test_candidate_cursor_bounds_cover_node_and_code_units():
         assert error.value.sqlite_errorcode == sqlite3.SQLITE_CORRUPT, error.value
     finally:
         db.close()
+
+
+# --- T5: per-maintenance tunable build parameters -------------------------
+
+
+def t5_prepare(db, **params):
+    """Starts one job with explicit build-parameter overrides."""
+    control(db, "index_prepare", **params)
+    return job(db)
+
+
+def build_param_tuple(record):
+    return (
+        record["degree"],
+        record["build_list_size"],
+        record["alpha_bits"],
+        record["quantization"],
+        record["config_hash"],
+    )
+
+
+def test_claim_build_rejects_split_tampered_job_and_generation_config():
+    """T5.5: the claim fence cross-checks the job and candidate generation.
+
+    Two independently valid (build params, config_hash) pairs exist for the same
+    table: the sealed job carries degree=8 and the candidate generation is
+    tampered to degree=16 with degree=16's own matching hash. Each row is
+    self-consistent, so only the claim cross-check can reject it - and it must
+    reject it BEFORE mutating phase or owner_nonce.
+    """
+    db = connect()
+    try:
+        create(db)
+        for rowid in range(4):
+            db.execute(
+                "INSERT INTO v(rowid,embedding) VALUES(?,?)", (rowid, blob((rowid, 1)))
+            )
+        # Capture a self-consistent degree=16 pair from a throwaway job.
+        sixteen = t5_prepare(db, degree=16, build_list_size=8)
+        assert sixteen["degree"] == 16 and sixteen["build_list_size"] == 8
+        control(db, "index_cancel", job_id=sixteen["job_id"])
+        # The sealed job describes degree=8 with its own matching hash.
+        sealed = snapshot(db, t5_prepare(db, degree=8, build_list_size=8))
+        assert sealed["phase"] == 1 and sealed["owner_nonce"] is None
+        assert sealed["degree"] == 8
+        assert sealed["config_hash"] != sixteen["config_hash"]
+        # Corruption injection: move ONLY the candidate generation to the other
+        # individually valid pair. Its own config_hash still matches its columns.
+        db.execute("PRAGMA ignore_check_constraints=ON")
+        db.execute(
+            "UPDATE v_diskann_generations SET degree=?,build_list_size=?,"
+            "alpha_bits=?,quantization=?,config_hash=? WHERE generation_id=?",
+            (
+                sixteen["degree"],
+                sixteen["build_list_size"],
+                sixteen["alpha_bits"],
+                sixteen["quantization"],
+                sixteen["config_hash"],
+                sealed["generation_id"],
+            ),
+        )
+        generation_row = tuple(db.execute("SELECT * FROM v_diskann_generations"))
+        job_row = tuple(db.execute("SELECT * FROM v_diskann_jobs"))
+        meta_row = tuple(db.execute("SELECT * FROM v_diskann_meta"))
+        with pytest.raises(sqlite3.DatabaseError) as error:
+            control(db, "index_claim_build", job_id=sealed["job_id"])
+        assert error.value.sqlite_errorcode == sqlite3.SQLITE_CORRUPT, error.value
+        # Zero state mutation: the phase never advanced and no owner was claimed.
+        after = job(db, job_id=sealed["job_id"])
+        assert after["phase"] == 1
+        assert after["owner_nonce"] is None
+        assert build_param_tuple(after) == build_param_tuple(sealed)
+        assert tuple(db.execute("SELECT * FROM v_diskann_generations")) == generation_row
+        assert tuple(db.execute("SELECT * FROM v_diskann_jobs")) == job_row
+        assert tuple(db.execute("SELECT * FROM v_diskann_meta")) == meta_row
+    finally:
+        db.close()
+
+
+def test_mixed_degree_retired_generation_cleanup_uses_each_degree():
+    """T5.6: GC sizes each retired generation by ITS OWN physical degree.
+
+    Gen1 is degree=1000 (physical 1300, per = 1300*4 + 8 + 96 = 5304), Gen2 is
+    degree=8 (physical 10, per = the 3936 slab floor) and Gen3 (degree=16) stays
+    published. cleanup_step(max_bytes=4500) must fail closed on Gen1 because
+    4500 < 5304, then reclaim Gen1 at 6000, and finally reclaim Gen2 at the same
+    4500 because 4500 >= 3936. Gen3 remains published and queryable throughout.
+    """
+    db = connect()
+    try:
+        create(
+            db,
+            options="degree=8,build_list_size=16,search_list_size=4,"
+            "max_visits=4096,cache_bytes=536870912",
+        )
+        vectors = [[float(rowid), 0.0] for rowid in range(12)]
+        for rowid, vector in enumerate(vectors):
+            db.execute(
+                "INSERT INTO v(rowid,embedding) VALUES(?,?)", (rowid, blob(vector))
+            )
+
+        def republish(**params):
+            for rowid, vector in enumerate(vectors):
+                db.execute(
+                    "UPDATE v SET embedding=? WHERE rowid=?", (blob(vector), rowid)
+                )
+            j = snapshot(db, t5_prepare(db, **params))
+            finish(db, j, candidate(db, j, budget=536870912))
+            return j
+
+        first = republish(degree=1000, build_list_size=200)
+        second = republish(degree=8, build_list_size=16)
+        third = republish(degree=16, build_list_size=40)
+        assert (first["generation_id"], second["generation_id"], third["generation_id"]) == (1, 2, 3)
+        # The two retired generations sit on opposite sides of the slab floor.
+        def per(degree):
+            return max(int(degree * 1.3) * 4 + 2 * 4 + 96, 3840 + 96)
+
+        assert per(1000) == 5304 and per(8) == 3936 and per(16) == 3936
+        assert [
+            tuple(row)
+            for row in db.execute(
+                "SELECT generation_id,state,degree FROM v_diskann_generations "
+                "ORDER BY generation_id"
+            )
+        ] == [(1, 2, 1000), (2, 2, 8), (3, 1, 16)]
+        assert db.execute(
+            "SELECT published_generation FROM v_diskann_meta"
+        ).fetchone()[0] == third["generation_id"]
+
+        def generations():
+            return [
+                tuple(row)
+                for row in db.execute(
+                    "SELECT generation_id,state FROM v_diskann_generations "
+                    "ORDER BY generation_id"
+                )
+            ]
+
+        def served_rowids():
+            return [row[0] for row in knn(db, vector=(0.0, 0.0), k=3, search_list_size=4)]
+
+        assert len(served_rowids()) == 3
+        # 4500 < 5304: the high-degree retired generation is rejected fail-closed.
+        with pytest.raises(sqlite3.DatabaseError) as error:
+            control(db, "index_cleanup_step", max_records=1, max_bytes=4500)
+        assert error.value.sqlite_errorcode == sqlite3.SQLITE_TOOBIG, error.value
+        assert "cleanup byte budget below one record" in str(error.value)
+        assert generations() == [(1, 2), (2, 2), (3, 1)]
+        assert len(served_rowids()) == 3
+        # 6000 >= 5304: Gen1 alone is reclaimed, Gen2 stays retired.
+        for _ in range(60):
+            control(db, "index_cleanup_step", max_records=1, max_bytes=6000)
+            if db.execute(
+                "SELECT count(*) FROM v_diskann_generations WHERE generation_id=1"
+            ).fetchone()[0] == 0:
+                break
+        else:
+            pytest.fail("Gen1 was not reclaimed at max_bytes=6000")
+        assert generations() == [(2, 2), (3, 1)]
+        assert db.execute(
+            "SELECT published_generation FROM v_diskann_meta"
+        ).fetchone()[0] == 3
+        assert len(served_rowids()) == 3
+        # 4500 >= 3936: the low-degree retired generation is reclaimed at the
+        # budget that just failed on Gen1.
+        for _ in range(120):
+            control(db, "index_cleanup_step", max_records=1, max_bytes=4500)
+            if db.execute(
+                "SELECT count(*) FROM v_diskann_generations WHERE state=2"
+            ).fetchone()[0] == 0:
+                break
+        else:
+            pytest.fail("Gen2 was not reclaimed at max_bytes=4500")
+        assert generations() == [(3, 1)]
+        assert db.execute(
+            "SELECT published_generation FROM v_diskann_meta"
+        ).fetchone()[0] == 3
+        assert tuple(
+            db.execute(
+                "SELECT degree,quantization FROM v_diskann_generations "
+                "WHERE generation_id=3"
+            ).fetchone()
+        ) == (16, 0)
+        assert len(served_rowids()) == 3
+        assert db.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+    finally:
+        db.close()
+
