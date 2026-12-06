@@ -860,13 +860,33 @@ def test_diskann_projected_cursor_keeps_vector_and_distance_together(conn):
     cursor = conn.execute("SELECT rowid,embedding,distance FROM v WHERE knn_search(embedding,knn_param(?,3))", (_blob([1, 0]),))
     first = cursor.fetchone()
     assert first[0] == 1
+    # Phase 4 D1.3: a same-connection mutation between x_filter and
+    # x_column(COL_VECTOR) moves sqlite3_total_changes64, so the lazy projection
+    # fails closed instead of serving a vector from a changed database. The
+    # cross-connection WAL snapshot arm of this contract is covered by
+    # test_lazy_projection_cross_connection_wal_cursor_snapshot in
+    # test_diskann_deferred_query.py.
     conn.execute("UPDATE v SET embedding=? WHERE rowid=7", (_blob([9, 1]),))
-    remaining = cursor.fetchall()
-    assert next(_vector(blob) for rowid, blob, _ in remaining if rowid == 7) == (0.0, 2.0)
-    for _, blob, distance in [first, *remaining]:
+    with pytest.raises(sqlite3.DatabaseError) as error:
+        cursor.fetchall()
+    assert error.value.sqlite_errorcode & 255 == sqlite3.SQLITE_BUSY
+    cursor.close()
+    vector = _vector(first[1])
+    assert first[2] == pytest.approx(sum((a - b) ** 2 for a, b in zip(vector, [1, 0])))
+    assert _get(conn, 7) == (9.0, 1.0)
+    # A fresh cursor re-captures both mutation stamps and serves the still
+    # published generation. Row 7's accepted entry was retired by the canonical
+    # UPDATE, so it is not served again until a new generation is published;
+    # every served (vector, distance) pair must stay coherent.
+    rows = conn.execute(
+        "SELECT rowid,embedding,distance FROM v WHERE knn_search(embedding,knn_param(?,3))",
+        (_blob([1, 0]),),
+    ).fetchall()
+    assert rows, rows
+    assert 7 not in {rowid for rowid, _, _ in rows}, rows
+    for _, blob, distance in rows:
         vector = _vector(blob)
         assert distance == pytest.approx(sum((a - b) ** 2 for a, b in zip(vector, [1, 0])))
-    assert _get(conn, 7) == (9.0, 1.0)
 
 
 def test_diskann_foreign_schema_reparse_preserves_graph(extension_path, tmp_path):

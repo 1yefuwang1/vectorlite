@@ -1528,6 +1528,74 @@ def _debug_reset_statement_counters():
         return False
 
 
+# Phase 4 (D6.2): the retained QueryStatements channel. The gauge is live and
+# process-wide, the prepare/finalize pair is a since-last-reset window, and the
+# one-shot bypass hook only exists on Debug artifacts. Release artifacts export
+# none of these symbols, so every reader below returns None/False and callers
+# assert only on a verified-live channel.
+def _debug_projection_reads():
+    """Lazy narrowed-vector projections executed, or None on Release (D5)."""
+    return _debug_counter("vectorlite_test_projection_reads")
+
+
+def _debug_query_stmt_retained():
+    """Live process-wide gauge of retained query statements, or None on Release."""
+    return _debug_counter("vectorlite_test_query_stmt_retained")
+
+
+def _debug_query_stmt_counter(name):
+    """One retained-query-statement window counter, or None on Release (D5)."""
+    return _debug_counter(f"vectorlite_test_query_stmt_{name}")
+
+
+def _force_query_readers_off():
+    """Arms the one-shot statement-retention bypass; False when unavailable.
+
+    Like force_nav_cache_off, the request is consumed at the start of the next
+    knn_search, which first evicts every retained slot and then prepares and
+    finalizes each reader exactly once. Results and owner visits are unchanged.
+    """
+    return _debug_hook("vectorlite_test_force_query_readers_off")
+
+
+def _query_stmt_state():
+    """(retained gauge, cumulative prepare/finalize pair) or (None, None).
+
+    The gauge is live; the pair is read as a difference between two snapshots so
+    a caller never has to reset another test's window.
+    """
+    return (_debug_query_stmt_retained(), _debug_statement_counters())
+
+
+def _query_stmt_window(before, after):
+    """Asserts D5's exact conservation law and returns (prepares, finalizes).
+
+    The law is: prepares + retained_before == finalizes + retained_after. It
+    holds because every successful prepare either lives in a retained slot
+    (counted by the gauge) or was finalized, and every finalize removes exactly
+    one live statement. Release artifacts export no counters, so this returns
+    None and callers assert nothing.
+    """
+    retained_before, counters_before = before
+    retained_after, counters_after = after
+    if (
+        retained_before is None
+        or retained_after is None
+        or counters_before is None
+        or counters_after is None
+    ):
+        return None
+    prepares = counters_after[0] - counters_before[0]
+    finalizes = counters_after[1] - counters_before[1]
+    assert prepares + retained_before == finalizes + retained_after, (
+        prepares,
+        retained_before,
+        finalizes,
+        retained_after,
+    )
+    return (prepares, finalizes)
+
+
 def _rows_signature(rows, project):
     """Exact comparable signature: rowids, order, projection bytes, distance bits."""
     if project:
@@ -1628,8 +1696,12 @@ def test_reprepare_mid_query_schema_change_is_transparent_or_fail_closed():
     order, projection bytes and distance bits: reprepare succeeded
     transparently) or raises sqlite3.Error with no rows (fail closed). Wrong or
     stale rows are never accepted. Debug builds additionally record reader
-    executions before and after the schema change and prepare/finalize balance,
-    and assert them when the counter is verified live.
+    executions before and after the schema change and assert they are non-zero,
+    and pin Phase 4's exact retained-statement conservation law
+    (prepares + retained_before == finalizes + retained_after) plus a zero gauge
+    after db.close(), when that counter channel is verified live. Counter
+    liveness is probed from the channel and the live gauge - never from a warm
+    query's prepare count, which is legitimately 0 with retained statements.
 
     Limitations recorded here: a same-connection DROP TABLE (of the unrelated
     table or of a shadow table) cannot be driven mid-reader at all. SQLite
@@ -1641,6 +1713,12 @@ def test_reprepare_mid_query_schema_change_is_transparent_or_fail_closed():
     callback index; the 50-step quantum is fixed.
     """
     db = open_db()
+    # Full un-reset lifecycle window (D6.2): captured before the first query on
+    # a freshly opened connection, so no earlier test's retained slot can hide
+    # behind the closed-connection balance.
+    lifecycle_start = _query_stmt_state()
+    if lifecycle_start[0] is not None:
+        assert lifecycle_start[0] == 0, lifecycle_start
     try:
         count = 128
         full = [[j for j in range(count) if j != i] for i in range(count)] + [list(range(count))]
@@ -1657,21 +1735,27 @@ def test_reprepare_mid_query_schema_change_is_transparent_or_fail_closed():
         expected = _rows_signature(baseline, True)
         probe = "t4_reprepare_probe"
 
-        # Probe both optional Debug instrumentation channels with one control
-        # query. Counters that do not move are treated as unavailable (a release
-        # artifact exports no symbols; a second image would start from zero), so
-        # no assertion below depends on a possibly unshared counter.
-        counters_ready = _debug_reset_statement_counters()
+        # Phase 4 (D6.2): a warm control query reuses the retained
+        # QueryStatements, so its prepare count is legitimately 0. Counter
+        # liveness must therefore probe the channel itself - a Release artifact
+        # exports no symbol and _debug_statement_counters() returns None - plus
+        # the live retained gauge, never a possibly-zero warm prepare count.
+        # That keeps the measured window's counter assertions switched on.
         before_control = _debug_reader_executions()
         control = query(db, vector=[0, 0], k=10, l=100, project=True)
         after_control = _debug_reader_executions()
-        control_counters = _debug_statement_counters() if counters_ready else None
+        control_counters = _debug_statement_counters()
+        retained_control = _debug_query_stmt_retained()
         live_readers = (
             before_control is not None
             and after_control is not None
             and after_control > before_control
         )
-        live_counters = control_counters is not None and control_counters[0] > 0
+        live_counters = control_counters is not None and retained_control is not None
+        if live_counters:
+            # The Phase-4 pool is wired and the gauge is non-empty, so the
+            # conservation law below is measured, not a zero/zero tautology.
+            assert retained_control > 0, retained_control
         assert _rows_signature(control, True) == expected
 
         state = {
@@ -1713,7 +1797,7 @@ def test_reprepare_mid_query_schema_change_is_transparent_or_fail_closed():
                 state["in_ddl"] = False
             return 0
 
-        _debug_reset_statement_counters()
+        query_stmt_before = _query_stmt_state()
         before_test = _debug_reader_executions()
         db.set_trace_callback(tracer)
         db.set_progress_handler(handler, 50)
@@ -1723,7 +1807,9 @@ def test_reprepare_mid_query_schema_change_is_transparent_or_fail_closed():
             db.set_progress_handler(None, 0)
             db.set_trace_callback(None)
         after_test = _debug_reader_executions()
-        measured_counters = _debug_statement_counters()
+        query_stmt_after = _query_stmt_state()
+        measured_counters = query_stmt_after[1]
+        query_stmt_window = _query_stmt_window(query_stmt_before, query_stmt_after)
 
         assert state["fired"] > 0, state
         assert state["readers_traced"] > 0, state
@@ -1741,14 +1827,20 @@ def test_reprepare_mid_query_schema_change_is_transparent_or_fail_closed():
             branch = "fail-closed"
             assert isinstance(error, sqlite3.Error)
             assert served == [], served
+        # Phase 4 (D6.2): a warm transparent reprepare runs inside sqlite3_step,
+        # so the statement prepare count can stay 0. The contract that a reader
+        # really executed before and after the DDL is pinned by the reader
+        # executions instead, and the statement channel is pinned by the exact
+        # conservation law (prepares + retained_before == finalizes +
+        # retained_after) over the measured window.
         if live_readers:
             assert state["reader_executions_at_ddl"] is not None, state
             assert state["reader_executions_at_ddl"] - before_test >= 1, state
             assert after_test - state["reader_executions_at_ddl"] >= 1, state
         if live_counters:
-            assert measured_counters is not None, state
-            assert measured_counters[0] >= 1, state
-            assert measured_counters[0] == measured_counters[1], state
+            # _query_stmt_window already asserted the conservation law above.
+            assert query_stmt_window is not None, state
+            assert query_stmt_after[0] > 0, state
         assert _rows_signature(
             query(db, vector=[0, 0], k=10, l=100, project=True), True
         ) == expected
@@ -1773,8 +1865,13 @@ def test_reprepare_mid_query_schema_change_is_transparent_or_fail_closed():
                     "prepare_finalize_balance": None
                     if not live_counters
                     else {
-                        "prepares": measured_counters[0],
-                        "finalizes": measured_counters[1],
+                        "prepares": query_stmt_window[0],
+                        "finalizes": query_stmt_window[1],
+                        "retained_before": query_stmt_before[0],
+                        "retained_after": query_stmt_after[0],
+                        "conserved": query_stmt_window[0]
+                        + query_stmt_before[0]
+                        == query_stmt_window[1] + query_stmt_after[0],
                     },
                     "instrumentation_live": {
                         "reader_executions": live_readers,
@@ -1792,8 +1889,19 @@ def test_reprepare_mid_query_schema_change_is_transparent_or_fail_closed():
                 sort_keys=True,
             )
         )
-    finally:
+        # D6.2: closing the connection must finalize every retained slot, and
+        # the full un-reset lifecycle must balance exactly.
         db.close()
+        db = None
+        if live_counters:
+            assert _debug_query_stmt_retained() == 0
+            lifecycle_window = _query_stmt_window(lifecycle_start, _query_stmt_state())
+            assert lifecycle_window is not None
+            # total_prepares == total_finalizes over the whole connection.
+            assert lifecycle_window[0] == lifecycle_window[1], lifecycle_window
+    finally:
+        if db is not None:
+            db.close()
 
 
 def test_terminal_reprepare_failure_after_reader_use_is_fail_closed(tmp_path):
@@ -1814,7 +1922,10 @@ def test_terminal_reprepare_failure_after_reader_use_is_fail_closed(tmp_path):
     connection stays usable (simple SELECT works, the renamed table still holds
     every published node row), and a fresh KNN query does not serve stale rows
     (it fails closed again). The source database is unaffected. Debug builds
-    also assert and record prepare/finalize balance after the failure.
+    also pin Phase 4's retained-statement conservation law over the failing
+    window, prove the target connection releases exactly its own slots on
+    close, and require query_stmt_retained() == 0 and
+    total_prepares == total_finalizes once every connection is closed.
 
     Limitation recorded: the requested DROP TABLE variant cannot be driven
     deterministically mid-query. SQLite refuses any DROP TABLE (OP_Destroy)
@@ -1827,6 +1938,11 @@ def test_terminal_reprepare_failure_after_reader_use_is_fail_closed(tmp_path):
     """
     source = open_db()
     target = None
+    # Full un-reset lifecycle window (D6.2), captured before the first query on
+    # a freshly opened connection.
+    lifecycle_start = _query_stmt_state()
+    if lifecycle_start[0] is not None:
+        assert lifecycle_start[0] == 0, lifecycle_start
     try:
         options = "degree=4,build_list_size=4,search_list_size=4,max_visits=4096"
         _seed_published(source, 16, options)
@@ -1834,16 +1950,23 @@ def test_terminal_reprepare_failure_after_reader_use_is_fail_closed(tmp_path):
         assert len(baseline) == 2, baseline
         expected = _rows_signature(baseline, True)
         node_rows = source.execute("SELECT count(*) FROM v_diskann_graph_nodes").fetchone()
+        retained_source = _debug_query_stmt_retained()
         target = open_db(tmp_path / "terminal-reprepare.db")
         source.backup(target)
         assert _rows_signature(
             query(target, vector=[0, 0], k=2, l=4, project=True), True
         ) == expected
 
-        counters_ready = _debug_reset_statement_counters()
+        # Phase 4 (D6.2): the control query is warm (the target already ran one
+        # query above), so a zero prepare count proves nothing about liveness.
+        # The channel is live exactly when its symbols are exported, and the
+        # non-empty retained gauge proves the Phase-4 pool is the one measured.
         control = query(target, vector=[0, 0], k=2, l=4, project=True)
-        control_counters = _debug_statement_counters() if counters_ready else None
-        live_counters = control_counters is not None and control_counters[0] > 0
+        control_counters = _debug_statement_counters()
+        retained_control = _debug_query_stmt_retained()
+        live_counters = control_counters is not None and retained_control is not None
+        if live_counters:
+            assert retained_control > retained_source, (retained_control, retained_source)
         assert _rows_signature(control, True) == expected
 
         state = {
@@ -1883,7 +2006,7 @@ def test_terminal_reprepare_failure_after_reader_use_is_fail_closed(tmp_path):
                 state["in_ddl"] = False
             return 0
 
-        _debug_reset_statement_counters()
+        query_stmt_before = _query_stmt_state()
         target.set_trace_callback(tracer)
         target.set_progress_handler(handler, 50)
         try:
@@ -1891,7 +2014,9 @@ def test_terminal_reprepare_failure_after_reader_use_is_fail_closed(tmp_path):
         finally:
             target.set_progress_handler(None, 0)
             target.set_trace_callback(None)
-        measured_counters = _debug_statement_counters()
+        query_stmt_after = _query_stmt_state()
+        measured_counters = query_stmt_after[1]
+        query_stmt_window = _query_stmt_window(query_stmt_before, query_stmt_after)
 
         assert state["fired"] > 0, state
         assert state["readers_traced"] > 0, state
@@ -1908,9 +2033,11 @@ def test_terminal_reprepare_failure_after_reader_use_is_fail_closed(tmp_path):
         assert isinstance(fresh_error, sqlite3.Error)
         assert fresh_served == [], fresh_served
         if live_counters:
+            # _query_stmt_window already asserted the exact conservation law over
+            # the failing window; a failed operation may legitimately prepare 0
+            # new statements, so it is never a liveness probe.
+            assert query_stmt_window is not None, state
             assert measured_counters is not None, state
-            assert measured_counters[0] >= 1, state
-            assert measured_counters[0] == measured_counters[1], state
         assert _rows_signature(
             query(source, vector=[0, 0], k=2, l=4, project=True), True
         ) == expected
@@ -1928,8 +2055,13 @@ def test_terminal_reprepare_failure_after_reader_use_is_fail_closed(tmp_path):
                     "prepare_finalize_balance": None
                     if not live_counters
                     else {
-                        "prepares": measured_counters[0],
-                        "finalizes": measured_counters[1],
+                        "prepares": query_stmt_window[0],
+                        "finalizes": query_stmt_window[1],
+                        "retained_before": query_stmt_before[0],
+                        "retained_after": query_stmt_after[0],
+                        "conserved": query_stmt_window[0]
+                        + query_stmt_before[0]
+                        == query_stmt_window[1] + query_stmt_after[0],
                     },
                     "instrumentation_live": live_counters,
                     "rows_returned": len(served),
@@ -1949,10 +2081,29 @@ def test_terminal_reprepare_failure_after_reader_use_is_fail_closed(tmp_path):
                 sort_keys=True,
             )
         )
+        # D6.2: a terminal reprepare failure must leave no un-finalized slot
+        # behind. Closing the damaged target releases exactly its own slots;
+        # closing the source then returns the live gauge to zero and the full
+        # un-reset lifecycle balances: total_prepares == total_finalizes.
+        target.close()
+        target = None
+        if live_counters:
+            assert _debug_query_stmt_retained() == retained_source, (
+                _debug_query_stmt_retained(),
+                retained_source,
+            )
+        source.close()
+        source = None
+        if live_counters:
+            assert _debug_query_stmt_retained() == 0
+            lifecycle_window = _query_stmt_window(lifecycle_start, _query_stmt_state())
+            assert lifecycle_window is not None
+            assert lifecycle_window[0] == lifecycle_window[1], lifecycle_window
     finally:
         if target is not None:
             target.close()
-        source.close()
+        if source is not None:
+            source.close()
 
 
 _SMALL_BUDGET_OPTIONS = "degree=4,build_list_size=4,search_list_size=4,max_visits=4096"
@@ -6765,23 +6916,49 @@ def test_nav_cache_budget_pressure_drop_shrink_and_partial_admission():
 
     Arm A (the warm entry is dropped because the next query's nav_cap falls below
     the entry's retained base bytes): a small-L query admits an entry at
-    cache_bytes=600,000, and the larger-L/higher-k query shrinks the allowance
+    cache_bytes=560,000, and the larger-L/higher-k query shrinks the allowance
     below the base. The entry is evicted and the operation falls through to
     Format 6's deferred read_graph_node(root) + setup_quantizer route; it must
     succeed (no false SQLITE_CORRUPT) and return exactly the uncached rows.
 
-    Arm B (the generation is larger than the admitted cache): at cache_bytes=640,000
-    the larger query is a warm hit whose slab misses are served from storage while
-    the retained bytes stay far below the generation's code bytes - lazy
-    admit-until-full - and its rows are still bit-identical to
+    Arm B (the generation is larger than the admitted cache): at
+    cache_bytes=632,000 the larger query is a warm hit whose slab misses are
+    served from storage while the retained bytes stay far below the generation's
+    code bytes - lazy admit-until-full - and its rows are still bit-identical to
     force_nav_cache_off().
+
+    Phase 4 (D6.2) budget reconciliation, measured live on the Debug
+    vectorlite.dylib. Removing the eager ExactUnfiltered/ExactPoint readers and
+    deferring NodeExpand frees >= 32 KiB of Tier-A reader bytes, so at a fixed
+    cache_bytes the navigation slice grows and both Phase-3 probes moved past
+    their old flip points:
+
+      * Arm A, dim=16: the workspace floor still rejects 545,000-550,000 with
+        "algorithm scratch exceeds workspace limit"; 552,000 is the first
+        admission, Q2 still drops through 616,000, and Q2 flips to a warm hit at
+        620,000 (Phase 3 pinned the drop at 600,000). 560,000 therefore sits
+        inside the band with an 8 KiB floor margin and a 56 KiB flip margin.
+      * Arm B, dim=64: Q2 is a warm hit with slab_misses > 0 only between
+        630,500 and 634,000; at 640,000 Phase 3's probe now reports
+        slab_misses == 0 (the partial warm cache became a full one), below
+        630,500 the taken entry is dropped with hits == 0, and from 634,500 the
+        touched slabs all fit. 632,000 is the middle of that measured band.
+
+    The net downward shift is smaller than the 32 KiB of freed readers because
+    Phase 4's disjoint split reserves the remaining Tier-A allowance for
+    Tier-B before NavCache sees the surplus; on this fixture that reservation
+    absorbs most of the freed bytes for Arm B (roughly 6-8 KiB net at dim=64)
+    while Arm A's much smaller 16-dim reader set still moves 40 KiB down. Both
+    probes keep the test's exact cap-binding intent and leave every pinned
+    Format-5/6 threshold (27,000 / 71,000 / 711,832 / 8,623,280 / 131,072)
+    untouched.
     """
     vector = [0.5] * 16
     db, _candidate = _phase3_db(
         "sq8",
         rows=256,
         dim=16,
-        options=f"{_PHASE3_TIGHT_OPTIONS},cache_bytes=600000",
+        options=f"{_PHASE3_TIGHT_OPTIONS},cache_bytes=560000",
     )
     try:
         cold, cold_delta = _phase3_query(db, vector=vector, k=10, l=8)
@@ -6808,7 +6985,7 @@ def test_nav_cache_budget_pressure_drop_shrink_and_partial_admission():
         "sq8",
         rows=256,
         dim=64,
-        options=f"{_PHASE3_TIGHT_OPTIONS},cache_bytes=640000",
+        options=f"{_PHASE3_TIGHT_OPTIONS},cache_bytes=632000",
     )
     try:
         _phase3_query(db, vector=vector, k=10, l=8)
@@ -7101,3 +7278,1407 @@ def test_nav_cache_attached_and_temp_schema_invalidation(tmp_path):
             assert delta["misses"] == 1, delta
     finally:
         db.close()
+
+
+# ---------------------------------------------------------------------------
+# Phase 4 (T5): the lazy x_column(COL_VECTOR) projection, the lazy
+# ExactUnfiltered shortfall fallback, the retained QueryStatements pool, and the
+# D1.3 fast mid-cursor mutation guard. Every Debug-only assertion is gated on a
+# verified-live counter or hook: Release artifacts export no vectorlite_test_
+# symbol, so those assertions are skipped cleanly while the result contracts
+# stay unconditional.
+# ---------------------------------------------------------------------------
+
+
+def _phase4_plain(db, vector, k=10, l=40):
+    """One 'SELECT rowid, distance' query that never references COL_VECTOR."""
+    return db.execute(
+        "SELECT rowid,distance FROM v WHERE knn_search(embedding,knn_param(?,?,?))",
+        (blob(vector), k, json.dumps({"search_list_size": l})),
+    ).fetchall()
+
+
+def _phase4_cursor(db, vector, k=10, l=40, columns="rowid,embedding,distance"):
+    """Opens one KNN cursor with an explicit projection column list."""
+    return db.execute(
+        f"SELECT {columns} FROM v WHERE knn_search(embedding,knn_param(?,?,?))",
+        (blob(vector), k, json.dumps({"search_list_size": l})),
+    )
+
+
+def _phase4_measure(action):
+    """Runs one query and returns (rows, statement window, projection delta)."""
+    before = _query_stmt_state()
+    projection_before = _debug_projection_reads()
+    rows = action()
+    after = _query_stmt_state()
+    projection_after = _debug_projection_reads()
+    window = _query_stmt_window(before, after)
+    projection = (
+        None
+        if projection_before is None or projection_after is None
+        else projection_after - projection_before
+    )
+    return rows, window, projection
+
+
+def _release_writer_retention(db, rowid=0):
+    """Drops the writer statement set before one measured read window.
+
+    A canonical INSERT leaves its per-row writer statements retained, and the
+    next query's x_filter releases them. Those finalizations belong to the write
+    path and never touch the retained-reader gauge, so a window opened before
+    them would not satisfy the retained-statement conservation law. An exact
+    rowid scan releases the writer set, evicts the retained readers and retains
+    nothing itself, which gives the following window a clean zero gauge.
+    """
+    db.execute("SELECT rowid FROM v WHERE rowid=?", (rowid,)).fetchall()
+
+
+def _committed_vector_bytes(db, rowid, schema="main"):
+    """The exact canonical vector bytes a rowid resolves to through current."""
+    prefix = f'"{schema}".v_diskann_'
+    row = db.execute(
+        f"SELECT e.vector FROM {prefix}current c JOIN {prefix}entries e "
+        "ON e.entry_id=c.entry_id WHERE c.public_rowid=?",
+        (rowid,),
+    ).fetchone()
+    assert row is not None, rowid
+    return bytes(row[0])
+
+
+def _assert_zero_ulp_against_plain(plain, projected):
+    """Both column lists must serve the same rowids, order and distance bits."""
+    assert [row[0] for row in plain] == [row[0] for row in projected]
+    for plain_row, projected_row in zip(plain, projected):
+        assert struct.pack("<f", plain_row[1]) == struct.pack(
+            "<f", projected_row[2]
+        ), (plain_row, projected_row)
+
+
+@pytest.mark.parametrize("metric", ["l2", "cosine"])
+@pytest.mark.parametrize("mode,rows,dim", _PHASE3_MODES)
+def test_lazy_projection_zero_ulp_and_vector_byte_parity(mode, rows, dim, metric):
+    """D1/T5.1: the narrowed and the projected query are bit-identical.
+
+    For every quantization spelling in both metrics, 'SELECT rowid, distance'
+    and 'SELECT rowid, embedding, distance' return the same rowids in the same
+    order with bit-exact float32 distances, and every projected vector is
+    byte-identical to the committed canonical vector. The pair is compared cold,
+    warm, and with both Debug one-shot bypasses armed (force_query_readers_off
+    plus force_nav_cache_off), so the lazy projection and the retained-statement
+    path are proved to change neither the answer nor the 0-ULP parity.
+
+    Debug artifacts must show projection_reads == 0 for the narrowed query and
+    projection_reads == k for the projected one in every state, zero
+    prepare/finalize movement on warm repeats (retained slots are reused), and
+    the exact conservation law over each measured window.
+    """
+    db, _candidate = _phase3_db(mode, rows=rows, dim=dim, metric=metric)
+    try:
+        vector = [0.25] * dim
+        vectors = _fixture_vectors(rows, dim)
+        expected_k = min(10, rows)
+
+        cold_plain, cold_plain_window, cold_plain_projection = _phase4_measure(
+            lambda: _phase4_plain(db, vector)
+        )
+        cold_projected, cold_window, cold_projection = _phase4_measure(
+            lambda: query(db, vector=vector, k=10, l=40, project=True)
+        )
+        assert len(cold_plain) == expected_k, cold_plain
+        assert len(cold_projected) == expected_k, cold_projected
+        _assert_zero_ulp_against_plain(cold_plain, cold_projected)
+        for row in cold_projected:
+            committed = _committed_vector_bytes(db, int(row[0]))
+            assert bytes(row[1]) == committed, row[0]
+            if metric == "l2":
+                # The stored L2 vector is the inserted one byte for byte; the
+                # cosine route normalizes it, so the committed entry is the
+                # oracle there.
+                assert committed == blob(vectors[int(row[0])]), row[0]
+        _assert_phase3_canonical_bits(
+            cold_plain, rows, dim, metric, vector, False
+        )
+        _assert_phase3_canonical_bits(
+            cold_projected, rows, dim, metric, vector, True
+        )
+
+        warm_plain, warm_plain_window, warm_plain_projection = _phase4_measure(
+            lambda: _phase4_plain(db, vector)
+        )
+        warm_projected, warm_window, warm_projection = _phase4_measure(
+            lambda: query(db, vector=vector, k=10, l=40, project=True)
+        )
+        assert _rows_signature(warm_plain, False) == _rows_signature(cold_plain, False)
+        assert _rows_signature(warm_projected, True) == _rows_signature(
+            cold_projected, True
+        )
+
+        if cold_plain_projection is not None:
+            # The narrowed query never calls x_column(COL_VECTOR): zero
+            # projection reads, cold and warm.
+            assert cold_plain_projection == 0, cold_plain_projection
+            assert warm_plain_projection == 0, warm_plain_projection
+            assert cold_projection == expected_k, cold_projection
+            assert warm_projection == expected_k, warm_projection
+        if cold_plain_window is not None:
+            # The conservation helper already asserted the exact law on every
+            # window above. Warm repeats must reuse every retained slot: zero
+            # prepares and zero finalizes.
+            assert warm_plain_window == (0, 0), warm_plain_window
+            assert warm_window == (0, 0), warm_window
+
+        # Both one-shot bypasses: the operation evicts the pool and the
+        # navigation entry first, then prepares/finalizes each reader once.
+        armed_readers = _force_query_readers_off()
+        armed_nav = _force_nav_cache_off()
+        retained_before_forced = _debug_query_stmt_retained()
+        forced, forced_window, forced_projection = _phase4_measure(
+            lambda: query(db, vector=vector, k=10, l=40, project=True)
+        )
+        assert _rows_signature(forced, True) == _rows_signature(cold_projected, True)
+        _assert_phase3_canonical_bits(forced, rows, dim, metric, vector, True)
+        if forced_window is not None:
+            # The bypass evicts the previous retained set at operation start and
+            # retains nothing itself: the gauge is back to zero, and the window's
+            # finalizes cover the evicted slots plus every fresh prepare.
+            assert _debug_query_stmt_retained() == 0
+            assert forced_window[0] + retained_before_forced == forced_window[1], (
+                forced_window,
+                retained_before_forced,
+            )
+        if forced_projection is not None:
+            assert forced_projection == expected_k, forced_projection
+        print(
+            "T5_LAZY_PROJECTION "
+            + json.dumps(
+                {
+                    "mode": mode,
+                    "metric": metric,
+                    "rows": rows,
+                    "dim": dim,
+                    "expected_k": expected_k,
+                    "cold_plain_projection": cold_plain_projection,
+                    "cold_projection": cold_projection,
+                    "warm_plain_projection": warm_plain_projection,
+                    "warm_projection": warm_projection,
+                    "forced_projection": forced_projection,
+                    "warm_prepare_finalize": None
+                    if warm_window is None
+                    else {"prepares": warm_window[0], "finalizes": warm_window[1]},
+                    "bypass_hooks": {"readers": armed_readers, "nav_cache": armed_nav},
+                },
+                sort_keys=True,
+            )
+        )
+    finally:
+        db.close()
+    if _debug_query_stmt_retained() is not None:
+        assert _debug_query_stmt_retained() == 0
+
+
+def _phase4_mid_cursor_start(db, expected, projection=True):
+    """Opens one projected KNN cursor and consumes exactly its first row."""
+    cursor = _phase4_cursor(db, _PHASE3_VECTOR, 10, 40)
+    first = cursor.fetchone()
+    assert first is not None
+    assert (int(first[0]), bytes(first[1]), struct.pack("<f", first[2])) == expected[0]
+    return cursor, [first]
+
+
+def _phase4_drain_cursor(cursor, served):
+    """Drains one cursor; returns the raised DatabaseError or None."""
+    error = None
+    try:
+        while True:
+            row = cursor.fetchone()
+            if row is None:
+                break
+            served.append(row)
+    except sqlite3.DatabaseError as caught:
+        error = caught
+    finally:
+        cursor.close()
+    return error
+
+
+@pytest.mark.parametrize("variant", ["insert", "update", "delete"])
+def test_lazy_projection_mid_cursor_dml_fails_busy(variant):
+    """D1.3/T5.2: same-connection DML between x_filter and x_column is BUSY.
+
+    One projected KNN cursor serves its first row (the lazy projection ran for
+    row 0), then the same connection commits a real row change on an ordinary
+    table - INSERT, or an UPDATE/DELETE that actually modifies the seeded row,
+    so sqlite3_total_changes64 moves - and the next fetch must fail closed with
+    SQLITE_BUSY instead of serving a vector from a changed database. Exactly one
+    row was emitted and the connection stays usable: a fresh query re-captures
+    the stamps and returns the baseline rows.
+    """
+    db, _candidate = _phase3_db("sq8", rows=64, dim=16, metric="l2")
+    try:
+        expected = _rows_signature(
+            query(db, vector=_PHASE3_VECTOR, k=10, l=40, project=True), True
+        )
+        db.execute("CREATE TABLE scratch(x)")
+        db.execute("INSERT INTO scratch VALUES(1)")
+        cursor, served = _phase4_mid_cursor_start(db, expected)
+        if variant == "insert":
+            db.execute("INSERT INTO scratch VALUES(2)")
+        elif variant == "update":
+            db.execute("UPDATE scratch SET x=2 WHERE x=1")
+        else:
+            db.execute("DELETE FROM scratch WHERE x=1")
+        error = _phase4_drain_cursor(cursor, served)
+        assert error is not None, variant
+        assert error.sqlite_errorcode & 255 == sqlite3.SQLITE_BUSY, (variant, error)
+        assert len(served) == 1, (variant, served)
+        assert _rows_signature(served, True) == expected[:1]
+        # The landed DML only touched an unrelated table: a fresh query is not
+        # poisoned and serves the identical published generation.
+        fresh = query(db, vector=_PHASE3_VECTOR, k=10, l=40, project=True)
+        assert _rows_signature(fresh, True) == expected
+        print(
+            "T5_MID_CURSOR_DML "
+            + json.dumps(
+                {
+                    "variant": variant,
+                    "rows_before_failure": len(served),
+                    "error": error.sqlite_errorname,
+                    "error_code": error.sqlite_errorcode,
+                    "fresh_query_equal": True,
+                },
+                sort_keys=True,
+            )
+        )
+    finally:
+        db.close()
+
+
+def test_lazy_projection_mid_cursor_ddl_shadow_and_unrelated():
+    """D1.3/T5.2: mid-cursor DDL is transparent only when no shadow moved.
+
+    The fast path compares PRAGMA schema_version; any same-connection DDL moves
+    it, which sends the guard to the ten-table ShadowStamp. An unrelated CREATE
+    TABLE therefore leaves the shadow stamp unchanged and the remaining rows are
+    served from the cursor's pinned snapshot (bit-identical to the baseline),
+    while ALTER TABLE on a shadow table fails closed with SQLITE_BUSY and zero
+    further rows. Both land on a usable connection.
+    """
+    vector = _PHASE3_VECTOR
+    # Arm 1: an unrelated DDL is benign and must not disturb the cursor.
+    db, _candidate = _phase3_db("sq8", rows=64, dim=16, metric="l2")
+    try:
+        expected = _rows_signature(
+            query(db, vector=vector, k=10, l=40, project=True), True
+        )
+        cursor, served = _phase4_mid_cursor_start(db, expected)
+        db.execute("CREATE TABLE unrelated_probe(x)")
+        assert _phase4_drain_cursor(cursor, served) is None
+        assert _rows_signature(served, True) == expected
+        assert db.execute(
+            "SELECT count(*) FROM sqlite_master WHERE name='unrelated_probe'"
+        ).fetchone() == (1,)
+    finally:
+        db.close()
+
+    # Arm 2: a shadow rename moves the ShadowStamp and must fail closed.
+    db, _candidate = _phase3_db("sq8", rows=64, dim=16, metric="l2")
+    try:
+        expected = _rows_signature(
+            query(db, vector=vector, k=10, l=40, project=True), True
+        )
+        jobs_rows = db.execute("SELECT count(*) FROM v_diskann_jobs").fetchone()[0]
+        cursor, served = _phase4_mid_cursor_start(db, expected)
+        db.execute("ALTER TABLE v_diskann_jobs RENAME TO v_diskann_jobs_moved")
+        error = _phase4_drain_cursor(cursor, served)
+        assert error is not None
+        assert error.sqlite_errorcode & 255 == sqlite3.SQLITE_BUSY, error
+        assert len(served) == 1, served
+        assert _rows_signature(served, True) == expected[:1]
+        assert db.execute(
+            "SELECT count(*) FROM v_diskann_jobs_moved"
+        ).fetchone()[0] == jobs_rows
+        assert db.execute("SELECT 1").fetchone() == (1,)
+        print(
+            "T5_MID_CURSOR_DDL "
+            + json.dumps(
+                {
+                    "unrelated_ddl": "served all rows from the pinned snapshot",
+                    "shadow_ddl": error.sqlite_errorname,
+                    "rows_before_shadow_failure": len(served),
+                    "connection_usable": True,
+                },
+                sort_keys=True,
+            )
+        )
+    finally:
+        db.close()
+
+
+def test_lazy_projection_mid_cursor_authorizer_forces_shadow_stamp():
+    """D1.3/T5.2: a denied schema_version probe falls back to ShadowStamp.
+
+    A host authorizer installed after the first fetched row denies
+    PRAGMA schema_version. The unrelated DDL still succeeds because the
+    ShadowStamp fallback observes unchanged shadow tables, and the remaining
+    rows are bit-identical to the baseline. Under the same denial a shadow
+    rename is still rejected with SQLITE_BUSY, proving the fallback is a real
+    detector and not a blanket allow.
+    """
+    vector = _PHASE3_VECTOR
+    denied = []
+
+    def deny_schema_version(action, arg1, arg2, dbname, trigger):
+        if action == sqlite3.SQLITE_PRAGMA and (arg1 or "").lower() == "schema_version":
+            denied.append("schema_version")
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+
+    db, _candidate = _phase3_db("sq8", rows=64, dim=16, metric="l2")
+    try:
+        expected = _rows_signature(
+            query(db, vector=vector, k=10, l=40, project=True), True
+        )
+        cursor, served = _phase4_mid_cursor_start(db, expected)
+        db.set_authorizer(deny_schema_version)
+        try:
+            db.execute("CREATE TABLE unrelated_probe(x)")
+            error = _phase4_drain_cursor(cursor, served)
+        finally:
+            db.set_authorizer(None)
+        assert error is None, error
+        assert denied, "the schema_version probe must have been denied"
+        assert _rows_signature(served, True) == expected
+    finally:
+        db.close()
+
+    denied.clear()
+    db, _candidate = _phase3_db("sq8", rows=64, dim=16, metric="l2")
+    try:
+        expected = _rows_signature(
+            query(db, vector=vector, k=10, l=40, project=True), True
+        )
+        cursor, served = _phase4_mid_cursor_start(db, expected)
+        db.set_authorizer(deny_schema_version)
+        try:
+            db.execute("ALTER TABLE v_diskann_jobs RENAME TO v_diskann_jobs_moved")
+            error = _phase4_drain_cursor(cursor, served)
+        finally:
+            db.set_authorizer(None)
+        assert error is not None
+        assert error.sqlite_errorcode & 255 == sqlite3.SQLITE_BUSY, error
+        assert len(served) == 1, served
+        assert denied
+        print(
+            "T5_MID_CURSOR_AUTH "
+            + json.dumps(
+                {
+                    "denied_pragmas": sorted(set(denied)),
+                    "unrelated_ddl": "ShadowStamp fallback served all rows",
+                    "shadow_ddl": error.sqlite_errorname,
+                },
+                sort_keys=True,
+            )
+        )
+    finally:
+        db.close()
+
+
+def test_lazy_projection_cross_connection_wal_cursor_snapshot(tmp_path):
+    """D1.3/T5.2: another connection's WAL commit never disturbs an open cursor.
+
+    A quantized table is published on a file-backed WAL database. A projected
+    KNN cursor fetches one row, then a second connection inserts 64 rows and
+    publishes a new generation. Neither sqlite3_total_changes64 (per connection)
+    nor PRAGMA schema_version moves on the reader, so the cursor keeps serving
+    the pinned snapshot: all ten remaining rows keep their exact projection
+    bytes and distance bits. The reader's next query observes the new generation
+    - the quantized parity of test_old_cursor_new_generation_and_readonly_snapshot.
+    """
+    path = tmp_path / "lazy-projection-wal.sqlite"
+    reader = open_db(str(path))
+    try:
+        reader.execute("PRAGMA journal_mode=WAL")
+        _publish_fixture(
+            reader,
+            rows=64,
+            dim=16,
+            metric="l2",
+            quantization="sq8",
+            options=_STREAM_OPTIONS,
+        )
+        baseline = _phase3_query(reader, project=True)[0]
+        signature = _rows_signature(baseline, True)
+        assert len(baseline) == 10, baseline
+        first_generation = reader.execute(
+            "SELECT published_generation FROM v_diskann_meta"
+        ).fetchone()[0]
+        writer = open_db(str(path))
+        try:
+            cursor = _phase4_cursor(reader, _PHASE3_VECTOR, 10, 40)
+            served = [cursor.fetchone()]
+            assert served[0] is not None
+            vectors = _fixture_vectors(128, 16)
+            for index in range(64, 128):
+                insert(writer, index, vectors[index])
+            _run_index_lifecycle(writer)
+            published = writer.execute(
+                "SELECT published_generation FROM v_diskann_meta"
+            ).fetchone()[0]
+            assert published != first_generation, (published, first_generation)
+            assert _phase4_drain_cursor(cursor, served) is None
+            assert _rows_signature(served, True) == signature
+            fresh = _phase3_query(reader, project=True)[0]
+            writer_rows = query(
+                writer, vector=_PHASE3_VECTOR, k=10, l=40, project=True
+            )
+            assert _rows_signature(fresh, True) == _rows_signature(writer_rows, True)
+            print(
+                "T5_MID_CURSOR_WAL "
+                + json.dumps(
+                    {
+                        "pinned_rows": len(served),
+                        "snapshot_equal": True,
+                        "first_generation": first_generation,
+                        "new_generation": published,
+                        "fresh_query_observed_new_generation": True,
+                    },
+                    sort_keys=True,
+                )
+            )
+        finally:
+            writer.close()
+    finally:
+        reader.close()
+
+
+def test_lazy_projection_repeated_vector_reference_charges_once():
+    """D1.3/T5.3: three COL_VECTOR references on one row read and charge once.
+
+    'SELECT rowid, embedding, length(embedding), hex(embedding), distance' makes
+    SQLite ask for x_column(COL_VECTOR) three times per row. The cursor's
+    single-row repeat cache must serve the second and third references from the
+    first bytes: every representation is byte-identical, length is exactly the
+    declared vector width, and projection_reads advances by k - not 2*k or 3*k.
+    The warm repeat must also reuse every retained slot (zero prepares and zero
+    finalizes).
+    """
+    db, _candidate = _phase3_db("sq8", rows=64, dim=16, metric="l2")
+    try:
+        vector = [0.25] * 16
+        expected = _phase3_query(db, project=True)[0]
+        assert len(expected) == 10
+        sql = (
+            "SELECT rowid,embedding,length(embedding),hex(embedding),distance FROM v "
+            "WHERE knn_search(embedding,knn_param(?,?,?))"
+        )
+        bound = (blob(vector), 10, json.dumps({"search_list_size": 40}))
+
+        def run():
+            return db.execute(sql, bound).fetchall()
+
+        rows, window, projection = _phase4_measure(run)
+        assert len(rows) == 10, rows
+        for row in rows:
+            assert bytes(row[1]) == bytes.fromhex(row[3]), row[0]
+            assert bytes(row[1]) == _committed_vector_bytes(db, int(row[0])), row[0]
+            assert row[2] == 4 * 16, row
+        assert [row[0] for row in rows] == [row[0] for row in expected]
+        for row, baseline in zip(rows, expected):
+            assert struct.pack("<f", row[4]) == struct.pack("<f", baseline[2])
+        if projection is not None:
+            assert projection == len(rows), projection
+        warm_rows, warm_window, warm_projection = _phase4_measure(run)
+        assert _rows_signature(
+            [(row[0], row[1], row[4]) for row in warm_rows], True
+        ) == _rows_signature(
+            [(row[0], row[1], row[4]) for row in rows], True
+        )
+        if warm_projection is not None:
+            assert warm_projection == len(rows), warm_projection
+        if warm_window is not None:
+            assert warm_window == (0, 0), warm_window
+        print(
+            "T5_REPEATED_VECTOR "
+            + json.dumps(
+                {
+                    "rows": len(rows),
+                    "projection_reads": projection,
+                    "warm_projection_reads": warm_projection,
+                    "warm_prepare_finalize": None
+                    if warm_window is None
+                    else {"prepares": warm_window[0], "finalizes": warm_window[1]},
+                    "bytes_consistent": True,
+                },
+                sort_keys=True,
+            )
+        )
+    finally:
+        db.close()
+
+
+def _phase4_tight_fixture(cap, rows=16, dim=2, k=4, l=8):
+    """One published SQ8 fixture at max_visits=cap, with both query outcomes."""
+    db = open_db()
+    try:
+        _publish_fixture(
+            db,
+            rows=rows,
+            dim=dim,
+            quantization="sq8",
+            options=f"degree=4,build_list_size=4,search_list_size=4,max_visits={cap}",
+        )
+        plain, plain_error = _drain_knn(db, k, l, project=False)
+        projected, projected_error = _drain_knn(db, k, l, project=True)
+        return plain, plain_error, projected, projected_error
+    finally:
+        db.close()
+
+
+def _phase4_projection_boundary(k=4, l=8):
+    """Smallest max_visits whose projected query still succeeds (portable).
+
+    The Debug last_query_visits counter would give the same number directly, but
+    Release artifacts export no counters, so this finds the boundary from the
+    query outcomes alone. max_visits is a hard cap: below the search+rerank cost
+    even the narrowed query fails TOOBIG, at the cost only the projected query
+    fails, and at the cost plus k both succeed.
+    """
+    low, high = 4, 4096
+    best = None
+    while low <= high:
+        middle = (low + high) // 2
+        _plain, plain_error, _projected, projected_error = _phase4_tight_fixture(
+            middle, k=k, l=l
+        )
+        if plain_error is None and projected_error is None:
+            best = middle
+            high = middle - 1
+        else:
+            low = middle + 1
+    assert best is not None, "no max_visits admitted the projected query"
+    return best
+
+
+def test_tight_max_visits_rejects_projection_before_first_row():
+    """D1.3/T5.4: an exhausted projection budget emits zero rows, never partial.
+
+    The smallest max_visits that fits search+rerank+k projections is found from
+    query outcomes (portable across Debug and Release). One visit less still
+    fits search+rerank - the narrowed query returns all k rows - but cannot
+    project any of them, so 'SELECT rowid, embedding, distance' must raise
+    SQLITE_TOOBIG with zero rows served: the atomic admission runs before row 0.
+    The same exhausted query with a post-filter that excludes every row never
+    calls x_column(COL_VECTOR) and therefore returns [] cleanly, and a
+    post-filter that skips only row 0 leaves exactly k-1 projections to admit
+    and returns those later rows bit-identically.
+    """
+    k, l = 4, 8
+    boundary = _phase4_projection_boundary(k=k, l=l)
+    assert boundary > k, boundary
+    cap = boundary - 1
+    plain, plain_error, projected, projected_error = _phase4_tight_fixture(
+        cap, k=k, l=l
+    )
+    assert plain_error is None and len(plain) == k, (plain, plain_error)
+    assert projected_error is not None, projected
+    assert projected == [], projected
+    assert (
+        projected_error.sqlite_errorcode & 255 == sqlite3.SQLITE_TOOBIG
+    ), projected_error
+
+    db = open_db()
+    try:
+        _publish_fixture(
+            db,
+            rows=16,
+            dim=2,
+            quantization="sq8",
+            options=f"degree=4,build_list_size=4,search_list_size=4,max_visits={cap}",
+        )
+        # A post-filter that removes every row makes x_column(COL_VECTOR)
+        # unreachable, so the exhausted projection budget is never charged.
+        empty = query(
+            db,
+            vector=[0, 0],
+            k=k,
+            l=l,
+            project=True,
+            filter_sql="AND distance < -1.0",
+        )
+        assert empty == [], empty
+        # The unexhausted reference comes from the same fixture at the boundary
+        # cap; distances do not depend on max_visits, only the visit charge does.
+        reference_db = open_db()
+        try:
+            _publish_fixture(
+                reference_db,
+                rows=16,
+                dim=2,
+                quantization="sq8",
+                options=(
+                    "degree=4,build_list_size=4,search_list_size=4,"
+                    f"max_visits={boundary}"
+                ),
+            )
+            reference = query(reference_db, vector=[0, 0], k=k, l=l, project=True)
+        finally:
+            reference_db.close()
+        assert len(reference) == k, reference
+        pivot = float(reference[0][2])
+        skipped = query(
+            db,
+            vector=[0, 0],
+            k=k,
+            l=l,
+            project=True,
+            filter_sql=f"AND distance > {pivot!r}",
+        )
+        assert [row[0] for row in skipped] == [row[0] for row in reference[1:]]
+        assert _rows_signature(skipped, True) == _rows_signature(reference[1:], True)
+        for row in skipped:
+            assert bytes(row[1]) == _committed_vector_bytes(db, int(row[0]))
+        print(
+            "T5_TIGHT_MAX_VISITS "
+            + json.dumps(
+                {
+                    "projection_boundary": boundary,
+                    "rejected_cap": cap,
+                    "plain_rows": len(plain),
+                    "projected_rows": len(projected),
+                    "error": projected_error.sqlite_errorname,
+                    "post_filter_empty_rows": 0,
+                    "post_filter_skipped_rows": len(skipped),
+                },
+                sort_keys=True,
+            )
+        )
+    finally:
+        db.close()
+
+
+def test_lazy_exact_unfiltered_shortfall_returns_complete_topk():
+    """D2/T5.6: a graph shortfall lazily falls back to the exact stream.
+
+    A published generation whose frozen root has no neighbours cannot reach k
+    live rows by traversal, even though the eligible population is 16. The lazy
+    ExactUnfiltered reader is never part of the eager graph plan: it is prepared
+    inside the cold query when the traversal shortfalls (one statement admission
+    is observed), the complete canonical top-k comes back with exact float32
+    distances and byte-identical vectors, and the warm repeat reuses the retained
+    stream reader with zero prepares and zero finalizes.
+    """
+    db = open_db()
+    try:
+        create(db, dim=2, options="degree=4,build_list_size=4,search_list_size=4,max_visits=4096")
+        vectors = [[index, 0] for index in range(16)]
+        for index, vector in enumerate(vectors):
+            insert(db, index, vector)
+        # The frozen root points at nothing, so graph traversal finds fewer than
+        # k live rows and must fall back to the exact stream scan.
+        inject_csr(db, adjacency=[[] for _ in range(17)])
+        _release_writer_retention(db)
+        expected_rowids = [0, 1, 2, 3]
+        # Independent 0-ULP oracle: the squared L2 distance from [0, 0] to
+        # [index, 0] is exactly index**2 in float32.
+        bits = {
+            index: struct.pack("<f", np.float32(index * index))
+            for index in expected_rowids
+        }
+
+        cold, cold_window, cold_projection = _phase4_measure(
+            lambda: query(db, vector=[0, 0], k=4, l=8, project=True)
+        )
+        assert [row[0] for row in cold] == expected_rowids, cold
+        for row in cold:
+            assert bytes(row[1]) == blob(vectors[int(row[0])]), row[0]
+            assert struct.pack("<f", row[2]) == bits[row[0]], row
+        visits = _debug_counter("vectorlite_test_last_query_visits")
+        if visits is not None:
+            # The exact scan visited at least the whole eligible population.
+            assert visits >= 16, visits
+        if cold_projection is not None:
+            assert cold_projection == len(cold), cold_projection
+        if cold_window is not None:
+            # A cold shortfall prepares the stream reader inside the graph route.
+            assert _debug_query_stmt_counter("misses") is not None
+            assert cold_window[0] >= 1, cold_window
+
+        warm, warm_window, warm_projection = _phase4_measure(
+            lambda: query(db, vector=[0, 0], k=4, l=8, project=True)
+        )
+        assert _rows_signature(warm, True) == _rows_signature(cold, True)
+        if warm_projection is not None:
+            assert warm_projection == len(warm), warm_projection
+        if warm_window is not None:
+            assert warm_window == (0, 0), warm_window
+        print(
+            "T5_SHORTFALL_FALLBACK "
+            + json.dumps(
+                {
+                    "rowids": [row[0] for row in cold],
+                    "rows": len(cold),
+                    "visits": visits,
+                    "cold_prepares": None if cold_window is None else cold_window[0],
+                    "warm_prepare_finalize": None
+                    if warm_window is None
+                    else {"prepares": warm_window[0], "finalizes": warm_window[1]},
+                },
+                sort_keys=True,
+            )
+        )
+    finally:
+        db.close()
+
+
+def test_query_statements_arm_writer_and_control_evict():
+    """D3.3/T5.5: a writer arm and a maintenance action evict the pool.
+
+    A warm projected query retains statements (the live gauge is non-zero). The
+    next canonical INSERT goes through arm_writer, which evicts every retained
+    query statement and the navigation entry before it retains writer
+    statements; a subsequent warm query repopulates the pool. The maintenance
+    control action is the suppress_writer_retention path and evicts the same way
+    (it also returns the pool to zero), and a warm query after it works again.
+    The gauge returns to zero on db.close().
+    """
+    db, _candidate = _phase3_db("sq8", rows=64, dim=16, metric="l2")
+    try:
+        baseline = _phase3_signature(db, project=True)
+        assert len(baseline) == 10
+        warm_gauge = _debug_query_stmt_retained()
+        if warm_gauge is not None:
+            assert warm_gauge > 0, warm_gauge
+        evictions = _debug_query_stmt_counter("evictions")
+        # D3.2: the writer claims the budget both retained sets occupy.
+        insert(db, 999, [1.0] * 16)
+        if warm_gauge is not None:
+            assert _debug_query_stmt_retained() == 0
+        if evictions is not None:
+            assert _debug_query_stmt_counter("evictions") > evictions
+        rewarm = _phase3_signature(db, project=True)
+        assert rewarm == baseline
+        if warm_gauge is not None:
+            assert _debug_query_stmt_retained() > 0
+        evictions = _debug_query_stmt_counter("evictions")
+        _control(db, "index_cleanup_step", {"max_records": 4, "max_bytes": 65536})
+        if warm_gauge is not None:
+            # The maintenance action suppresses retention for its whole callback
+            # and evicts the pool it shares the budget with.
+            assert _debug_query_stmt_retained() == 0
+        if evictions is not None:
+            assert _debug_query_stmt_counter("evictions") > evictions
+        assert _phase3_signature(db, project=True) == baseline
+        if warm_gauge is not None:
+            assert _debug_query_stmt_retained() > 0
+        print(
+            "T5_QUERY_STMT_EVICT "
+            + json.dumps(
+                {
+                    "warm_gauge": warm_gauge,
+                    "insert_evicted": True,
+                    "control_evicted": True,
+                    "rewarm_equal": True,
+                },
+                sort_keys=True,
+            )
+        )
+    finally:
+        db.close()
+    if _debug_query_stmt_retained() is not None:
+        assert _debug_query_stmt_retained() == 0
+
+
+def test_query_statements_schema_and_attach_actions_after_warm(tmp_path):
+    """D3.3/T5.5: VACUUM, ATTACH/DETACH, RENAME and DROP are never locked.
+
+    Every one of these statements runs on a connection that has just served a
+    warm projected query (so the pool holds reset read anchors). None may raise
+    SQLITE_LOCKED: retained statements are reset (not left mid-read), so they
+    cannot pin a schema or table. The virtual table itself is then renamed and
+    dropped on a second fixture, which also has to release the anchors through
+    xRename/xDestroy.
+    """
+    # Arm 1: VACUUM and ATTACH/DETACH keep the table queryable.
+    db, _candidate = _phase3_db("sq8", rows=64, dim=16, metric="l2")
+    try:
+        baseline = _phase3_signature(db, project=True)
+        assert _debug_query_stmt_retained() is None or _debug_query_stmt_retained() > 0
+        db.execute("VACUUM")
+        assert _phase3_signature(db, project=True) == baseline
+        attached = tmp_path / "attached-query-statements.sqlite"
+        db.execute("ATTACH DATABASE ? AS aux", (str(attached),))
+        db.execute("CREATE TABLE aux.t(x)")
+        db.execute("INSERT INTO aux.t VALUES(1)")
+        db.execute("DETACH DATABASE aux")
+        assert _phase3_signature(db, project=True) == baseline
+    finally:
+        db.close()
+    if _debug_query_stmt_retained() is not None:
+        assert _debug_query_stmt_retained() == 0
+
+    # Arm 2: RENAME and DROP of the virtual table itself.
+    db = open_db()
+    try:
+        create(db, dim=2, options="degree=4,build_list_size=4,search_list_size=4,max_visits=4096")
+        for index in range(16):
+            insert(db, index, [index, 0])
+        inject_csr(db, adjacency=[[(index + 1) % 16] for index in range(16)] + [[0]])
+        expected = query(db, vector=[0, 0], k=2, l=4, project=True)
+        assert _debug_query_stmt_retained() is None or _debug_query_stmt_retained() > 0
+        db.execute("ALTER TABLE v RENAME TO v_renamed")
+        if _debug_query_stmt_retained() is not None:
+            # xRename evicts the pool before the shadow names change.
+            assert _debug_query_stmt_retained() == 0
+        renamed = db.execute(
+            "SELECT rowid,embedding,distance FROM v_renamed "
+            "WHERE knn_search(embedding,knn_param(?,?,?))",
+            (blob([0, 0]), 2, json.dumps({"search_list_size": 4})),
+        ).fetchall()
+        assert _rows_signature(renamed, True) == _rows_signature(expected, True)
+        db.execute("DROP TABLE v_renamed")
+        if _debug_query_stmt_retained() is not None:
+            assert _debug_query_stmt_retained() == 0
+        assert db.execute(
+            "SELECT count(*) FROM sqlite_master WHERE name LIKE 'v_diskann_%'"
+        ).fetchone() == (0,)
+        print(
+            "T5_QUERY_STMT_SCHEMA "
+            + json.dumps(
+                {
+                    "vacuum": "ok",
+                    "attach_detach": "ok",
+                    "rename": "ok",
+                    "drop": "ok",
+                    "renamed_query_equal": True,
+                },
+                sort_keys=True,
+            )
+        )
+    finally:
+        db.close()
+
+
+def test_query_statements_select_rowids_evicts_and_projects_eagerly():
+    """D3.2/T5.5: an exact rowid scan evicts the pool and projects eagerly.
+
+    'WHERE rowid = ?' reaches select_rowids, which finalizes every retained
+    query statement and the navigation entry before its own per-use scan. The
+    returned bytes are the committed canonical vector, an IN list projects each
+    requested row, and the pool stays empty (nothing is retained by the exact
+    route).
+    """
+    db, _candidate = _phase3_db("sq8", rows=64, dim=16, metric="l2")
+    try:
+        _phase3_signature(db, project=True)
+        if _debug_query_stmt_retained() is not None:
+            assert _debug_query_stmt_retained() > 0
+        rows = db.execute("SELECT rowid,embedding FROM v WHERE rowid=3").fetchall()
+        assert len(rows) == 1 and rows[0][0] == 3
+        assert bytes(rows[0][1]) == _committed_vector_bytes(db, 3)
+        if _debug_query_stmt_retained() is not None:
+            assert _debug_query_stmt_retained() == 0
+        rows = db.execute("SELECT rowid,embedding FROM v WHERE rowid IN (0,7)").fetchall()
+        # An IN list is iterated in SQLite's own order; both rows must project.
+        assert sorted(row[0] for row in rows) == [0, 7], rows
+        for row in rows:
+            assert bytes(row[1]) == _committed_vector_bytes(db, int(row[0]))
+        if _debug_query_stmt_retained() is not None:
+            assert _debug_query_stmt_retained() == 0
+        print(
+            "T5_QUERY_STMT_SELECT_ROWIDS "
+            + json.dumps(
+                {"point_projection": True, "in_projection": len(rows)}, sort_keys=True
+            )
+        )
+    finally:
+        db.close()
+
+
+def test_query_statements_index_build_after_warm_cursor():
+    """D3.1/T5.5: reset_read_anchor leaves no transaction or busy statement.
+
+    A warm projected cursor is closed after one fetched row, then
+    vectorlite_index_build runs immediately. The native build rejects a
+    connection whose txn_state is not NONE or whose statement is still busy, so
+    a successful publish proves x_close's reset_read_anchor released the pinned
+    read transaction (and the anchor slot) exactly as D3.1 requires.
+    """
+    db, _candidate = _phase3_db("sq8", rows=64, dim=16, metric="l2")
+    try:
+        baseline = _phase3_signature(db, project=True)
+        vectors = _fixture_vectors(128, 16)
+        for index in range(64, 68):
+            insert(db, index, vectors[index])
+        cursor = _phase4_cursor(db, _PHASE3_VECTOR, 10, 40)
+        assert cursor.fetchone() is not None
+        cursor.close()
+        _run_index_lifecycle(db)
+        published = db.execute(
+            "SELECT published_generation FROM v_diskann_meta"
+        ).fetchone()[0]
+        assert _status(db)["current_job"] is None
+        assert published is not None
+        rows = query(db, vector=_PHASE3_VECTOR, k=10, l=40, project=True)
+        assert len(rows) == 10
+        for row in rows:
+            assert bytes(row[1]) == _committed_vector_bytes(db, int(row[0]))
+        assert len(baseline) == 10
+        print(
+            "T5_QUERY_STMT_INDEX_BUILD "
+            + json.dumps(
+                {
+                    "published_generation": published,
+                    "current_job": None,
+                    "txn_state": "NONE",
+                    "stmt_busy": 0,
+                },
+                sort_keys=True,
+            )
+        )
+    finally:
+        db.close()
+
+
+def test_query_statements_multi_cursor_projected_join():
+    """D3.3/T5.5: concurrent projected cursors stay bit-identical and leak-free.
+
+    One SQL self-join drives two vtab cursors (two snapshot anchors on the same
+    table instance) and both project their k vectors lazily: the joined result is
+    exactly the cross product of the single-cursor top-k with the same bytes and
+    distance bits. Two separately opened projected cursors fetched alternately
+    return the same rows, the retained gauge is unchanged by the concurrent
+    cursors (no duplicate admission) and no panic or SQLITE_LOCKED occurs.
+    """
+    db, _candidate = _phase3_db("sq8", rows=64, dim=16, metric="l2")
+    try:
+        baseline = _phase3_query(db, project=True)[0]
+        signature = _rows_signature(baseline, True)
+        by_rowid = {row[0]: row for row in signature}
+        sql = (
+            "SELECT a.rowid,a.embedding,a.distance,b.rowid,b.embedding,b.distance "
+            "FROM v AS a JOIN v AS b "
+            "WHERE knn_search(a.embedding,knn_param(?,?,?)) "
+            "AND knn_search(b.embedding,knn_param(?,?,?))"
+        )
+        parameters = (
+            blob(_PHASE3_VECTOR),
+            10,
+            json.dumps({"search_list_size": 40}),
+            blob(_PHASE3_VECTOR),
+            10,
+            json.dumps({"search_list_size": 40}),
+        )
+        gauge_before = _debug_query_stmt_retained()
+        joined = db.execute(sql, parameters).fetchall()
+        gauge_after = _debug_query_stmt_retained()
+        assert sorted((row[0], row[3]) for row in joined) == sorted(
+            (left[0], right[0]) for left in signature for right in signature
+        )
+        for row in joined:
+            left = by_rowid[int(row[0])]
+            right = by_rowid[int(row[3])]
+            assert (int(row[0]), bytes(row[1]), struct.pack("<f", row[2])) == left, row
+            assert (int(row[3]), bytes(row[4]), struct.pack("<f", row[5])) == right, row
+        if gauge_before is not None:
+            assert gauge_before > 0
+            assert gauge_after == gauge_before, (gauge_before, gauge_after)
+
+        statement = (
+            "SELECT rowid,embedding,distance FROM v "
+            "WHERE knn_search(embedding,knn_param(?,?,?))"
+        )
+        bound = (blob(_PHASE3_VECTOR), 10, json.dumps({"search_list_size": 40}))
+        gauge_before = _debug_query_stmt_retained()
+        first = db.execute(statement, bound)
+        second = db.execute(statement, bound)
+        try:
+            interleaved_first = [first.fetchone()]
+            interleaved_second = [second.fetchone()]
+            interleaved_first += list(first)
+            interleaved_second += list(second)
+        finally:
+            first.close()
+            second.close()
+        gauge_after = _debug_query_stmt_retained()
+        assert _rows_signature(interleaved_first, True) == signature
+        assert _rows_signature(interleaved_second, True) == signature
+        if gauge_before is not None:
+            assert gauge_after == gauge_before, (gauge_before, gauge_after)
+        print(
+            "T5_QUERY_STMT_MULTI_CURSOR "
+            + json.dumps(
+                {
+                    "joined_rows": len(joined),
+                    "interleaved_rows": len(interleaved_first),
+                    "gauge_stable": gauge_before == gauge_after,
+                },
+                sort_keys=True,
+            )
+        )
+    finally:
+        db.close()
+    if _debug_query_stmt_retained() is not None:
+        assert _debug_query_stmt_retained() == 0
+
+
+def test_query_statements_uncommitted_write_transaction():
+    """D3.3/T5.5: an SQLITE_TXN_WRITE query is clean and never poisons state.
+
+    With an uncommitted BEGIN + INSERT on an ordinary table (and separately on
+    the virtual table itself) the connection is in a write transaction. KNN
+    queries inside it still succeed, return the published generation's rows
+    unchanged, and neither poison the navigation cache nor leave an open read
+    anchor: ROLLBACK succeeds, the rolled-back row is gone, and a fresh query
+    serves the same rows. Closing the connection returns the gauge to zero.
+    """
+    db, _candidate = _phase3_db("sq8", rows=64, dim=16, metric="l2")
+    try:
+        baseline = _phase3_signature(db, project=True)
+        db.execute("CREATE TABLE scratch(x)")
+        db.execute("BEGIN")
+        db.execute("INSERT INTO scratch VALUES(1)")
+        assert db.execute("SELECT count(*) FROM scratch").fetchone() == (1,)
+        first = _phase3_query(db, project=True)[0]
+        second = _phase3_query(db, project=True)[0]
+        assert _rows_signature(first, True) == baseline
+        assert first == second
+        db.execute("ROLLBACK")
+        assert db.execute("SELECT count(*) FROM scratch").fetchone() == (0,)
+        assert _phase3_signature(db, project=True) == baseline
+
+        # The virtual table's own DML inside the same write transaction is also
+        # answerable: the published generation keeps serving until publication.
+        db.execute("BEGIN")
+        insert(db, 999, [1.0] * 16)
+        inside = _phase3_query(db, project=True)[0]
+        assert _rows_signature(inside, True) == baseline
+        db.execute("ROLLBACK")
+        assert db.execute(
+            "SELECT count(*) FROM v WHERE rowid=999"
+        ).fetchone() == (0,)
+        assert _phase3_signature(db, project=True) == baseline
+        print(
+            "T5_QUERY_STMT_TXN "
+            + json.dumps(
+                {
+                    "ordinary_write_rows": len(first),
+                    "vtab_write_rows": len(inside),
+                    "rollback_clean": True,
+                },
+                sort_keys=True,
+            )
+        )
+    finally:
+        db.close()
+    if _debug_query_stmt_retained() is not None:
+        assert _debug_query_stmt_retained() == 0
+
+
+def test_query_statements_authorizer_installed_after_warm_query():
+    """D5/T5.5: a late authorizer degradation still serves Format 6.
+
+    The host authorizer is installed only after a warm query has already
+    retained the data_version/schema_version probes. Denying both pragmas must
+    not fail the next query: the operation drops the cached navigation entry and
+    serves uncached Format 6 rows bit-identically (nav_cache hits == 0 and
+    misses == 0). Once the authorizer is removed admission and hits work again.
+    """
+    db, _candidate = _phase3_db("sq8", rows=64, dim=16, metric="l2")
+    try:
+        baseline = _phase3_signature(db, project=True)
+        if _debug_query_stmt_retained() is not None:
+            assert _debug_query_stmt_retained() > 0
+        denied = []
+
+        def deny_both(action, arg1, arg2, dbname, trigger):
+            if action == sqlite3.SQLITE_PRAGMA and (arg1 or "").lower() in (
+                "data_version",
+                "schema_version",
+            ):
+                denied.append((arg1 or "").lower())
+                return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+
+        db.set_authorizer(deny_both)
+        try:
+            before = _nav_cache_snapshot()
+            rows, delta = _phase3_query(db, project=True)
+            delta = _nav_cache_delta(before, _nav_cache_snapshot())
+        finally:
+            db.set_authorizer(None)
+        assert _rows_signature(rows, True) == baseline
+        assert denied, "the retained cache-key pragmas must have been denied"
+        if delta is not None:
+            assert delta["hits"] == 0, delta
+            assert delta["misses"] == 0, delta
+            assert delta["bytes"] == 0, delta
+        after = _phase3_query(db, project=True)[0]
+        assert _rows_signature(after, True) == baseline
+        print(
+            "T5_QUERY_STMT_AUTHORIZER "
+            + json.dumps(
+                {
+                    "denied_pragmas": sorted(set(denied)),
+                    "late_install_rows_equal": True,
+                    "uncached": delta is not None,
+                },
+                sort_keys=True,
+            )
+        )
+    finally:
+        db.close()
+    if _debug_query_stmt_retained() is not None:
+        assert _debug_query_stmt_retained() == 0
+
+
+# ---------------------------------------------------------------------------
+# Round-1 Integrated Review blockers (Phase 4): every error inside
+# x_column(COL_VECTOR) evicts the retained pool, and a tight cache_bytes keeps
+# only Tier-A readers (zero Tier-B retention). All counter assertions are gated
+# on the Debug-only channel; Release artifacts export no vectorlite_test_ symbol.
+# ---------------------------------------------------------------------------
+
+
+def test_x_column_error_evicts_retained_statements():
+    """D1.3/D5 Blocker #2: any x_column(COL_VECTOR) failure evicts the pool.
+
+    Sub-case A (SQLITE_TOOBIG): a warm projected table is queried at the
+    smallest max_visits that fits search+rerank but not the k projections, so the
+    atomic visit admission inside x_column(COL_VECTOR) raises TOOBIG with zero
+    rows. Closing the cursor must leave no retained statement behind.
+
+    Sub-case B (SQLITE_BUSY): a warm projected cursor serves row 0, a
+    same-connection DML moves sqlite3_total_changes64, and row 1's x_column fails
+    closed in the mid-cursor mutation guard. That error must evict the pool too.
+
+    Sub-case C (SQLITE_CORRUPT): db.blobopen writes NaN float32 bytes into the
+    second served row's canonical entry vector. sqlite3_blob_write does not move
+    total_changes, so the mutation guard passes and the stored-vector
+    non-finite guard rejects the bytes. The corruption is installed after the
+    warm query and before the projected cursor opens, because an already-open
+    cursor reads its pinned snapshot: verified empirically on :memory:, WAL and
+    rollback databases, a same-connection blob write made after x_filter is not
+    visible to that cursor's x_column. Each sub-case asserts the exact
+    conservation law over its window and query_stmt_retained == 0 afterwards.
+    """
+    # Sub-case A: SQLITE_TOOBIG inside x_column.
+    boundary = _phase4_projection_boundary(k=4, l=8)
+    cap = boundary - 1
+    db = open_db()
+    try:
+        _publish_fixture(
+            db,
+            rows=16,
+            dim=2,
+            quantization="sq8",
+            options=f"degree=4,build_list_size=4,search_list_size=4,max_visits={cap}",
+        )
+        _release_writer_retention(db)
+        plain, plain_error = _drain_knn(db, 4, 8, project=False)
+        assert plain_error is None and len(plain) == 4, (plain, plain_error)
+        warm_gauge = _debug_query_stmt_retained()
+        if warm_gauge is not None:
+            assert warm_gauge > 0, warm_gauge
+        toobig_before = _query_stmt_state()
+        toobig_served, toobig_error = _drain_knn(db, 4, 8, project=True)
+        toobig_after = _query_stmt_state()
+        assert toobig_error is not None, toobig_served
+        assert toobig_error.sqlite_errorcode & 255 == sqlite3.SQLITE_TOOBIG, toobig_error
+        assert toobig_served == [], toobig_served
+        toobig_window = _query_stmt_window(toobig_before, toobig_after)
+        if warm_gauge is not None:
+            assert toobig_window is not None
+            assert _debug_query_stmt_retained() == 0
+        db.close()
+        db = None
+        if warm_gauge is not None:
+            assert _debug_query_stmt_retained() == 0
+    finally:
+        if db is not None:
+            db.close()
+
+    # Sub-case B: SQLITE_BUSY inside x_column (mid-cursor mutation guard).
+    db, _candidate = _phase3_db("sq8", rows=64, dim=16, metric="l2")
+    try:
+        expected = _rows_signature(
+            query(db, vector=_PHASE3_VECTOR, k=10, l=40, project=True), True
+        )
+        db.execute("CREATE TABLE scratch(x)")
+        db.execute("INSERT INTO scratch VALUES(1)")
+        cursor = _phase4_cursor(db, _PHASE3_VECTOR, 10, 40)
+        first = cursor.fetchone()
+        assert first is not None and int(first[0]) == expected[0][0]
+        busy_before = _query_stmt_state()
+        db.execute("UPDATE scratch SET x=2 WHERE x=1")
+        busy_error = _phase4_drain_cursor(cursor, [first])
+        busy_after = _query_stmt_state()
+        assert busy_error is not None
+        assert busy_error.sqlite_errorcode & 255 == sqlite3.SQLITE_BUSY, busy_error
+        assert len([first]) == 1
+        busy_window = _query_stmt_window(busy_before, busy_after)
+        if _debug_query_stmt_retained() is not None:
+            assert busy_window is not None
+            assert _debug_query_stmt_retained() == 0
+    finally:
+        db.close()
+    if _debug_query_stmt_retained() is not None:
+        assert _debug_query_stmt_retained() == 0
+
+    # Sub-case C: SQLITE_CORRUPT from the canonical vector validation.
+    db, _candidate = _phase3_db("sq8", rows=64, dim=16, metric="l2")
+    try:
+        baseline = query(db, vector=_PHASE3_VECTOR, k=10, l=40, project=False)
+        assert len(baseline) == 10, baseline
+        second_rowid = baseline[1][0]
+        entry = db.execute(
+            "SELECT entry_id FROM v_diskann_current WHERE public_rowid=?",
+            (second_rowid,),
+        ).fetchone()[0]
+        warm_gauge = _debug_query_stmt_retained()
+        if warm_gauge is not None:
+            assert warm_gauge > 0, warm_gauge
+        changes_before = db.total_changes
+        with db.blobopen("v_diskann_entries", "vector", entry) as blob:
+            blob.write(struct.pack("<16f", *([float("nan")] * 16)))
+        # sqlite3_blob_write never moves the connection change counter, so the
+        # mutation guard cannot see this edit and x_column's canonical-vector
+        # validation is the only detector.
+        assert db.total_changes == changes_before
+        corrupt_before = _query_stmt_state()
+        corrupt_served = []
+        corrupt_error = None
+        try:
+            corrupt_cursor = _phase4_cursor(db, _PHASE3_VECTOR, 10, 40)
+        except sqlite3.DatabaseError as caught:
+            corrupt_error = caught
+        else:
+            corrupt_error = _phase4_drain_cursor(corrupt_cursor, corrupt_served)
+        corrupt_after = _query_stmt_state()
+        assert corrupt_error is not None, corrupt_served
+        assert corrupt_error.sqlite_errorcode & 255 == sqlite3.SQLITE_CORRUPT, (
+            corrupt_error
+        )
+        assert corrupt_served == [], corrupt_served
+        corrupt_window = _query_stmt_window(corrupt_before, corrupt_after)
+        if warm_gauge is not None:
+            assert corrupt_window is not None
+            assert _debug_query_stmt_retained() == 0
+        print(
+            "T5_X_COLUMN_ERROR_EVICT "
+            + json.dumps(
+                {
+                    "toobig": {
+                        "cap": cap,
+                        "boundary": boundary,
+                        "rows": 0,
+                        "window": toobig_window,
+                    },
+                    "busy": {"rows_before_error": 1, "window": busy_window},
+                    "corrupt": {
+                        "second_rowid": second_rowid,
+                        "entry": entry,
+                        "total_changes_unchanged": True,
+                        "window": corrupt_window,
+                    },
+                },
+                sort_keys=True,
+            )
+        )
+    finally:
+        db.close()
+    if _debug_query_stmt_retained() is not None:
+        assert _debug_query_stmt_retained() == 0
+
+
+@pytest.mark.parametrize("mode", ["sq8", "none"])
+def test_tight_cache_budget_retains_only_tier_a_readers(mode):
+    """D3.3 Blocker #3: at cache_bytes=632,000 Tier-B retention is zero.
+
+    Both the quantized (dim=64, Arm B) and the quantization=none dim=64 fixtures
+    sit on a tight budget where the disjoint split sets tier_b_budget == 0. The
+    small-L cold query must admit exactly the two Tier-A route readers and no
+    Tier-B slot at all: two admissions (query_stmt_misses == 2) and a live gauge
+    of exactly 2 proves every retained slot is Tier-A, so QSLOT_ROOT_SCORE and
+    every setup/pragma/meta slot stay out of the pool. The larger warm query
+    must reuse both Tier-A readers (query_stmt_hits >= 2), admit nothing
+    (query_stmt_misses == 0) and keep the gauge at 2, even though it prepares and
+    finalizes transient Tier-B statements. db.close() returns the gauge to zero.
+    """
+    db, _candidate = _phase3_db(
+        mode,
+        rows=256,
+        dim=64,
+        options=f"{_PHASE3_TIGHT_OPTIONS},cache_bytes=632000",
+    )
+    try:
+        vector = [0.5] * 64
+        cold_before = _query_stmt_state()
+        cold_hits_before = _debug_query_stmt_counter("hits")
+        cold_misses_before = _debug_query_stmt_counter("misses")
+        cold, cold_delta = _phase3_query(db, vector=vector, k=10, l=8)
+        cold_after = _query_stmt_state()
+        assert len(cold) == 10, cold
+        cold_window = _query_stmt_window(cold_before, cold_after)
+        if cold_after[0] is not None:
+            # Exactly two admissions and a gauge of two: no Tier-B slot exists.
+            assert cold_misses_before is not None and cold_hits_before is not None
+            assert (
+                _debug_query_stmt_counter("misses") - cold_misses_before == 2
+            ), _debug_query_stmt_counter("misses") - cold_misses_before
+            assert cold_hits_before == 0 or (
+                _debug_query_stmt_counter("hits") - cold_hits_before == 0
+            )
+            assert cold_after[0] == 2, cold_after[0]
+            assert cold_window is not None
+
+        warm_before = _query_stmt_state()
+        warm_hits_before = _debug_query_stmt_counter("hits")
+        warm_misses_before = _debug_query_stmt_counter("misses")
+        warm, warm_delta = _phase3_query(db, vector=vector, k=10, l=8)
+        warm_after = _query_stmt_state()
+        assert _rows_signature(warm, False) == _rows_signature(cold, False)
+        warm_window = _query_stmt_window(warm_before, warm_after)
+        if warm_after[0] is not None:
+            assert warm_hits_before is not None and warm_misses_before is not None
+            assert (
+                _debug_query_stmt_counter("hits") - warm_hits_before >= 2
+            ), _debug_query_stmt_counter("hits") - warm_hits_before
+            assert (
+                _debug_query_stmt_counter("misses") - warm_misses_before == 0
+            ), _debug_query_stmt_counter("misses") - warm_misses_before
+            assert warm_after[0] == 2, warm_after[0]
+            assert warm_window is not None
+            # The warm navigation cache hit is a separate D7 gauge; the two
+            # Tier-A readers still had to execute and return the same rows.
+            if cold_delta is not None and warm_delta is not None:
+                assert warm_delta["hits"] == 1, warm_delta
+        db.close()
+        db = None
+        if warm_after[0] is not None:
+            assert _debug_query_stmt_retained() == 0
+        print(
+            "T5_TIGHT_TIER_A "
+            + json.dumps(
+                {
+                    "mode": mode,
+                    "cold_gauge": cold_after[0],
+                    "cold_window": cold_window,
+                    "warm_hits": None
+                    if warm_hits_before is None
+                    else _debug_query_stmt_counter("hits") - warm_hits_before,
+                    "warm_misses": None
+                    if warm_misses_before is None
+                    else _debug_query_stmt_counter("misses") - warm_misses_before,
+                    "warm_gauge": warm_after[0],
+                    "warm_window": warm_window,
+                },
+                sort_keys=True,
+            )
+        )
+    finally:
+        if db is not None:
+            db.close()
+    if _debug_query_stmt_retained() is not None:
+        assert _debug_query_stmt_retained() == 0

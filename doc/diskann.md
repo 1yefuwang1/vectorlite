@@ -698,15 +698,25 @@ states in which a direct shadow edit can make those routes disagree are enumerat
 in
 [Payload authority and unsupported shadow edits](#payload-authority-and-unsupported-shadow-edits).
 
-Projected vector bytes are materialized from the canonical `entries` payload (the
-frozen start point from its node row) together with their distances, so a later
-same-connection update cannot mix an old distance with a changed vector. A query also verifies two stamps before it returns rows -
+Projected vector bytes are resolved **lazily**. `xBestIndex` records whether the
+statement references the vector column, so `SELECT rowid, distance` returns a
+projection-free row set - no vector read, no per-row vector buffer - while a
+statement that does reference `embedding` resolves each row's canonical `entries`
+payload inside `x_column` from the cursor's open snapshot anchor, the same
+snapshot the accepted distance came from. A later same-connection update still
+cannot mix an old distance with a changed vector. See
+[lazy vector projection](#lazy-vector-projection).
+
+A query also verifies two stamps before it returns rows -
 SQLite's total-change counter and a shadow-schema `(count, sum(rootpage))` stamp
 over the ten shadow names - so a same-connection DML write, or a shadow-table
 rename/drop/CTAS-recreation, committed while the query runs fails closed with
 `SQLITE_BUSY` instead of returning a time-mixed answer. Both stamps are read by
 one prepared statement that is reused across capture and verification, and that
-statement binds all ten shadow names once. The guarantee covers
+statement binds all ten shadow names once. Because SQLite can hand a row to the
+application before that post-traversal verification completes, a lazily projected
+row re-checks the same evidence when it is requested; the cheap path and its
+stamp fallback are described in the same section. The guarantee covers
 changes observed after both stamps are captured; a write that lands before the
 captures complete is absorbed into the operation's snapshot (an enumerated
 unsupported-state behaviour). Cursors retain a SQLite snapshot anchor; close them
@@ -720,10 +730,11 @@ that lives between `knn_search` calls, in owned Rust buffers on the connection's
 `DiskAnnTable`. It keeps Format 6's on-disk layout, descriptor and query
 semantics exactly: no format bump, no new SQL or DDL option, no new PRAGMA for the
 application, and no background thread.
-It retains **zero** SQLite handles across queries - no `Statement`, no
-incremental BLOB handle, no `Connection` - so every handle a query opens is
-finalized or closed before that query returns, and a cache never shares state
-between connections.
+The cache itself retains **zero** SQLite handles across queries - no `Statement`,
+no incremental BLOB handle, no `Connection` - and never shares state between
+connections. Phase 4's [retained query
+statements](#retained-query-statements) are a separate, read-only pool of prepared
+statements on the same table, sized from a disjoint slice of the same budget.
 
 What a connection keeps, lazily, for the one published generation its queries
 actually read:
@@ -749,7 +760,8 @@ including a fully warm one:
 * the exact canonical FP32 authority for every returned row: the top-`R`
   `RerankPoint` read (or the `NodeScore` read on `quantization=none`), the
   `entries` creation/retirement interval, agreement with `generation_retired`,
-  the `current` mapping, and the `ExactPoint` projection.
+  the `current` mapping, and - only when the statement selects the vector column -
+  the lazy `ExactPoint` projection.
 
 A cached slab or adjacency list is therefore a navigation hint: it can change
 which nodes the traversal reaches and scores, never a returned rowid, a liveness
@@ -827,6 +839,179 @@ window that remains - a page overwrite that moves none of those stamps - is
 enumerated in
 [Payload authority and unsupported shadow edits](#payload-authority-and-unsupported-shadow-edits).
 
+### Lazy vector projection
+
+Phase 4 (slice 1C) makes the accepted-row vector projection lazy. It is a
+query-path change only: `FORMAT_VERSION` stays `6`, and there is no new SQL
+option, DDL option or PRAGMA.
+
+`xBestIndex` tells the query whether the statement references the vector column.
+When it does not - `SELECT rowid, distance`, the measured warm shape - `knn_search`
+returns a projection-free row set: `x_column(COL_VECTOR)` is never invoked, no
+`ExactPoint` vector read runs, and no per-row `Vec<u8>` projection buffer is
+allocated. When it does - `SELECT rowid, embedding, distance`, `SELECT *` - each row
+is resolved the first time SQLite asks for it, inside the cursor's open
+`snapshot_anchor`, under the callback guard, with:
+
+* **A one-row repeat cache.** A second reference to the same row's vector
+  (`SELECT rowid, embedding, length(embedding)`) is served from the row buffer just
+  read - zero extra SQL and zero extra owner visits - so the reader executes once
+  per projected row, not once per reference.
+* **Atomic `max_visits` admission before the first projected row.** The first
+  `x_column(COL_VECTOR)` call for a row checks
+  `remaining_visits >= results.len() - current` before the row is emitted (at row 0
+  that is `results.len()`), so an exhausted budget fails with `SQLITE_TOOBIG` and
+  **zero rows served** instead of a truncated result set. Post-filtered queries are
+  the documented exception: SQLite calls `x_column` only for rows its `WHERE` clause
+  keeps, so a post-filter that excludes every row never charges a projection and
+  returns `[]` cleanly, while a post-filter that skips the leading rows admits
+  exactly the rows it still projects.
+* **A fast mid-cursor mutation guard.** Rows can reach the application before the
+  post-traversal stamp verification completes, so each lazily projected row
+  re-checks the same evidence: `sqlite3_total_changes64` first (a pure memory read,
+  no SQL), then the retained `PRAGMA <schema>.schema_version`. A same-connection
+  DML or shadow-table DDL between `x_filter` and `x_column` moves one of them and
+  fails closed with `SQLITE_BUSY` after evicting the retained statements and the
+  navigation cache. The ten-table `ShadowStamp` runs only when `schema_version`
+  moved, is unavailable, or a host authorizer answered `SQLITE_AUTH`; that keeps a
+  projected warm query at one cheap pragma read per row instead of a ten-table
+  scan. A cross-connection WAL commit moves neither stamp on this connection and is
+  isolated by the open read snapshot, exactly as for an unprojected query. The
+  threat-model window is unchanged in kind: a host that writes
+  `PRAGMA schema_version = N` directly to the schema cookie is performing
+  documented SQLite corruption, which is outside the supported surface (see
+  [Payload authority and unsupported shadow edits](#payload-authority-and-unsupported-shadow-edits)).
+* **The eager path's validation, unchanged.** The read still proves generation
+  identity, the reranked entry id on a quantized route, the canonical interval,
+  the exact committed byte length, and vector finiteness before any byte reaches
+  SQLite.
+
+Any error from a lazily projected row - the admission check's `SQLITE_TOOBIG`, the
+guard's `SQLITE_BUSY`, an identity/type/length/finiteness `SQLITE_CORRUPT`, or a
+transient BLOB or I/O error - evicts the connection's retained query statements
+(and `SQLITE_BUSY` from the mid-cursor mutation guard also evicts the navigation
+cache). The pool has that one eviction point in the projection path, so no
+`x_column(COL_VECTOR)` failure can leave retained statements describing a read set
+this cursor can no longer prove; advancing the Tier-B epoch also makes `x_close`
+finalize a leased anchor instead of returning it.
+
+`select_rowids()` - the rowid-equality and `IN` path - keeps its eager projection,
+so its admission math and results are unchanged.
+
+**`quantization=none` keeps its D10 checks and its visit count.** On the unquantized
+non-fallback traversal route the scored candidates come from a two-table
+node/entries read that never joins `diskann_current`, so a deleted or repointed
+`current` row used to be observed only while projecting. The query now proves that
+membership itself before any row is emitted, with one **vector-less
+`QSLOT_CURRENT_VERIFY` read** (`exact_sql(table, true, false)`) per accepted winner,
+charging one owner visit each. That keeps D10's `current`-membership rows identical
+on `SELECT rowid, distance` - a deleted or repointed `current` row still fails closed
+with `SQLITE_CORRUPT` - and sets `current_verified_in_filter`, so a projected
+`quantization=none` query does **not** charge those visits a second time in
+`x_column`: the pinned total stays `expansions + 2*scored + decision + 2*k` for both
+statement shapes. The small trade-off is one extra vector-less check per winner
+even when the vector column is selected. The quantized, `exact_route` and
+three-table `fallback` routes already validate `current` while reranking or reading,
+so they run zero `QSLOT_CURRENT_VERIFY` reads.
+
+**`ExactUnfiltered` and `NodeExpand` are lazy too.** `ExactUnfiltered` is no longer
+part of the graph reader plan; it is prepared only for the exact route (`rowid = ?`,
+a small `IN` set, or a count covering the eligible set) or when a traversal
+shortfall actually needs the exact stream. `NodeExpand` is deferred on a warm
+navigation-cache hit until a cold traversal or an adjacency miss requests
+neighbours. A normal graph query therefore prepares neither, cold or warm.
+
+### Retained query statements
+
+Phase 4 (slice 1E) keeps a small pool of **read-only** prepared statements on the
+connection's `DiskAnnTable`, so a warm query re-executes them instead of compiling
+them again. It is still zero on-disk change: `FORMAT_VERSION` stays `6`, and no SQL,
+DDL or PRAGMA surface is added for the application.
+
+The pool holds thirteen slots, every one a `SELECT` or a read-only `PRAGMA` - no
+DML, and no borrowed pointer survives a callback:
+
+| Tier | Slots | Statements |
+|---|---|---|
+| A - per-route readers | 0-5 | `NodeExpand`, `RerankPoint`/`NodeScore`, `NodeIdentity`, `ExactUnfiltered`, `ExactPoint`, `CURRENT_VERIFY` |
+| B - setup | 6-12 | metadata anchor, ten-table shadow stamp, generation, retired count, `PRAGMA data_version`, `PRAGMA schema_version`, frozen-root score |
+
+`QSLOT_ROOT_SCORE` is the one Tier-B slot that is not a setup read: it is admitted
+lazily from the exact FP32 traversal, so a warm `quantization=none` query neither
+prepares nor finalizes it, and a quantized route never touches it because its root
+is scored from the setup-time code distance.
+
+**Lifecycle.** A slot's statement is taken out of the pool before it is stepped and
+returned only after it drains to `DONE`; any error finalizes it instead. A cold
+route reader is never admitted mid-operation: the query steps it from an
+operation-local staged list that touches neither the pool nor the retained gauge,
+and `commit_query_statements()` admits those staged readers - Tier-A before
+Tier-B, inside `admitted_cap` - only after `MutationGuard::verify()` has proved the
+snapshot did not move. A failed, demoted, disabled or never-admitted operation
+finalizes every staged statement instead, so a staged statement is either committed
+by a verified operation or closed by the one that staged it. The
+metadata anchor is the one statement held across rows: the cursor keeps it open on
+`Step::Row` while it serves rows, and `x_close`/`x_filter` return it through
+`Statement::reset_read_anchor()` - a narrow reset that accepts `Ready | Row | Done`
+and still rejects `Failed`. Resetting it returns `sqlite3_txn_state` to `NONE`, so
+`vectorlite_index_build`'s transaction-free guard, `DROP TABLE`, `VACUUM` and
+`DETACH` keep working after a cursor closes. An anchor is put back only when the
+Tier-B epoch still matches the `AnchorLease { tier_b_epoch, bytes }` the cursor
+holds; otherwise it is finalized and the retained gauge drops by exactly one, so a
+lease can never credit bytes an eviction already reclaimed.
+
+**Budget: two strictly disjoint tiers.** Retained statements are paid for inside
+`cache_bytes` from the same post-reader surplus the navigation cache uses, and the
+split happens *before* `open_navigation()` opens the cache:
+
+```text
+raw_surplus >= 2 * cursor.remaining():   tier_b_budget = cursor.remaining()
+                                        nav_surplus  = raw_surplus - tier_b_budget
+                                        admitted_cap = tier_a_bytes + tier_b_budget
+raw_surplus <  2 * cursor.remaining():   tier_b_budget = 0
+                                        nav_surplus  = raw_surplus
+                                        admitted_cap = tier_a_bytes
+```
+
+On a normal budget - a 64 MiB `cache_bytes` table leaves a surplus far above
+`2 * cursor.remaining()` - the setup statements get the whole remaining Tier-A
+allowance reserved first (the six setup and pragma slots measured 66,704 B of
+`MEMUSED` on the campaign host, well inside the 256 KiB reader reserve) and the
+cache receives only what is left, so a live Tier-B slot and a cache entry can never
+overlap during traversal. On a tight budget no Tier-B statement is retained:
+Tier-B is evicted before the cache opens and the cache receives every surplus byte,
+while Tier-A readers keep the query's ordinary reader allowance. A lazily admitted
+`ExactPoint` is capped by `admitted_cap`, so it can never encroach on the reserved
+Tier-B space or on the cache.
+
+**Eviction and mutual exclusion.** The pool is finalized and its Tier-B epoch
+advanced whenever the retained read set is invalidated: `arm_writer`,
+`suppress_writer_retention`, `select_rowids`, `destroy`, `rename`, `Drop`, a forced
+demotion, the Debug `vectorlite_test_force_query_readers_off()` hook, the routes
+that never probe an entry (no published generation, an empty result,
+`graph.fallback`, a zero reader allowance), and any query error including
+`SQLITE_BUSY`. The pool never coexists with the write path's
+`WriterStatements`: every writer arm or suppression finalizes it first, and a query
+releases the writer set before it starts. Multi-cursor self-joins and
+`SQLITE_TXN_WRITE` queries still work - a second cursor gets a transient anchor that
+is finalized on its own `x_close`, and read-only slots can be reused inside an outer
+write transaction because resetting a statement cursor neither commits nor aborts
+it.
+
+**Metering and degradation.** `MEMUSED` is sampled once per admitted statement and
+re-measured only when SQLite reports a transparent reprepare (the statement's
+`reprepares()` counter moved), with the largest statement demoted first - Tier-B
+before Tier-A - if the envelope grew; a re-measure that cannot produce a sample
+finalizes that statement. A host authorizer that denies
+`PRAGMA <schema>.data_version` or `PRAGMA <schema>.schema_version` with
+`SQLITE_AUTH` makes the pool drop that slot and degrade to the uncached Format 6
+path instead of failing the query.
+
+Everything authoritative is still read per query: the snapshot anchor, the mutation
+stamps, the generation, the retired set, and every returned row's canonical FP32
+rerank and projection all come from SQLite, and the pool retains no vector, rowid
+or liveness decision of its own.
+
 ## Payload authority and unsupported shadow edits
 
 Format 6 splits payload authority by field, independently of the route:
@@ -889,7 +1074,12 @@ the rows below state what Format 6 does instead and where, if anywhere, the stat
 is caught. Phase 3's [navigation cache](#cross-query-navigation-cache) stores
 copies of navigation bytes and adds no authority of its own: it can only extend
 the window in which a hint that was already read is reused, and the last two rows
-enumerate where that window is not closed.
+enumerate where that window is not closed. Phase 4's
+[retained statements](#retained-query-statements) and
+[lazy projection](#lazy-vector-projection) add no authority either: a retained
+statement compiles the same SQL and executes it against the same snapshot, and a
+lazily projected row re-checks this connection's mutation stamps when it is
+requested.
 
 | Unsupported state | Format 6 behaviour | Limit / where caught |
 |---|---|---|
@@ -898,7 +1088,7 @@ enumerate where that window is not closed.
 | `current` row deleted or repointed without retiring the version | on a quantized generation all top-`R` reranked candidates validate `c.entry_id == n.entry_id` **before truncation to `k`**, so a deleted or repointed `current` row fails closed with `SQLITE_CORRUPT` even when the affected candidate is a runner-up that would not be returned; the `k` projected rows are validated again. `quantization=none` keeps Format-5's projection-time detection; exact point/`IN` probes observe the edit and exclude the row; an unfiltered exact scan fails closed on its population/identity checks; the three-table fallback observes the edit | documented divergence: the traversal route no longer joins `current` per neighbour, which is exactly the join this format removes; quantized generations additionally observe it on the whole top-`R` set |
 | Count-changing tamper with `generation_retired` or the generation counters | graph-route queries fail closed with `SQLITE_CORRUPT` at the operation-start count invariant. `load_retired` additionally joins `generation_retired` to the published node on `(generation_id, entry_id)` and fails closed on a swapped `native_local_id`, a missing node, a non-`state=0` node or an out-of-range id (this join costs nothing when `retired_count == 0`); exact routes keep their `current`/population behaviour | a **count-preserving** substitution of one retired id for another passes the count, but the substituted node's rerank validates its own set membership, so it is never returned; navigation-only misclassification of a bridge is recall-only |
 | Published node row deleted, then traversed | `SQLITE_CORRUPT` on the actual adjacency/state/identity read (the start point's vector for the frozen root); on a quantized generation a deleted row that reaches top-`R` also fails the rerank node read | a deleted edge target the traversal never visits or scores can go unobserved; import validated every adjacency id. A live row's vector column is not query authority on the traversal route; the fallback's role check still requires it to be NULL |
-| Reentrant same-connection write, or shadow-object-relocating DDL (rename, drop, CTAS recreation) during an operation | fails closed with `SQLITE_BUSY` and no rows, from the two stamps: SQLite's total-change counter and a shadow-schema `(count, sum(rootpage))` stamp over the ten shadow names | the guarantee covers changes observed after both stamps are captured; a write that lands before the captures complete is absorbed (next row) |
+| Reentrant same-connection write, or shadow-object-relocating DDL (rename, drop, CTAS recreation) during an operation | fails closed with `SQLITE_BUSY` and no rows, from the two stamps: SQLite's total-change counter and a shadow-schema `(count, sum(rootpage))` stamp over the ten shadow names. A lazily projected row re-checks the same evidence when SQLite requests it, so a write between `x_filter` and `x_column` also fails closed with `SQLITE_BUSY` - after any rows SQLite already emitted | the guarantee covers changes observed after both stamps are captured; a write that lands before the captures complete is absorbed (next row) |
 | Write landing between the metadata anchor opening and the completed stamp captures | absorbed into the operation's snapshot: the query runs on a self-consistent post-write state instead of `SQLITE_BUSY`. The pinned fixture's outcome is the traversal route accepting a row whose accepted-row projection then fails closed | other collateral outcomes, including ordinary SQL errors, remain possible in this window |
 | Root-preserving shadow-definition change (column rename, `ADD COLUMN ... GENERATED ... VIRTUAL` substitution) | the stamps do not move; routes that read the altered column serve the substituted values, while a substitution on the no-longer-query-read live vector column changes no served row - so there is **no** wrong-rows guarantee for this class. In Format 6 both `NodeScore` (two-table) and `RerankPoint` (three-table) cross-check `e.public_rowid == n.public_rowid`, so a generated substitution on `graph_nodes.public_rowid` fails closed with `SQLITE_CORRUPT` during scoring/rerank even when the query is unprojected, not only at the accepted-row projection | enumerated undetected divergence for every other substituted column; a fresh statement after the change fails closed through the schema validation |
 | Permutation of shadow-table names that preserves the aggregate `rootpage` sum (for example an `entries`<->`current` swap) | for the pinned `entries`<->`current` swap the swapped `entries` name has no `vector`/`created_revision` column, so the vector-bearing exact-point, small-`IN`, unfiltered-exact and three-table fallback plans all fail closed at the collateral reprepare with an ordinary `no such column` SQL error and serve no rows (the pre-lean stale-row outcome required the inline-vector payload); a permutation that preserves every column a route reads can still compile and is not detected | enumerated undetected divergence; deterministic probes pin every documented outcome per route |
@@ -930,6 +1120,13 @@ avoid overflow in graph distances, L2 inputs require squared norm no greater tha
 computed distances are errors. These DiskANN checks do not change HNSW's numeric
 policy.
 
+The per-vector finiteness check is an 8-wide bitwise IEEE-754 exponent test
+(`EXP_MASK = 0x7f80_0000`): a value is `±Infinity` or a `NaN` exactly when every
+exponent bit is set, so one AND per lane proves finiteness with no floating-point
+comparison at all. It is pure safe Rust - zero `unsafe`, zero FFI - and exactly
+equivalent to the previous per-element scan across every bit pattern (`±0.0`,
+subnormals, normals, `±Infinity`, quiet and signaling `±NaN`).
+
 ## Memory and limits
 
 `cache_bytes` is an **adapter/query workspace** budget: admitted result sets,
@@ -952,18 +1149,24 @@ adjacency, no vector), **NodeIdentity** (published node identity columns only - 
 smallest prefix, used for state/role checks, carry misses and decision reads), the
 two indexed exact shapes that join canonical `entries` and `current` -
 **ExactUnfiltered** and the **ExactPoint** shape shared by point probes, `IN`
-probes and the accepted-row projection - and **Slot 1**, whose prepared form
-depends on the declared policy. With `quantization=none` Slot 1 is a 9-column
-two-table **NodeScore** read (published node left-joined to canonical `entries`,
-no `current` join), so exact-FP32 traversal scores a candidate in one statement.
+probes and the lazy accepted-row projection - and **Slot 1**, whose prepared form
+depends on the declared policy. A sixth read is the vector-less
+**CURRENT_VERIFY** variant of the point shape, used only by the unquantized
+non-fallback traversal to prove `current` membership for its accepted rows (see
+[lazy vector projection](#lazy-vector-projection)). With `quantization=none` Slot 1
+is a 9-column two-table **NodeScore** read (published node left-joined to canonical
+`entries`, no `current` join), so exact-FP32 traversal scores a candidate in one
+statement.
 With `quantization != none` Slot 1 is a 10-column three-table **RerankPoint** read
 (node, canonical `entries`, `current`) used by the exact top-`R` rerank, and
 reused without the `current` requirement when a quantized generation declines its
 code slice or stores an `effective_kind = 0` fallback, so the exact-FP32 path
 keeps Format 5's projection-time semantics and never costs a second prepare. Every
-reader is retained only for the duration of one operation and finalized before it
-returns. When a shape cannot be prepared or admitted, that shape silently falls
-back to its scalar prepare/step/finalize path, so admission never changes results.
+reader is used for the duration of one operation; unless a read-only statement is
+kept by the [retained query statement](#retained-query-statements) pool after it
+drains, it is finalized before the query returns. When a shape cannot be prepared
+or admitted, that shape silently falls back to its scalar
+prepare/step/finalize path, so admission never changes results.
 
 The graph route admits two more operation-local shapes from the same allowance:
 
@@ -981,11 +1184,15 @@ The graph route admits two more operation-local shapes from the same allowance:
   admission for anything else - and the final loop performs ordinary charged
   identity reads instead; correctness and visit totals are unchanged either way.
 
-The reader shapes and the retired set are cleared at operation end: no admitted
-reader, statement or BLOB handle survives the query that opened it, and no
-canonical vector payload is retained between queries. The only cross-query state is
-the [bounded navigation cache](#cross-query-navigation-cache) described below,
-which holds non-authoritative code and adjacency buffers.
+The reader shapes and the retired set are released at operation end: no admitted
+reader, BLOB handle or bound value survives the query that opened it, and no
+canonical vector payload is retained between queries. A read-only statement may
+outlive the query in the Phase 4
+[retained query statement](#retained-query-statements) pool, but only as compiled
+SQL - never with a row, a bound value or a handle lease - and that pool is
+finalized at every invalidation boundary. The other cross-query state is the
+[bounded navigation cache](#cross-query-navigation-cache) described below, which
+holds non-authoritative code and adjacency buffers.
 
 **The quantizer slice is admitted separately, after the readers.** The reader
 bound and policy above are unchanged; a quantized generation then uses its own
@@ -1032,6 +1239,21 @@ the current ceiling before it is reused. Because the cache lives strictly inside
 this surplus, `cache_bytes` stays the same adapter/query workspace budget it was
 in Format 6 - still not an RSS cap, and still the only knob.
 
+Phase 4's read-only retained statements are paid for from the same post-reader
+surplus, but the two slices are decided before the cache is admitted, so they can
+never overlap (see [retained query statements](#retained-query-statements)):
+
+```text
+owner + readers + core floor + REPREPARE_HEADROOM + pinned retired + carry
+    + per-query scratch + Tier-B statements + cached navigation bytes
+    <= cache_bytes
+```
+
+A normal budget reserves the setup/pragma slice first and hands the cache only the
+remainder; a tight budget retains no statement and gives the cache the whole
+surplus. A lazily admitted `ExactPoint` is bounded by the statement slice's own
+`admitted_cap`, so it cannot spend a byte the cache already owns.
+
 The build has a separate, explicit `memory_budget_bytes` covering the owned
 snapshot copy, native provider storage (including the frozen dense buffer), graph
 and construction scratch, extraction overlap and the retained candidate. It is an
@@ -1065,7 +1287,7 @@ the host asserts the identity
 ```
 total statement executions == setup reads + expansions + scored candidates
                             + decision reads + rerank reads + projection reads
-                            + cache-key probes
+                            + current-membership checks + cache-key probes
 ```
 
 for the route under test, where
@@ -1092,9 +1314,16 @@ for the route under test, where
   `(4*k).max(L)` for PQ, capped at the eligible count - and zero on
   `quantization=none`, on a declined quantizer slice and on an
   `effective_kind = 0` fallback;
-* **projection reads** are the accepted-row projections. Every public
-  `knn_search(embedding, ...)` references the vector column, so the adapter
-  always materializes each accepted row and this term equals k.
+* **projection reads** are the accepted-row vector projections, and they are
+  lazy: `SELECT rowid, distance` never references the vector column, so this term
+  is 0 and no `ExactPoint` read runs. A statement that does reference it resolves
+  each distinct row once - a repeated reference on the same row costs nothing - so
+  the term equals the number of rows actually projected (k for an un-filtered
+  query, fewer when a post-filter drops rows);
+* **current-membership checks** are the vector-less `QSLOT_CURRENT_VERIFY`
+  executions of the unquantized non-fallback traversal: exactly k, one per accepted
+  winner. They are 0 on the quantized, `exact_route` and three-table `fallback`
+  routes, which already validate `current` while scoring or reading.
 
 Admitting and loading the retired set, admitting the carry, admitting the
 quantizer slice and loading or streaming codes charge no owner visits. The carry
@@ -1115,14 +1344,24 @@ quantized:          expansions + 2*scored + decision + rerank_reads
 where `scored` counts scored candidates - that owner-visit charge is unconditional,
 whether the bytes came from SQLite or from the navigation cache - `decision` is the
 number of post-processing decisions (`<= L` when the liveness hint is available), and
-`rerank_reads` is the number of exact rerank reads. Every visit is checked
+`rerank_reads` is the number of exact rerank reads. On `quantization=none` the
+`2*k` term is projection-independent: the filter phase's k vector-less
+current-membership checks are not charged a second time when the vector column is
+selected. Every visit is checked
 against `max_visits`, so a tight `max_visits` fixture still fails closed with
-`SQLITE_TOOBIG`. `MEMUSED` sampling is reprepare-gated: one sample at admission,
-then a re-measure only when a statement's `reprepares()` value changes, so an
-unchurned query performs a single sample per admitted shape (the native fixture
-asserts `1 <= memused_samples <= 16`). On a completed query
-`prepares == finalizes` and `blob_opens == blob_closes` after the cursor closes,
-on success, on a deterministic forced-error query and on every fallback query.
+`SQLITE_TOOBIG`; with a lazy projection the admission check runs before the first
+projected row, so an exhausted budget emits no row at all. `MEMUSED` sampling is
+reprepare-gated: one sample at admission, then a re-measure only when a statement's
+`reprepares()` value changes, so a cold query performs a single sample per admitted
+shape (the native fixture asserts `1 <= memused_samples <= 16`) and a warm query
+that reuses every retained slot samples nothing (`memused == 0`). Statement
+bookkeeping is the exact conservation law
+`prepares + retained_before == finalizes + retained_after` on every measured
+window - cold, warm, uncached, projected, error and fallback - and over a full
+connection lifetime ending at `sqlite3_close()` the totals balance
+(`total prepares == total finalizes`, retained gauge back at 0).
+`blob_opens == blob_closes` holds after the cursor closes, on success, on a
+deterministic forced-error query and on every fallback query.
 
 Phase 3 adds eight navigation-cache counters and one test hook, all Debug-only:
 `vectorlite_test_nav_cache_hits`, `..._misses`, `..._evictions`,
@@ -1132,18 +1371,36 @@ connection's live entry for one operation so a measurement takes the uncached
 Format 6 path. The eight counters reset with the other query counters, so a
 per-query delta starts at zero.
 
+Phase 4 adds five more Debug-only symbols for the retained statement pool:
+`vectorlite_test_query_stmt_hits` (reused retained slots),
+`..._misses` (cold prepares admitted into the pool), `..._evictions` (evictions
+that finalized at least one slot), `..._retained` (the live process-wide gauge of
+retained statements) and `vectorlite_test_force_query_readers_off()`, which
+finalizes the pool for one operation so a measurement takes the per-query
+prepare/finalize path. Hits, misses and evictions reset with the other query
+counters; `retained` is a live gauge and is never zeroed, which is what makes the
+conservation law `prepares + retained_before == finalizes + retained_after`
+checkable per window and `retained == 0` checkable after the last connection
+closes. All of them are compiled out of Release builds, so a Release artifact
+exports no `vectorlite_test_` symbols at all.
+
 The native host pins the warm and cold shapes with them. A cold query on a freshly
 published or freshly invalidated table records `nav_cache_misses == 1`, a
 non-zero `nav_cache_adj_misses` and a non-zero `nav_cache_bytes` - plus
 `nav_cache_slab_misses` and `code_slab_blob_reads` on a quantized generation -
-with `setup == 9` and balanced `prepares == finalizes` and
-`blob_opens == blob_closes`. Repeating the same query warm records
+with `setup == 9`, a balanced statement window and `blob_opens == blob_closes`.
+Repeating the same query warm records
 `nav_cache_hits == 1`, adjacency hits equal to the expansions, slab hits with
 zero slab misses and zero code-slab reads, `node_expand == 0`,
-`blob_opens == 0`, `setup == 8`, and bit-identical rows. Running the same query under `force_nav_cache_off()` records
+`blob_opens == 0`, `setup == 8`, zero prepares and finalizes, `memused == 0`,
+`query_stmt_hits > 0`, `retained_after == retained_before > 0`, and bit-identical
+rows. The same statement shape with `embedding` selected adds `projection == k`
+and, on its warm repeat, `prepares == 0` from the retained `ExactPoint`. Running
+the same query under `force_nav_cache_off()` records
 one eviction, a zero byte gauge and no cache hits or misses while Format 6's bulk
-load, memoized BLOB and streaming paths run, which is how that coverage stays
-pinned. Release artifacts export none of these symbols.
+load, memoized BLOB and streaming paths run; `force_query_readers_off()` likewise
+records zero retained statements and takes the per-query prepare path, which is how
+that coverage stays pinned. Release artifacts export none of these symbols.
 
 ### Performance tuning (SQLite PRAGMAs)
 
@@ -1315,17 +1572,118 @@ These are single-host, warm-cache measurements on one Apple M4, not a platform,
 cold-disk or beyond-RAM claim, and not evidence of execution on any other CPU, OS
 or storage.
 
+### Measured query latency (Phase 4 lazy projection & retained statements, experimental, one host)
+
+The Phase-4 campaign repeated the same protocol on the same host - Apple M4,
+macOS arm64, Release build, file-backed WAL/`synchronous=FULL`, host-default
+`cache_size = -2000` and `mmap_size = 0` with no host PRAGMA added on either side,
+100 seeded queries (seed 43), k=10, degree 32, build list 100,
+`quantization=auto`, five interleaved AB/BA pairs `A1 B1 B2 A2 ...`, median of
+per-run p50 - and compared the frozen Phase-3 artifact (`cb6e7e7e...`, artifact
+SHA-256) with the Phase-4 candidate (`27e6880d...`) in the same session.
+Warm-connection `SELECT rowid, distance` p50 in milliseconds, reproduced exactly
+as the campaign recorded them (no zero-padding), with p95 and the speedup against
+Phase 3:
+
+| Cell | L | Phase 3 p50 | Phase 4 p50 | Speedup | Phase 3 p95 | Phase 4 p95 | Recall@10 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 3,000 x 128 | 10 | 0.166 | 0.077 | 2.14x | 0.186 | 0.095 | 0.537 |
+| 3,000 x 128 | 50 | 0.226 | 0.136 | 1.67x | 0.243 | 0.16 | 0.906 |
+| 3,000 x 128 | 100 | 0.284 | 0.194 | 1.47x | 0.314 | 0.211 | 0.980 |
+| 10,000 x 128 | 10 | 0.184 | 0.093 | 1.98x | 0.204 | 0.108 | 0.337 |
+| 10,000 x 128 | 50 | 0.257 | 0.164 | 1.57x | 0.292 | 0.184 | 0.710 |
+| 10,000 x 128 | 100 | 0.339 | 0.242 | 1.4x | 0.373 | 0.284 | 0.863 |
+| 10,000 x 768 | 10 | 0.241 | 0.14 | 1.72x | 0.28 | 0.164 | 0.230 |
+| 10,000 x 768 | 50 | 0.331 | 0.228 | 1.45x | 0.43 | 0.266 | 0.540 |
+| 10,000 x 768 | 100 | 0.429 | 0.324 | 1.32x | 0.577 | 0.379 | 0.710 |
+
+All nine cells met their pre-registered gates (1.50x, 1.35x and 1.25x at L=10, 50
+and 100) - **1.32x to 2.14x faster than Phase 3** - and Recall@10 was identical on
+all nine cells (0.0000 delta).
+
+Proving that the removed work changed no answer: across `auto|sq8|sq4|pq|none`,
+`l2|cosine`, all three datasets and L=10/50/100, **54,000** returned distances and
+**27,000** projected vector payloads were compared against the frozen Phase-3
+artifact and the extension's exact canonical FP32 route with **0 mismatches**.
+
+Selecting the vector column (`SELECT rowid, embedding, distance`) was measured on
+its own and also improved, even though it pays one point read per row:
+
+| Cell | L | Phase 3 p50 | Phase 4 p50 | Speedup |
+|---|---:|---:|---:|---:|
+| 10,000 x 128 | 10 | 0.1821 | 0.1158 | 1.572x |
+| 10,000 x 128 | 100 | 0.3591 | 0.2893 | 1.242x |
+| 10,000 x 768 | 10 | 0.2351 | 0.1622 | 1.449x |
+| 10,000 x 768 | 100 | 0.4239 | 0.3484 | 1.217x |
+
+`quantization=none` improved on every one of the nine cells - by **1.04x to 1.193x** -
+so the exact-FP32 route, including its new vector-less current-membership pass, did
+not regress:
+
+| Cell | L=10 | L=50 | L=100 |
+|---|---:|---:|---:|
+| 3,000 x 128 | 0.5723 -> 0.4797 (1.193x) | 1.5148 -> 1.4031 (1.08x) | 2.2427 -> 2.106 (1.065x) |
+| 10,000 x 128 | 0.8475 -> 0.7551 (1.122x) | 2.4775 -> 2.359 (1.05x) | 4.054 -> 3.8973 (1.04x) |
+| 10,000 x 768 | 1.0519 -> 0.9007 (1.168x) | 3.0784 -> 2.7893 (1.104x) | 5.0525 -> 4.6071 (1.097x) |
+
+A fresh connection still pays for its first query, and slightly less than Phase 3
+did: over 25 interleaved fresh-connection samples per cell, query #1 at
+10,000 x 128 measured **0.6755 vs 0.7224 ms (1.069x)** at L=10 and
+**1.0767 vs 1.097 ms (1.019x)** at L=100, and at 10,000 x 768
+**0.7698 vs 0.8382 ms (1.089x)** at L=10 and **1.4558 vs 1.4886 ms (1.023x)** at L=100 -
+inside the 5% non-regression bound.
+
+On the same host and artifact (`27e6880d...`, WAL/`synchronous=FULL`, default
+2 MiB SQLite cache, `k=10`, L2, warm connection), Phase-4 DiskANN compares against
+SQLite SIMD brute-force (`SELECT id, vector_distance(vec, ?, 'l2') AS d FROM bf
+ORDER BY d LIMIT 10`), pure in-RAM NumPy brute-force, and DiskANN's own SQLite
+exact-scan route (`L = N`) as follows (p50 in milliseconds):
+
+| Dataset | SQLite SIMD BF | NumPy RAM BF | DiskANN exact (`L=N`) | Phase 4 L=10 (vs SQL BF / NumPy) | Phase 4 L=50 (vs SQL BF / NumPy) | Phase 4 L=100 (vs SQL BF / NumPy) |
+|---|---:|---:|---:|---:|---:|---:|
+| 3,000 x 128 | 0.220 | 0.146 | 2.082 | 0.073 (3.0x / 2.0x) | 0.132 (1.7x / 1.1x) | 0.183 (1.2x / 0.8x) |
+| 10,000 x 128 | 1.220 | 0.501 | 10.652 | 0.090 (13.6x / 5.6x) | 0.168 (7.3x / 3.0x) | 0.239 (5.1x / 2.1x) |
+| 10,000 x 768 | 6.180 | 3.085 | 21.267 | 0.148 (41.7x / 20.8x) | 0.274 (22.5x / 11.3x) | 0.377 (16.4x / 8.2x) |
+
+Ingestion and deferred index-build timings from the same 5-run Phase-4 campaign
+(128 rows per `COMMIT` under `synchronous=FULL`, `degree=32`,
+`build_list_size=100`, `quantization=auto`, 5-run medians in seconds):
+
+| Stage | 3,000 x 128 | 10,000 x 128 | 10,000 x 768 |
+|---|---:|---:|---:|
+| Canonical `INSERT` (ingest; 24 / 79 / 79 `FULL` commits) | 0.962 | 3.208 | 3.397 |
+| `prepare` + `snapshot` + `claim` | 0.035 | 0.108 | 0.169 |
+| `build` (owned-RAM DiskANN graph + quantizer) | 0.220 | 0.904 | 3.708 |
+| `import` (stage graph + code slabs) | 0.062 | 0.207 | 0.232 |
+| `validate` (SHA-256 digest verification) | 0.036 | 0.122 | 0.133 |
+| `publish` (atomic metadata swap) | 0.001 | 0.001 | 0.001 |
+| Total maintenance (`prepare` -> `publish`) | 0.373 | 1.416 | 4.396 |
+| End-to-end (ingest + build + publish) | 1.335 | 4.652 | 7.806 |
+
+The ingest duration in this harness is dominated by per-commit macOS `F_FULLFSYNC`
+waits (~41 ms per 128-row `synchronous=FULL` commit; canonical `INSERT` performs no
+graph construction); batching more rows per transaction or using
+`synchronous=NORMAL` in WAL mode removes most of that commit wait, leaving the
+single-threaded RAM graph build as the dominant maintenance cost.
+
+These are single-host, warm-cache measurements on one Apple M4, not a platform,
+cold-disk or beyond-RAM claim, and not evidence of execution on any other CPU, OS
+or storage. No gate was relaxed and no host PRAGMA was added on either side.
+
 The SQL surface, the supported-state eligibility rule (published generation plus
-current version), `max_visits` and `cache_bytes` remain unchanged. Query
-readers still exist only for the duration of one operation, and there is no
+current version), `max_visits` and `cache_bytes` remain unchanged. There is no
 cross-query **authoritative** vector or identity cache: metadata, the snapshot
 anchor, the mutation stamps, the retired set, and every returned row's canonical
 FP32 rerank and projection are read through SQLite on every query, so each query
-observes its own snapshot. The only state that outlives a query is the
-[bounded navigation cache](#cross-query-navigation-cache) - non-authoritative
+observes its own snapshot. Two kinds of state outlive a query, and neither carries
+authority: the [bounded navigation cache](#cross-query-navigation-cache) -
+non-authoritative
 quantizer parameters, packed code slabs and 4-byte adjacency lists, held in owned
-Rust buffers per connection inside `cache_bytes`, and dropped or bypassed by the
-triggers listed there. When two faults coincide (for example corruption at a node
+Rust buffers per connection inside `cache_bytes` - and the
+[retained query statements](#retained-query-statements) pool, which holds compiled
+read-only SQL that re-executes against the current snapshot and never keeps a row,
+a bound value or a handle lease between queries. Both are dropped or bypassed by
+the triggers listed in their sections. When two faults coincide (for example corruption at a node
 whose visit would also exhaust `max_visits`), the reported error may differ from
 earlier versions. A failing query never returns rows, and on supported states
 stale or superseded versions are never returned; the shadow-edit cases that can

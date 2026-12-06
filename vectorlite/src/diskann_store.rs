@@ -11,7 +11,7 @@ use crate::index_options::DiskAnnOptions;
 use crate::ops;
 use crate::sqlite::{qualified_name, quote_identifier, Connection, Statement, Step};
 use crate::vector_space::{DistanceType, NamedVectorSpace, VectorType};
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, RefCell, RefMut};
 use std::mem::size_of;
 type Result<T> = std::result::Result<T, IndexError>;
 pub(crate) const FORMAT_VERSION: i64 = 6;
@@ -100,6 +100,10 @@ pub(crate) struct DiskAnnTable {
     /// Non-Send retained writer statements, finalized in Drop before the
     /// borrowed host connection can close.
     writer: RefCell<WriterStatements>,
+    /// Connection-scoped retained read-only query statements (D3.2). It is
+    /// evicted by every boundary that invalidates a retained read set, so it can
+    /// never coexist with `writer`.
+    query_stmts: RefCell<QueryStatements>,
     /// Connection-local, strictly non-authoritative navigation cache for the
     /// generation this table last queried (D1). It holds only owned Rust buffers:
     /// no SQLite handle, statement or BLOB survives a query in it.
@@ -118,6 +122,9 @@ impl Drop for DiskAnnTable {
         // before the table (and its connection borrow) goes away. A deferred
         // finalize error is unreportable at this point and a statement is only
         // ever retained after it drained to DONE, so no step error can be lost.
+        // The query pool goes first: its slots may still hold a leased-anchor
+        // gauge credit that only this eviction may release.
+        self.evict_query_statements();
         self.writer.get_mut().evict();
     }
 }
@@ -158,8 +165,54 @@ impl Drop for NavCacheLease<'_> {
 }
 pub(crate) struct QueryRows {
     pub(crate) results: Vec<SearchResult>,
-    pub(crate) vectors: Option<Vec<Vec<u8>>>,
+    pub(crate) projection: QueryProjection,
     pub(crate) anchor: Statement<'static>,
+    /// Set only when the anchor is currently admitted into `QSLOT_META_ANCHOR`
+    /// (or freshly registered for it). `None` marks a transient anchor that
+    /// `x_close`/`x_filter` finalizes without touching the retained gauge.
+    pub(crate) anchor_lease: Option<AnchorLease>,
+}
+
+/// How one query rows result carries its projected vector bytes (D1.1).
+///
+/// `select_rowids()` keeps the eager representation; graph queries let
+/// `x_column(COL_VECTOR)` resolve each row lazily from the cursor's live
+/// snapshot anchor, so a `SELECT rowid, distance` never copies a vector.
+pub(crate) enum QueryProjection {
+    /// No vector projection requested.
+    None,
+    /// Eagerly materialized rows, kept unchanged for `select_rowids()`.
+    Eager(Vec<Vec<u8>>),
+    /// Resolved per row inside `x_column(COL_VECTOR)`.
+    Lazy(LazyProjection),
+}
+
+/// Pure Rust state one cursor needs to resolve a projected vector lazily.
+///
+/// It holds no SQLite handle and no callback context: every read happens inside
+/// the cursor's live `snapshot_anchor` within `x_column(COL_VECTOR)`. T3 fills
+/// these fields in `knn()` and consumes them in `project_lazy_row()`.
+pub(crate) struct LazyProjection {
+    pub(crate) generation_id: u64,
+    pub(crate) source_revision: u64,
+    pub(crate) total_count: u64,
+    pub(crate) eligible_count: u64,
+    pub(crate) root_local_id: Option<u64>,
+    pub(crate) changes_stamp: i64,
+    pub(crate) shadow_stamp: nav_cache::ShadowStamp,
+    pub(crate) schema_version_stamp: Option<i64>,
+    /// Index-aligned with `QueryRows::results`; carries the exact `entry_id`
+    /// scored by a quantized rerank and `None` on other routes.
+    pub(crate) scored_entries: Vec<Option<u64>>,
+    /// Set when `x_filter` already proved current-table membership and charged
+    /// the winning rows' owner visits, so `x_column` must not charge again.
+    pub(crate) current_verified_in_filter: bool,
+    pub(crate) remaining_visits: usize,
+    pub(crate) total_visits_so_far: usize,
+    pub(crate) projection_admitted: bool,
+    /// One-row repeat cache so a second `COL_VECTOR` reference on the same row
+    /// executes no SQL and charges no second visit.
+    pub(crate) cached_row: Option<(usize, Vec<u8>)>,
 }
 /// IDs are committed non-reused allocators; rolled-back IDs never escape SQL.
 #[derive(Clone, Debug)]
@@ -506,6 +559,414 @@ impl WriterStatements {
     }
 }
 
+/// Stable slot numbering for the thirteen retained read-only query statements
+/// (D3.2).
+///
+/// Tier-A slots (0..=5) are the per-route readers admitted inside the query's
+/// reader allowance. Tier-B slots (6..=12) are the setup/pragma statements and
+/// the lazily admitted frozen-root score reader, whose retention is bounded by
+/// the pre-`open_navigation` `tier_b_budget` split. Every slot holds only a
+/// `SELECT` or a read-only `PRAGMA`: no DML and no borrowed pointer ever
+/// survives a callback.
+pub(crate) const QSLOT_NODE_EXPAND: usize = 0;
+pub(crate) const QSLOT_RERANK_POINT: usize = 1;
+pub(crate) const QSLOT_NODE_IDENTITY: usize = 2;
+pub(crate) const QSLOT_EXACT_UNFILTERED: usize = 3;
+pub(crate) const QSLOT_EXACT_POINT: usize = 4;
+pub(crate) const QSLOT_CURRENT_VERIFY: usize = 5;
+pub(crate) const QSLOT_META_ANCHOR: usize = 6;
+pub(crate) const QSLOT_SHADOW_STAMP: usize = 7;
+pub(crate) const QSLOT_GENERATION: usize = 8;
+pub(crate) const QSLOT_RETIRED_COUNT: usize = 9;
+pub(crate) const QSLOT_PRAGMA_DATA_VERSION: usize = 10;
+pub(crate) const QSLOT_PRAGMA_SCHEMA_VERSION: usize = 11;
+/// The frozen root's node-row score read. It is admitted lazily from
+/// `PublishedGraph::score_vector` on the exact FP32 routes, so a warm
+/// `quantization=none` query neither prepares nor finalizes it. Quantized
+/// routes score the root from their setup-time code distance and never touch it.
+pub(crate) const QSLOT_ROOT_SCORE: usize = 12;
+/// Total read-only query slots (Tier-A plus Tier-B).
+pub(crate) const QUERY_SLOTS: usize = 13;
+/// First Tier-B slot: slots at or above this index are setup/pragma reads.
+pub(crate) const QUERY_TIER_A_SLOTS: usize = 6;
+
+/// Compile-time slot map: every slot index appears exactly once, at its own
+/// position, so the numbering above can never drift or collide while T3 wires
+/// the slots into the query path.
+const _: [usize; QUERY_SLOTS] = [
+    QSLOT_NODE_EXPAND,
+    QSLOT_RERANK_POINT,
+    QSLOT_NODE_IDENTITY,
+    QSLOT_EXACT_UNFILTERED,
+    QSLOT_EXACT_POINT,
+    QSLOT_CURRENT_VERIFY,
+    QSLOT_META_ANCHOR,
+    QSLOT_SHADOW_STAMP,
+    QSLOT_GENERATION,
+    QSLOT_RETIRED_COUNT,
+    QSLOT_PRAGMA_DATA_VERSION,
+    QSLOT_PRAGMA_SCHEMA_VERSION,
+    QSLOT_ROOT_SCORE,
+];
+
+/// One retained read-only query statement plus the budget evidence around it.
+pub(crate) struct RetainedQueryStmt {
+    pub(crate) statement: Statement<'static>,
+    /// MEMUSED at admission, refreshed after any transparent reprepare.
+    pub(crate) bytes: usize,
+    /// REPREPARE counter sampled at that measurement.
+    pub(crate) reprepares: i32,
+}
+
+/// Accounting proof that one checked-out `QSLOT_META_ANCHOR` is still retained.
+///
+/// A lease is valid only while the table's Tier-B epoch is unchanged: every
+/// `evict()`/`evict_tier_b()` advances it so a cursor that still holds an
+/// anchor finalizes instead of putting it back into a slot whose budget the
+/// eviction already reclaimed.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct AnchorLease {
+    pub(crate) tier_b_epoch: u64,
+    pub(crate) bytes: usize,
+    pub(crate) reprepares: i32,
+}
+
+/// Per-table retained read-only query statement set (D3.2).
+///
+/// Every method is safe Rust and no statement is ever executed while the owning
+/// `RefCell` is borrowed: a statement is taken out of its slot before it is
+/// stepped, and every statement this set finalizes is taken out first. A
+/// statement left on ROW or in FAILED is never stored, so a slot always holds a
+/// resettable reader.
+pub(crate) struct QueryStatements {
+    slots: [Option<RetainedQueryStmt>; QUERY_SLOTS],
+    /// Incremented by every `evict()` and `evict_tier_b()`; an `AnchorLease`
+    /// from an older epoch can never be returned to a slot.
+    tier_b_epoch: u64,
+    /// Exact ceiling admitted Tier-A plus Tier-B bytes may occupy.
+    admitted_cap: usize,
+    /// Bytes of `QSLOT_META_ANCHOR` while it is checked out to a live cursor.
+    leased_anchor_bytes: usize,
+}
+
+impl QueryStatements {
+    fn new() -> Self {
+        Self {
+            slots: std::array::from_fn(|_| None),
+            tier_b_epoch: 0,
+            admitted_cap: 0,
+            leased_anchor_bytes: 0,
+        }
+    }
+    /// Removes one slot's statement for one use.
+    ///
+    /// The taken statement stays on the retained gauge until it is put back or
+    /// finalized, so no caller can make the gauge under-count a live reader.
+    pub(crate) fn take(&mut self, slot: usize) -> Option<RetainedQueryStmt> {
+        self.slots.get_mut(slot).and_then(Option::take)
+    }
+    /// Returns a statement taken from the same slot.
+    ///
+    /// Putting a taken statement back is not a new admission: it is still on the
+    /// gauge, so the gauge never changes unless this call finalizes it. A
+    /// statement whose compiled program was transparently rebuilt is re-measured
+    /// and, when the new footprint leaves the envelope, the pool demotes
+    /// largest-first exactly like `return_anchor` does. A rejected return
+    /// (out-of-range or occupied slot) and a statement SQLite no longer measures
+    /// are finalized here and leave the gauge, because `put` exclusively consumes
+    /// a taken statement's gauge credit.
+    pub(crate) fn put(&mut self, slot: usize, mut retained: RetainedQueryStmt) -> bool {
+        if slot >= QUERY_SLOTS || self.slots[slot].is_some() {
+            // Never evict an occupant implicitly: the caller proved an empty
+            // slot by taking it, and a foreign occupant keeps its own gauge slot.
+            let _ = retained.statement.finish();
+            note_query_stmt_removed();
+            return false;
+        }
+        let reprepares = retained.statement.reprepares();
+        if reprepares != retained.reprepares {
+            let Some(bytes) = retained.statement.memory_used() else {
+                let _ = retained.statement.finish();
+                note_query_stmt_removed();
+                return false;
+            };
+            retained.bytes = bytes;
+            retained.reprepares = reprepares;
+        }
+        self.slots[slot] = Some(retained);
+        if self.admitted_cap > 0
+            && self.aggregate().saturating_add(self.leased_anchor_bytes) > self.admitted_cap
+        {
+            // A transparent reprepare can grow a retained program past the
+            // envelope this operation reserved: demote largest-first, preferring
+            // Tier-B, exactly like a returned lease that no longer fits.
+            //
+            // A zero cap means admission is closed (the pool was evicted, or the
+            // operation has not committed yet and is only checking retained
+            // readers out and back in during its traversal): trimming then would
+            // finalize every retained reader, so the envelope is enforced only
+            // while it is open.
+            self.trim_to_cap();
+        }
+        true
+    }
+    /// Finalizes one statement taken out of a slot without putting it back.
+    ///
+    /// Every path that takes a slot and then decides the statement is unusable
+    /// comes here: the statement is finalized exactly once and its retained
+    /// gauge credit is released exactly once, so a taken reader can never leak
+    /// the gauge or leave a stale slot behind.
+    pub(crate) fn discard_taken(&mut self, retained: RetainedQueryStmt) {
+        let _ = retained.statement.finish();
+        note_query_stmt_removed();
+    }
+    /// Finalizes one checked-out anchor without returning it to its slot.
+    ///
+    /// The lease owns the gauge credit for a checked-out anchor, so this
+    /// releases the gauge exactly once. The leased bytes are only subtracted in
+    /// the epoch the lease was issued in: an eviction already reclaimed them.
+    pub(crate) fn discard_anchor(&mut self, anchor: Statement<'static>, lease: AnchorLease) {
+        if lease.tier_b_epoch == self.tier_b_epoch {
+            self.leased_anchor_bytes = self.leased_anchor_bytes.saturating_sub(lease.bytes);
+        }
+        let _ = anchor.finish();
+        note_query_stmt_removed();
+    }
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn slot_bytes(&self, slot: usize) -> usize {
+        self.slots
+            .get(slot)
+            .and_then(Option::as_ref)
+            .map_or(0, |retained| retained.bytes)
+    }
+    /// Summed measurements of every retained statement, so a transparent
+    /// reprepare is accounted at its new size rather than its admission size.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn aggregate(&self) -> usize {
+        self.slots
+            .iter()
+            .flatten()
+            .map(|retained| retained.bytes)
+            .sum()
+    }
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn tier_a_bytes(&self) -> usize {
+        self.range_bytes(0..QUERY_TIER_A_SLOTS)
+    }
+    pub(crate) fn tier_b_bytes(&self) -> usize {
+        self.range_bytes(QUERY_TIER_A_SLOTS..QUERY_SLOTS)
+    }
+    fn range_bytes(&self, slots: std::ops::Range<usize>) -> usize {
+        self.slots[slots]
+            .iter()
+            .flatten()
+            .map(|retained| retained.bytes)
+            .sum()
+    }
+    pub(crate) fn leased_anchor_bytes(&self) -> usize {
+        self.leased_anchor_bytes
+    }
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn tier_b_epoch(&self) -> u64 {
+        self.tier_b_epoch
+    }
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn admitted_cap(&self) -> usize {
+        self.admitted_cap
+    }
+    pub(crate) fn set_admitted_cap(&mut self, cap: usize) {
+        self.admitted_cap = cap;
+    }
+    /// Checks `QSLOT_META_ANCHOR` out to a live cursor.
+    ///
+    /// The gauge is unchanged because the anchor remains retained; only the
+    /// disjoint-budget accounting moves it from slot bytes to leased bytes.
+    pub(crate) fn take_anchor(&mut self) -> Option<(Statement<'static>, AnchorLease)> {
+        let retained = self.slots[QSLOT_META_ANCHOR].take()?;
+        self.leased_anchor_bytes = self.leased_anchor_bytes.saturating_add(retained.bytes);
+        Some((
+            retained.statement,
+            AnchorLease {
+                tier_b_epoch: self.tier_b_epoch,
+                bytes: retained.bytes,
+                reprepares: retained.reprepares,
+            },
+        ))
+    }
+    /// Registers a freshly prepared anchor admitted into the Tier-B budget.
+    ///
+    /// The caller keeps the statement in `QueryRows::anchor` and returns it
+    /// through `return_anchor()`; the gauge counts it from this point, exactly
+    /// like a slot-admitted statement.
+    pub(crate) fn register_new_anchor(&mut self, bytes: usize, reprepares: i32) -> AnchorLease {
+        self.leased_anchor_bytes = self.leased_anchor_bytes.saturating_add(bytes);
+        note_query_stmt_added();
+        AnchorLease {
+            tier_b_epoch: self.tier_b_epoch,
+            bytes,
+            reprepares,
+        }
+    }
+    /// Returns one cursor's metadata anchor after `x_close`/`x_filter`.
+    ///
+    /// A transient anchor (`lease == None`) is finalized with no gauge change.
+    /// A leased anchor is put back only when the Tier-B epoch still matches, the
+    /// slot is empty and the statement resets cleanly; otherwise it is finalized
+    /// and the gauge is decremented exactly once.
+    pub(crate) fn return_anchor(
+        &mut self,
+        mut anchor: Statement<'static>,
+        lease: Option<AnchorLease>,
+    ) {
+        let Some(lease) = lease else {
+            let _ = anchor.finish();
+            return;
+        };
+        let reprepares = anchor.reprepares();
+        let reusable = lease.tier_b_epoch == self.tier_b_epoch
+            && self.slots[QSLOT_META_ANCHOR].is_none()
+            && anchor.reset_read_anchor().is_ok();
+        if reusable {
+            self.leased_anchor_bytes = self.leased_anchor_bytes.saturating_sub(lease.bytes);
+            let bytes = if reprepares == lease.reprepares {
+                lease.bytes
+            } else {
+                let Some(bytes) = anchor.memory_used() else {
+                    // The compiled program grew into an unmeasurable state:
+                    // finalize instead of retaining an unbounded reader.
+                    let _ = anchor.finish();
+                    note_query_stmt_removed();
+                    return;
+                };
+                bytes
+            };
+            self.slots[QSLOT_META_ANCHOR] = Some(RetainedQueryStmt {
+                statement: anchor,
+                bytes,
+                reprepares,
+            });
+            if self.aggregate().saturating_add(self.leased_anchor_bytes) > self.admitted_cap {
+                self.trim_to_cap();
+            }
+            return;
+        }
+        if lease.tier_b_epoch == self.tier_b_epoch {
+            self.leased_anchor_bytes = self.leased_anchor_bytes.saturating_sub(lease.bytes);
+        }
+        let _ = anchor.finish();
+        note_query_stmt_removed();
+    }
+    /// Finalizes in-slot Tier-B statements largest-first until the live Tier-B
+    /// bytes plus any leased anchor fit `budget`.
+    pub(crate) fn trim_tier_b_to(&mut self, budget: usize) {
+        while self.tier_b_bytes().saturating_add(self.leased_anchor_bytes) > budget {
+            let Some(slot) = self.largest_slot(QUERY_TIER_A_SLOTS..QUERY_SLOTS) else {
+                break;
+            };
+            self.finalize_slot(slot);
+        }
+    }
+    /// Demotes largest-first, preferring Tier-B before Tier-A, until admitted
+    /// bytes fit `admitted_cap`.
+    pub(crate) fn trim_to_cap(&mut self) {
+        while self.aggregate().saturating_add(self.leased_anchor_bytes) > self.admitted_cap {
+            let Some(slot) = self
+                .largest_slot(QUERY_TIER_A_SLOTS..QUERY_SLOTS)
+                .or_else(|| self.largest_slot(0..QUERY_TIER_A_SLOTS))
+            else {
+                break;
+            };
+            self.finalize_slot(slot);
+        }
+    }
+    /// Largest in-slot statement in `slots`, ties resolved to the higher slot so
+    /// demotion is deterministic and prefers the least critical reader.
+    fn largest_slot(&self, slots: std::ops::Range<usize>) -> Option<usize> {
+        let mut best: Option<(usize, usize)> = None;
+        for (offset, retained) in self.slots[slots.clone()].iter().enumerate() {
+            let Some(retained) = retained else {
+                continue;
+            };
+            let candidate = (retained.bytes, slots.start + offset);
+            if best.is_none_or(|best| candidate >= best) {
+                best = Some(candidate);
+            }
+        }
+        best.map(|(_, slot)| slot)
+    }
+    /// Takes one slot's statement out and finalizes it, adjusting the gauge only
+    /// when a statement was actually finalized.
+    fn finalize_slot(&mut self, slot: usize) -> bool {
+        let Some(retained) = self.slots.get_mut(slot).and_then(Option::take) else {
+            return false;
+        };
+        let _ = retained.statement.finish();
+        note_query_stmt_removed();
+        true
+    }
+    /// Takes one completed statement when the disjoint envelope still admits it.
+    ///
+    /// The check includes `leased_anchor_bytes`, so a lazily admitted
+    /// `QSLOT_EXACT_POINT` can never encroach on the Tier-B budget a concurrent
+    /// cursor holds, and never on the navigation cache's slice.
+    pub(crate) fn try_admit_within_cap(
+        &mut self,
+        slot: usize,
+        retained: RetainedQueryStmt,
+    ) -> bool {
+        let fits = slot < QUERY_SLOTS
+            && self.slots[slot].is_none()
+            && self
+                .aggregate()
+                .saturating_add(self.leased_anchor_bytes)
+                .saturating_add(retained.bytes)
+                <= self.admitted_cap;
+        if !fits {
+            let _ = retained.statement.finish();
+            return false;
+        }
+        self.slots[slot] = Some(retained);
+        note_query_stmt_added();
+        true
+    }
+    /// Finalizes every in-slot Tier-B statement and invalidates outstanding
+    /// Tier-B leases without touching Tier-A slots.
+    pub(crate) fn evict_tier_b(&mut self) {
+        for slot in QUERY_TIER_A_SLOTS..QUERY_SLOTS {
+            self.finalize_slot(slot);
+        }
+        self.leased_anchor_bytes = 0;
+        self.tier_b_epoch = self.tier_b_epoch.wrapping_add(1);
+    }
+    /// Finalizes every in-slot statement and closes admission entirely.
+    ///
+    /// Returns whether at least one statement was finalized, which is exactly
+    /// when the Debug eviction counter is noted.
+    pub(crate) fn evict(&mut self) -> bool {
+        let mut finalized = 0usize;
+        for slot in 0..QUERY_SLOTS {
+            finalized += usize::from(self.finalize_slot(slot));
+        }
+        self.leased_anchor_bytes = 0;
+        self.admitted_cap = 0;
+        self.tier_b_epoch = self.tier_b_epoch.wrapping_add(1);
+        if finalized >= 1 {
+            crate::diskann_query::note_query_stmt_eviction();
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Debug-only gauge hooks shared by every retained-query-statement owner.
+fn note_query_stmt_added() {
+    crate::diskann_query::note_query_stmt_retained_add();
+}
+fn note_query_stmt_removed() {
+    crate::diskann_query::note_query_stmt_retained_remove();
+}
+
 /// Restores writer retention when a maintenance or control action finishes.
 ///
 /// Dropping this guard does not re-admit anything: the next per-row write arms
@@ -538,11 +999,11 @@ fn graph_node_sql(table: &DiskAnnTable) -> String {
     )
 }
 /// The one generation projection read by both scalar and retained callers.
-fn generation_sql(table: &DiskAnnTable) -> String {
+pub(crate) fn generation_sql(table: &DiskAnnTable) -> String {
     format!("SELECT job_id,state,source_revision,{},{},total_count,eligible_count,root_local_id,source_hash IS NULL FROM {} WHERE generation_id=?1",blob_projection("source_hash",32,true),blob_projection("config_hash",32,true),table.names.generations)
 }
 /// The one metadata projection read by both the anchor and retained readers.
-fn metadata_sql(table: &DiskAnnTable) -> String {
+pub(crate) fn metadata_sql(table: &DiskAnnTable) -> String {
     format!("SELECT format_version,{},{},revision,next_entry_id,next_job_id,next_generation_id,canonical_count,retired_count,published_generation,candidate_generation,active_job,(SELECT count(*) FROM (SELECT singleton FROM {} LIMIT 2)),next_fence,cleanup_entry_id FROM {} WHERE singleton=1",blob_projection("instance_id",16,true),blob_projection("descriptor",MAX_DESCRIPTOR_BYTES,false),table.names.meta,table.names.meta)
 }
 /// Moves a retained statement through one reuse cycle: reset, clear, bind.
@@ -629,6 +1090,7 @@ impl DiskAnnTable {
             vector_bytes,
             adjacency_bytes,
             writer: RefCell::new(WriterStatements::new()),
+            query_stmts: RefCell::new(QueryStatements::new()),
             nav_cache: RefCell::new(None),
             nav_cache_in_use: Cell::new(false),
         };
@@ -696,6 +1158,35 @@ impl DiskAnnTable {
         }
         dropped.is_some()
     }
+    /// Evicts every retained query statement and advances the Tier-B epoch.
+    ///
+    /// Every boundary that invalidates a retained read set calls this: a writer
+    /// arm, a suppressed maintenance/control action, an exact rowid scan, DROP,
+    /// RENAME and table Drop. It is also the pool's only all-slot finalizer, so
+    /// a leased anchor held by an open cursor becomes unreusable at once.
+    pub(crate) fn evict_query_statements(&self) -> bool {
+        self.query_stmts.borrow_mut().evict()
+    }
+    /// Returns one cursor's metadata anchor to the retained pool.
+    ///
+    /// The pool proves the anchor still resets cleanly and that the Tier-B epoch
+    /// did not advance; otherwise it finalizes the anchor and decrements the
+    /// retained gauge exactly once.
+    pub(crate) fn return_query_anchor(
+        &self,
+        anchor: Statement<'static>,
+        lease: Option<AnchorLease>,
+    ) {
+        self.query_stmts.borrow_mut().return_anchor(anchor, lease);
+    }
+    /// Short borrow of the retained query-statement pool (T3).
+    ///
+    /// Callers must take a statement out of its slot before stepping it and
+    /// must drop this borrow before any other table method that can evict the
+    /// pool, so the cell is never borrowed twice.
+    pub(crate) fn query_statements(&self) -> RefMut<'_, QueryStatements> {
+        self.query_stmts.borrow_mut()
+    }
     pub(crate) fn vector_bytes(&self) -> usize {
         self.vector_bytes
     }
@@ -719,7 +1210,10 @@ impl DiskAnnTable {
     /// batch), so read-only operations - open, control status, maintenance steps
     /// and queries - keep preparing their statements exactly as they do today.
     fn arm_writer(&self, reservation: usize) -> Result<()> {
-        // D2.4: a write claims the budget the cached navigation state occupies.
+        // D2.4/D3.2: a write claims the budget cached navigation state and the
+        // retained query readers occupy, and the two statement sets never
+        // coexist.
+        self.evict_query_statements();
         self.evict_nav_cache();
         let allowance = writer_allowance(
             self.options.cache_bytes,
@@ -743,7 +1237,9 @@ impl DiskAnnTable {
     /// the carrier and the action, and the guard restores the previous state when
     /// it drops, so the next per-row write can retain again.
     pub(crate) fn suppress_writer_retention(&self) -> WriterSuppression<'_> {
-        // D2.4: maintenance and control actions invalidate navigation state too.
+        // D2.4/D3.2: maintenance and control actions invalidate navigation state
+        // and the retained read-only query readers too.
+        self.evict_query_statements();
         self.evict_nav_cache();
         {
             let mut writer = self.writer.borrow_mut();
@@ -860,7 +1356,7 @@ impl DiskAnnTable {
             },
         )
     }
-    fn metadata_from_row(&self, anchor: &Statement<'_>) -> Result<Metadata> {
+    pub(crate) fn metadata_from_row(&self, anchor: &Statement<'_>) -> Result<Metadata> {
         if nonnegative(anchor, 0, "format version")? != FORMAT_VERSION as u64 {
             return Err(corrupt("DiskANN format version is unsupported"));
         }
@@ -955,7 +1451,7 @@ impl DiskAnnTable {
             },
         )
     }
-    fn generation_row(&self, id: u64, s: &mut Statement<'static>) -> Result<Generation> {
+    pub(crate) fn generation_row(&self, id: u64, s: &mut Statement<'static>) -> Result<Generation> {
         if s.step()? != Step::Row {
             return Err(corrupt("DiskANN referenced generation is missing"));
         }
@@ -1573,6 +2069,8 @@ impl DiskAnnTable {
     ) -> Result<QueryRows> {
         // D2.4: an exact or rowid-constrained scan never uses the cached
         // navigation state, so it releases the budget before reading per use.
+        // D3.2: it also drops every retained query reader before its own scan.
+        self.evict_query_statements();
         self.evict_nav_cache();
         // D7: an exact scan reads per use; the write set must not hold budget
         // while it runs.
@@ -1640,12 +2138,18 @@ impl DiskAnnTable {
         };
         Ok(QueryRows {
             results,
-            vectors,
+            projection: match vectors {
+                Some(vectors) => QueryProjection::Eager(vectors),
+                None => QueryProjection::None,
+            },
             anchor,
+            anchor_lease: None,
         })
     }
     pub(crate) fn destroy(&self) -> Result<()> {
-        // D2.4: the generation a cached key names is about to stop existing.
+        // D2.4/D3.2: the generation a cached key names is about to stop
+        // existing, and every retained query statement names these shadows.
+        self.evict_query_statements();
         self.evict_nav_cache();
         self.require_rollback_journal()?;
         self.validate_schema()?;
@@ -1666,7 +2170,9 @@ impl DiskAnnTable {
     /// Reject active ownership rather than silently invalidating an in-flight job.
     /// Cancel first, rename, then prepare/restart with a fresh table-bound attempt.
     pub(crate) fn rename(&self, new_name: &str) -> Result<()> {
-        // D2.4: every cached shadow name and root page is about to change.
+        // D2.4/D3.2: every cached shadow name and root page is about to change,
+        // so retained query statements must not survive the rename either.
+        self.evict_query_statements();
         self.evict_nav_cache();
         self.require_rollback_journal()?;
         self.validate_schema()?;
@@ -2073,6 +2579,7 @@ mod nav_cache_lease_tests {
             vector_bytes: 32,
             adjacency_bytes: 32,
             writer: RefCell::new(WriterStatements::new()),
+            query_stmts: RefCell::new(QueryStatements::new()),
             nav_cache: RefCell::new(None),
             nav_cache_in_use: Cell::new(false),
         }
@@ -2175,5 +2682,500 @@ mod nav_cache_lease_tests {
         let table = stub();
         store(&table, 6);
         drop(table);
+    }
+}
+
+#[cfg(test)]
+mod query_statement_tests {
+    use super::*;
+
+    /// Serializes the tests that assert process-wide gauge deltas.
+    ///
+    /// The Debug gauge is shared by the whole test binary, so concurrent tests
+    /// in this module would otherwise interleave their increments.
+    static GAUGE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn gauge_lock() -> std::sync::MutexGuard<'static, ()> {
+        GAUGE_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// A table stub that carries a dangling host connection.
+    ///
+    /// The retained query/writer sets and their eviction hooks are pure Rust
+    /// accounting, so nothing in this module issues SQL and the dangling
+    /// connection is never dereferenced.
+    fn stub() -> DiskAnnTable {
+        // SAFETY: no SQLite routine is called on this connection anywhere in
+        // this module, so the dangling pointer is never dereferenced.
+        let connection =
+            unsafe { Connection::borrow(std::ptr::NonNull::<ffi::sqlite3>::dangling().as_ptr()) }
+                .unwrap();
+        DiskAnnTable {
+            connection,
+            names: StorageNames::new("main", "v").unwrap(),
+            space: NamedVectorSpace {
+                vector_name: "embedding".into(),
+                dim: 8,
+                distance_type: DistanceType::L2,
+                vector_type: VectorType::Float32,
+            },
+            options: DiskAnnOptions::default(),
+            descriptor: serde_json::Value::Null,
+            vector_bytes: 32,
+            adjacency_bytes: 32,
+            writer: RefCell::new(WriterStatements::new()),
+            query_stmts: RefCell::new(QueryStatements::new()),
+            nav_cache: RefCell::new(None),
+            nav_cache_in_use: Cell::new(false),
+        }
+    }
+
+    /// A retained statement with an explicit measurement.
+    ///
+    /// The fixture owns no host VM, so storing, taking and finalizing it never
+    /// dispatches a mocked SQLite API.
+    fn retained(slot_bytes: usize) -> RetainedQueryStmt {
+        RetainedQueryStmt {
+            statement: crate::sqlite::test_statement(),
+            bytes: slot_bytes,
+            reprepares: 0,
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    fn gauge() -> u64 {
+        crate::diskann_query::query_stmt_retained()
+    }
+
+    #[test]
+    fn slot_take_and_put_keep_bytes_and_the_retained_gauge_exact() {
+        let _guard = gauge_lock();
+        let mut pool = QueryStatements::new();
+        pool.set_admitted_cap(usize::MAX);
+        #[cfg(debug_assertions)]
+        let before = gauge();
+
+        assert!(pool.try_admit_within_cap(QSLOT_NODE_EXPAND, retained(120)));
+        assert_eq!(pool.slot_bytes(QSLOT_NODE_EXPAND), 120);
+        assert_eq!(pool.aggregate(), 120);
+        assert_eq!(pool.tier_a_bytes(), 120);
+        assert_eq!(pool.tier_b_bytes(), 0);
+        #[cfg(debug_assertions)]
+        assert_eq!(gauge(), before + 1);
+
+        // Taking a statement out does not un-count it: it stays retained until
+        // it is put back or finalized.
+        let taken = pool.take(QSLOT_NODE_EXPAND).expect("admitted slot");
+        assert_eq!(taken.bytes, 120);
+        assert_eq!(pool.slot_bytes(QSLOT_NODE_EXPAND), 0);
+        #[cfg(debug_assertions)]
+        assert_eq!(gauge(), before + 1);
+
+        assert!(pool.put(QSLOT_NODE_EXPAND, taken));
+        assert_eq!(pool.aggregate(), 120);
+        #[cfg(debug_assertions)]
+        assert_eq!(gauge(), before + 1);
+
+        // A non-empty slot never accepts a second statement silently: the
+        // returned statement is finalized and its taken gauge credit is released
+        // exactly once, because `put` exclusively consumes a taken statement.
+        let taken = pool.take(QSLOT_NODE_EXPAND).expect("admitted slot");
+        assert!(pool.try_admit_within_cap(QSLOT_NODE_EXPAND, retained(10)));
+        assert_eq!(
+            pool.slot_bytes(QSLOT_NODE_EXPAND),
+            10,
+            "a foreign occupant keeps its own slot"
+        );
+        #[cfg(debug_assertions)]
+        assert_eq!(gauge(), before + 2, "the refill added its own credit");
+        assert!(!pool.put(QSLOT_NODE_EXPAND, taken));
+        assert_eq!(pool.slot_bytes(QSLOT_NODE_EXPAND), 10);
+        #[cfg(debug_assertions)]
+        assert_eq!(gauge(), before + 1, "the rejected return left the gauge");
+        assert_eq!(pool.aggregate(), 10);
+
+        assert!(pool.evict());
+        assert_eq!(pool.aggregate(), 0);
+        assert_eq!(pool.admitted_cap(), 0, "eviction closes admission");
+        #[cfg(debug_assertions)]
+        assert_eq!(gauge(), before);
+        assert!(!pool.evict(), "an empty pool reports no eviction");
+    }
+
+    #[test]
+    fn anchor_lease_returns_only_in_the_same_tier_b_epoch() {
+        let _guard = gauge_lock();
+        let mut pool = QueryStatements::new();
+        pool.set_admitted_cap(usize::MAX);
+        #[cfg(debug_assertions)]
+        let before = gauge();
+
+        assert!(pool.try_admit_within_cap(QSLOT_META_ANCHOR, retained(200)));
+        let epoch = pool.tier_b_epoch();
+        let (anchor, lease) = pool.take_anchor().expect("admitted anchor");
+        assert_eq!(lease.tier_b_epoch, epoch);
+        assert_eq!(lease.bytes, 200);
+        assert_eq!(pool.tier_b_bytes(), 0);
+        assert_eq!(pool.leased_anchor_bytes(), 200);
+        #[cfg(debug_assertions)]
+        assert_eq!(gauge(), before + 1, "a leased anchor stays retained");
+
+        pool.return_anchor(anchor, Some(lease));
+        assert_eq!(pool.slot_bytes(QSLOT_META_ANCHOR), 200);
+        assert_eq!(pool.leased_anchor_bytes(), 0);
+        assert_eq!(pool.tier_b_bytes(), 200);
+        #[cfg(debug_assertions)]
+        assert_eq!(gauge(), before + 1, "returning the anchor keeps its gauge");
+
+        // A mismatched epoch means an eviction already reclaimed this budget:
+        // the anchor is finalized and the gauge drops exactly once.
+        let (anchor, lease) = pool.take_anchor().expect("admitted anchor");
+        pool.evict_tier_b();
+        assert_eq!(pool.tier_b_epoch(), epoch + 1);
+        assert_eq!(
+            pool.leased_anchor_bytes(),
+            0,
+            "eviction clears leased bytes"
+        );
+        pool.return_anchor(anchor, Some(lease));
+        assert!(pool.slots[QSLOT_META_ANCHOR].is_none());
+        assert_eq!(pool.leased_anchor_bytes(), 0);
+        #[cfg(debug_assertions)]
+        assert_eq!(gauge(), before);
+    }
+
+    #[test]
+    fn transient_and_new_anchor_accounting_finalizes_unmeasurable_returns() {
+        let _guard = gauge_lock();
+        let mut pool = QueryStatements::new();
+        pool.set_admitted_cap(usize::MAX);
+        #[cfg(debug_assertions)]
+        let before = gauge();
+
+        // A transient anchor was never admitted: finalizing it is a gauge no-op.
+        pool.return_anchor(crate::sqlite::test_statement(), None);
+        #[cfg(debug_assertions)]
+        assert_eq!(gauge(), before);
+
+        // A freshly prepared anchor admitted at commit time is counted as soon
+        // as it is registered, and putting it back keeps the gauge unchanged.
+        let lease = pool.register_new_anchor(300, 0);
+        assert_eq!(pool.leased_anchor_bytes(), 300);
+        #[cfg(debug_assertions)]
+        assert_eq!(gauge(), before + 1);
+        pool.return_anchor(crate::sqlite::test_statement(), Some(lease));
+        assert_eq!(pool.slot_bytes(QSLOT_META_ANCHOR), 300);
+        assert_eq!(pool.leased_anchor_bytes(), 0);
+        #[cfg(debug_assertions)]
+        assert_eq!(gauge(), before + 1);
+
+        // Check the anchor out again so the slot is empty, then prove a
+        // reprepare whose statement SQLite no longer measures is finalized
+        // instead of being retained against an unknown footprint.
+        let (taken, taken_lease) = pool.take_anchor().expect("admitted anchor");
+        let lease = pool.register_new_anchor(300, 7);
+        pool.return_anchor(crate::sqlite::test_statement(), Some(lease));
+        assert!(pool.slots[QSLOT_META_ANCHOR].is_none());
+        assert_eq!(
+            pool.leased_anchor_bytes(),
+            300,
+            "the checked-out anchor remains leased"
+        );
+        #[cfg(debug_assertions)]
+        assert_eq!(gauge(), before + 1);
+
+        pool.return_anchor(taken, Some(taken_lease));
+        assert_eq!(pool.slot_bytes(QSLOT_META_ANCHOR), 300);
+        assert_eq!(pool.leased_anchor_bytes(), 0);
+        #[cfg(debug_assertions)]
+        assert_eq!(gauge(), before + 1);
+
+        pool.evict();
+        #[cfg(debug_assertions)]
+        assert_eq!(gauge(), before);
+    }
+
+    #[test]
+    fn trim_tier_b_to_finalizes_largest_tier_b_and_counts_leased_bytes() {
+        let _guard = gauge_lock();
+        let mut pool = QueryStatements::new();
+        pool.set_admitted_cap(usize::MAX);
+        assert!(pool.try_admit_within_cap(QSLOT_NODE_EXPAND, retained(100)));
+        assert!(pool.try_admit_within_cap(QSLOT_GENERATION, retained(200)));
+        assert!(pool.try_admit_within_cap(QSLOT_SHADOW_STAMP, retained(300)));
+        assert!(pool.try_admit_within_cap(QSLOT_META_ANCHOR, retained(50)));
+        #[cfg(debug_assertions)]
+        let before = gauge();
+
+        // Largest-first: the 300-byte reader goes before the 200-byte one.
+        pool.trim_tier_b_to(250);
+        assert_eq!(pool.slot_bytes(QSLOT_SHADOW_STAMP), 0);
+        assert_eq!(pool.tier_b_bytes(), 250);
+        assert_eq!(
+            pool.slot_bytes(QSLOT_NODE_EXPAND),
+            100,
+            "Tier-A is never trimmed here"
+        );
+        #[cfg(debug_assertions)]
+        assert_eq!(gauge(), before - 1);
+
+        // A checked-out anchor counts against the same Tier-B budget even while
+        // its slot is empty, so only the remaining in-slot reader is finalized.
+        let (anchor, lease) = pool.take_anchor().expect("admitted anchor");
+        assert_eq!(pool.tier_b_bytes(), 200);
+        assert_eq!(pool.leased_anchor_bytes(), 50);
+        pool.trim_tier_b_to(200);
+        assert_eq!(pool.tier_b_bytes(), 0);
+        assert_eq!(pool.leased_anchor_bytes(), 50);
+        assert_eq!(pool.tier_a_bytes(), 100);
+        #[cfg(debug_assertions)]
+        assert_eq!(gauge(), before - 2);
+
+        pool.return_anchor(anchor, Some(lease));
+        assert_eq!(pool.slot_bytes(QSLOT_META_ANCHOR), 50);
+        assert_eq!(pool.leased_anchor_bytes(), 0);
+        #[cfg(debug_assertions)]
+        assert_eq!(gauge(), before - 2);
+    }
+
+    #[test]
+    fn trim_to_cap_demotes_tier_b_before_tier_a() {
+        let _guard = gauge_lock();
+        let mut pool = QueryStatements::new();
+        pool.set_admitted_cap(1000);
+        assert!(pool.try_admit_within_cap(QSLOT_NODE_EXPAND, retained(150)));
+        assert!(pool.try_admit_within_cap(QSLOT_RERANK_POINT, retained(100)));
+        assert!(pool.try_admit_within_cap(QSLOT_GENERATION, retained(400)));
+        assert!(pool.try_admit_within_cap(QSLOT_SHADOW_STAMP, retained(300)));
+        #[cfg(debug_assertions)]
+        let before = gauge();
+
+        pool.set_admitted_cap(400);
+        pool.trim_to_cap();
+        assert_eq!(
+            pool.tier_b_bytes(),
+            0,
+            "both Tier-B readers are demoted first"
+        );
+        assert_eq!(pool.tier_a_bytes(), 250);
+        assert_eq!(pool.slot_bytes(QSLOT_NODE_EXPAND), 150);
+        assert_eq!(pool.slot_bytes(QSLOT_RERANK_POINT), 100);
+        #[cfg(debug_assertions)]
+        assert_eq!(gauge(), before - 2);
+
+        // Tier-A is demoted only after every Tier-B reader is gone, and then
+        // largest-first as well.
+        pool.set_admitted_cap(120);
+        pool.trim_to_cap();
+        assert_eq!(pool.tier_a_bytes(), 100);
+        assert_eq!(pool.slot_bytes(QSLOT_NODE_EXPAND), 0);
+        assert_eq!(pool.slot_bytes(QSLOT_RERANK_POINT), 100);
+        #[cfg(debug_assertions)]
+        assert_eq!(gauge(), before - 3);
+    }
+
+    #[test]
+    fn put_demotes_to_the_cap_after_growth_and_releases_a_rejected_return() {
+        let _guard = gauge_lock();
+        let mut pool = QueryStatements::new();
+        pool.set_admitted_cap(100);
+        #[cfg(debug_assertions)]
+        let before = gauge();
+
+        assert!(pool.try_admit_within_cap(QSLOT_NODE_EXPAND, retained(60)));
+        assert!(pool.try_admit_within_cap(QSLOT_GENERATION, retained(30)));
+        assert_eq!(pool.aggregate(), 90);
+        #[cfg(debug_assertions)]
+        assert_eq!(gauge(), before + 2);
+
+        // A transparent reprepare grew the taken Tier-A reader to 80 bytes: the
+        // return still stores it, and the pool then demotes largest-first,
+        // preferring Tier-B, so the 30-byte generation reader leaves.
+        let taken = pool.take(QSLOT_NODE_EXPAND).expect("admitted reader");
+        let grown = RetainedQueryStmt {
+            statement: taken.statement,
+            bytes: 80,
+            reprepares: 0,
+        };
+        assert!(
+            pool.take(QSLOT_NODE_EXPAND).is_none(),
+            "the slot is empty after take()"
+        );
+        assert!(pool.put(QSLOT_NODE_EXPAND, grown));
+        assert_eq!(pool.aggregate(), 110 - 30, "the Tier-B reader was demoted");
+        assert_eq!(pool.slot_bytes(QSLOT_GENERATION), 0);
+        assert_eq!(pool.slot_bytes(QSLOT_NODE_EXPAND), 80);
+        #[cfg(debug_assertions)]
+        assert_eq!(gauge(), before + 1, "growth demoted exactly one reader");
+
+        // A rejected return (occupied slot) finalizes the taken statement and
+        // releases its gauge credit exactly once: `put` exclusively consumes it.
+        let taken = pool.take(QSLOT_NODE_EXPAND).expect("admitted reader");
+        assert!(pool.try_admit_within_cap(QSLOT_NODE_EXPAND, retained(10)));
+        #[cfg(debug_assertions)]
+        assert_eq!(gauge(), before + 2, "the fresh admission added a credit");
+        assert!(
+            !pool.put(QSLOT_NODE_EXPAND, taken),
+            "an occupied slot refuses the return"
+        );
+        assert_eq!(
+            pool.slot_bytes(QSLOT_NODE_EXPAND),
+            10,
+            "the foreign occupant keeps its own slot"
+        );
+        #[cfg(debug_assertions)]
+        assert_eq!(
+            gauge(),
+            before + 1,
+            "the rejected return released its credit"
+        );
+        // An out-of-range return is refused and released the same way.
+        let taken = pool.take(QSLOT_NODE_EXPAND).expect("admitted reader");
+        assert!(!pool.put(QUERY_SLOTS, taken));
+        #[cfg(debug_assertions)]
+        assert_eq!(
+            gauge(),
+            before,
+            "out-of-range returns release their credit too"
+        );
+
+        pool.evict();
+        #[cfg(debug_assertions)]
+        assert_eq!(gauge(), before);
+    }
+
+    #[test]
+    fn try_admit_within_cap_respects_the_cap_slot_and_leased_anchor() {
+        let _guard = gauge_lock();
+        let mut pool = QueryStatements::new();
+        pool.set_admitted_cap(100);
+        #[cfg(debug_assertions)]
+        let before = gauge();
+
+        assert!(pool.try_admit_within_cap(QSLOT_NODE_IDENTITY, retained(60)));
+        // The same slot is never overwritten.
+        assert!(!pool.try_admit_within_cap(QSLOT_NODE_IDENTITY, retained(10)));
+        assert_eq!(pool.slot_bytes(QSLOT_NODE_IDENTITY), 60);
+        // A second statement no longer fits the exact envelope.
+        assert!(!pool.try_admit_within_cap(QSLOT_NODE_EXPAND, retained(50)));
+        assert_eq!(pool.aggregate(), 60);
+        // A leased anchor consumes the same disjoint envelope.
+        let lease = pool.register_new_anchor(30, 0);
+        assert!(!pool.try_admit_within_cap(QSLOT_NODE_EXPAND, retained(20)));
+        assert_eq!(pool.aggregate(), 60);
+        // Returning it to its slot frees the lease and admits exactly to the cap.
+        pool.return_anchor(crate::sqlite::test_statement(), Some(lease));
+        assert_eq!(pool.aggregate(), 90);
+        assert!(
+            pool.try_admit_within_cap(QSLOT_NODE_EXPAND, retained(10)),
+            "a statement exactly at the cap is admitted"
+        );
+        assert_eq!(pool.admitted_cap(), 100);
+        #[cfg(debug_assertions)]
+        assert_eq!(gauge(), before + 3);
+        // Slots beyond the pool are refused instead of panicking.
+        assert!(!pool.try_admit_within_cap(QUERY_SLOTS, retained(1)));
+
+        pool.evict();
+        #[cfg(debug_assertions)]
+        assert_eq!(gauge(), before);
+    }
+
+    #[test]
+    fn evict_tier_b_finalizes_only_tier_b_and_advances_the_epoch() {
+        let _guard = gauge_lock();
+        let mut pool = QueryStatements::new();
+        pool.set_admitted_cap(usize::MAX);
+        assert!(pool.try_admit_within_cap(QSLOT_NODE_EXPAND, retained(100)));
+        assert!(pool.try_admit_within_cap(QSLOT_GENERATION, retained(80)));
+        assert!(pool.try_admit_within_cap(QSLOT_META_ANCHOR, retained(50)));
+        let (anchor, lease) = pool.take_anchor().expect("admitted anchor");
+        #[cfg(debug_assertions)]
+        let before = gauge();
+        let epoch = pool.tier_b_epoch();
+
+        pool.evict_tier_b();
+        assert_eq!(pool.tier_b_bytes(), 0);
+        assert_eq!(
+            pool.tier_a_bytes(),
+            100,
+            "Tier-A survives a Tier-B eviction"
+        );
+        assert_eq!(pool.leased_anchor_bytes(), 0);
+        assert_eq!(pool.tier_b_epoch(), epoch + 1);
+        #[cfg(debug_assertions)]
+        assert_eq!(
+            gauge(),
+            before - 1,
+            "only the in-slot Tier-B reader left the gauge"
+        );
+
+        pool.return_anchor(anchor, Some(lease));
+        #[cfg(debug_assertions)]
+        assert_eq!(gauge(), before - 2, "the stale leased anchor finalizes too");
+
+        assert!(pool.evict());
+        assert_eq!(pool.admitted_cap(), 0);
+        assert_eq!(pool.tier_b_epoch(), epoch + 2);
+        #[cfg(debug_assertions)]
+        assert_eq!(gauge(), before - 3);
+    }
+
+    #[test]
+    fn arming_writer_retention_evicts_the_query_pool() {
+        let _guard = gauge_lock();
+        let table = stub();
+        #[cfg(debug_assertions)]
+        let before = gauge();
+        {
+            let mut pool = table.query_statements();
+            pool.set_admitted_cap(usize::MAX);
+            assert!(pool.try_admit_within_cap(QSLOT_NODE_EXPAND, retained(120)));
+            assert!(pool.try_admit_within_cap(QSLOT_GENERATION, retained(80)));
+        }
+        assert_eq!(table.query_statements().aggregate(), 200);
+        #[cfg(debug_assertions)]
+        assert_eq!(gauge(), before + 2);
+
+        // A per-row write claims the budget: the read-only pool is finalized
+        // before the writer set arms, so the two retained sets never coexist.
+        table.arm_writer(0).expect("the stub has no SQL workspace");
+        assert_eq!(table.query_statements().aggregate(), 0);
+        assert!(table.writer.borrow().armed);
+        #[cfg(debug_assertions)]
+        assert_eq!(gauge(), before);
+
+        // The maintenance/control suppression path evicts it the same way.
+        {
+            let mut pool = table.query_statements();
+            pool.set_admitted_cap(usize::MAX);
+            assert!(pool.try_admit_within_cap(QSLOT_NODE_IDENTITY, retained(40)));
+        }
+        let _suppression = table.suppress_writer_retention();
+        assert_eq!(table.query_statements().aggregate(), 0);
+        #[cfg(debug_assertions)]
+        assert_eq!(gauge(), before);
+    }
+
+    #[test]
+    fn dropping_the_table_finalizes_every_retained_query_statement() {
+        let _guard = gauge_lock();
+        let table = stub();
+        #[cfg(debug_assertions)]
+        let before = gauge();
+        {
+            let mut pool = table.query_statements();
+            pool.set_admitted_cap(usize::MAX);
+            assert!(pool.try_admit_within_cap(QSLOT_NODE_EXPAND, retained(120)));
+            assert!(pool.try_admit_within_cap(QSLOT_META_ANCHOR, retained(50)));
+            assert!(pool.try_admit_within_cap(QSLOT_GENERATION, retained(80)));
+        }
+        #[cfg(debug_assertions)]
+        assert_eq!(gauge(), before + 3);
+        drop(table);
+        #[cfg(debug_assertions)]
+        assert_eq!(gauge(), before);
     }
 }
