@@ -1,7 +1,7 @@
 # Plan: Per-Maintenance Tunable DiskANN Build Parameters
 
 - **Plan version:** v2
-- **Canonical plan file:** `/Volumes/external/vectorlite/plans/2026-12-06-diskann-tunable-maintenance-build-params.md`
+- **Canonical plan file:** `/Volumes/external/vectorlite/plans/2026-12-06-diskann-tunable-maintenance-build-params/plan.md`
 - **Date:** 2026-12-06 (Asia/Shanghai)
 - **Status:** Completed — all verification suites passed and Final Integrated Review Gate unanimously APPROVED
 
