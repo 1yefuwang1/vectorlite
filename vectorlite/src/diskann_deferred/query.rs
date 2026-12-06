@@ -33,7 +33,14 @@ use crate::diskann_store::codec::{
 use crate::diskann_store::nav_cache::{
     CacheKey, CodeSlabs, NavCache, ShadowStamp, ADJ_ENTRY_OVERHEAD, SLAB_ENTRY_OVERHEAD,
 };
-use crate::diskann_store::{DiskAnnTable, Generation, NavCacheLease, QueryRows, StorageNames};
+use crate::diskann_store::{
+    generation_sql, metadata_sql, AnchorLease, DiskAnnTable, Generation, LazyProjection, Metadata,
+    NavCacheLease, QueryProjection, QueryRows, QueryStatements, RetainedQueryStmt, StorageNames,
+    QSLOT_CURRENT_VERIFY, QSLOT_EXACT_POINT, QSLOT_EXACT_UNFILTERED, QSLOT_GENERATION,
+    QSLOT_NODE_EXPAND, QSLOT_NODE_IDENTITY, QSLOT_PRAGMA_DATA_VERSION, QSLOT_PRAGMA_SCHEMA_VERSION,
+    QSLOT_RERANK_POINT, QSLOT_RETIRED_COUNT, QSLOT_ROOT_SCORE, QSLOT_SHADOW_STAMP,
+    QUERY_TIER_A_SLOTS,
+};
 use crate::ffi;
 use crate::index_error::IndexError;
 use crate::index_options::QuantizationMode;
@@ -181,6 +188,20 @@ mod instrumentation {
     /// navigation cache for the next query, exercising exactly the uncached
     /// Format 6 path; consumed at operation start.
     static FORCE_NAV_CACHE_OFF: AtomicBool = AtomicBool::new(false);
+    /// Live process-wide gauge of retained read-only query statements. It is
+    /// incremented on every admission (including a leased `QSLOT_META_ANCHOR`)
+    /// and decremented only when the statement is actually finalized.
+    static QUERY_STMT_RETAINED: AtomicU64 = AtomicU64::new(0);
+    /// Reused retained slot executions/takes since the last counter reset.
+    static QUERY_STMT_HITS: AtomicU64 = AtomicU64::new(0);
+    /// Cold prepares that were admitted (or staged) into the retained pool.
+    static QUERY_STMT_MISSES: AtomicU64 = AtomicU64::new(0);
+    /// Evictions that finalized at least one retained query statement.
+    static QUERY_STMT_EVICTIONS: AtomicU64 = AtomicU64::new(0);
+    /// One-shot request used by Debug-only contract tests to run the next query
+    /// with cross-query statement retention disabled; consumed at operation
+    /// start.
+    static FORCE_QUERY_READERS_OFF: AtomicBool = AtomicBool::new(false);
 
     pub(super) fn set_search_l(l: usize) {
         LAST_SEARCH_L.store(u64::try_from(l).unwrap_or(u64::MAX), Ordering::Relaxed);
@@ -208,6 +229,37 @@ mod instrumentation {
     }
     pub(super) fn note_nav_cache_bytes(bytes: usize) {
         NAV_CACHE_BYTES.store(u64::try_from(bytes).unwrap_or(u64::MAX), Ordering::Relaxed);
+    }
+    pub(super) fn note_query_stmt_retained_add() {
+        QUERY_STMT_RETAINED.fetch_add(1, Ordering::Relaxed);
+    }
+    pub(super) fn note_query_stmt_retained_remove() {
+        QUERY_STMT_RETAINED.fetch_sub(1, Ordering::Relaxed);
+    }
+    pub(super) fn note_query_stmt_hit() {
+        QUERY_STMT_HITS.fetch_add(1, Ordering::Relaxed);
+    }
+    pub(super) fn note_query_stmt_miss() {
+        QUERY_STMT_MISSES.fetch_add(1, Ordering::Relaxed);
+    }
+    pub(super) fn note_query_stmt_eviction() {
+        QUERY_STMT_EVICTIONS.fetch_add(1, Ordering::Relaxed);
+    }
+    pub(super) fn take_force_query_readers_off() -> bool {
+        FORCE_QUERY_READERS_OFF.swap(false, Ordering::Relaxed)
+    }
+    /// Zeroes the per-window retained-statement counters. `retained` is a live
+    /// gauge, like `nav_cache_bytes`, and is deliberately left alone.
+    pub(super) fn reset_query_stmt_counters() {
+        QUERY_STMT_HITS.store(0, Ordering::Relaxed);
+        QUERY_STMT_MISSES.store(0, Ordering::Relaxed);
+        QUERY_STMT_EVICTIONS.store(0, Ordering::Relaxed);
+    }
+    /// Current retained-statement gauge (the exported hook reads it directly
+    /// and this crate's unit tests use this accessor).
+    #[cfg(test)]
+    pub(super) fn query_stmt_retained() -> u64 {
+        QUERY_STMT_RETAINED.load(Ordering::Relaxed)
     }
     /// Zeroes all eight navigation-cache counters for one measured operation.
     pub(super) fn reset_nav_cache_counters() {
@@ -646,6 +698,49 @@ mod instrumentation {
     pub extern "C" fn vectorlite_test_fail_reader_prepare(mask: u64) {
         FAIL_READER_PREPARE.fetch_or(mask, Ordering::Relaxed);
     }
+    /// Reports reused retained query-statement slots since the last reset.
+    ///
+    /// Debug builds only; release artifacts export no instrumentation.
+    #[no_mangle]
+    pub extern "C" fn vectorlite_test_query_stmt_hits() -> u64 {
+        QUERY_STMT_HITS.load(Ordering::Relaxed)
+    }
+    /// Reports cold prepares admitted into the retained query-statement pool.
+    ///
+    /// Debug builds only; release artifacts export no instrumentation.
+    #[no_mangle]
+    pub extern "C" fn vectorlite_test_query_stmt_misses() -> u64 {
+        QUERY_STMT_MISSES.load(Ordering::Relaxed)
+    }
+    /// Reports evictions that finalized at least one retained query statement.
+    ///
+    /// Debug builds only; release artifacts export no instrumentation.
+    #[no_mangle]
+    pub extern "C" fn vectorlite_test_query_stmt_evictions() -> u64 {
+        QUERY_STMT_EVICTIONS.load(Ordering::Relaxed)
+    }
+    /// Reports the live process-wide gauge of retained query statements.
+    ///
+    /// This is a live gauge, not a per-window counter: it is never zeroed by
+    /// `reset_query_counters()`, so a native host can prove the exact
+    /// `prepares + retained_before == finalizes + retained_after` conservation
+    /// law and that a closed connection retained nothing. Debug builds only;
+    /// release artifacts export no instrumentation.
+    #[no_mangle]
+    pub extern "C" fn vectorlite_test_query_stmt_retained() -> u64 {
+        QUERY_STMT_RETAINED.load(Ordering::Relaxed)
+    }
+    /// Disables cross-query statement retention for the next knn operation.
+    ///
+    /// The hook is one-shot, consumed at operation start even on an early route,
+    /// and Debug builds only. The operation evicts every retained statement and
+    /// then runs exactly the per-query prepare/finalize path, so results, budget
+    /// and visit charges are identical to the retained path. Release artifacts
+    /// export no instrumentation.
+    #[no_mangle]
+    pub extern "C" fn vectorlite_test_force_query_readers_off() {
+        FORCE_QUERY_READERS_OFF.store(true, Ordering::Relaxed);
+    }
 }
 
 fn record_search_l(l: usize) {
@@ -713,6 +808,16 @@ fn take_force_nav_cache_off() -> bool {
         false
     }
 }
+fn take_force_query_readers_off() -> bool {
+    #[cfg(debug_assertions)]
+    {
+        instrumentation::take_force_query_readers_off()
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        false
+    }
+}
 /// Records navigation-cache entries dropped by eviction, stale, over budget or
 /// on a write path; a no-op in release builds.
 ///
@@ -733,6 +838,43 @@ pub(crate) fn note_nav_cache_bytes(bytes: usize) {
     #[cfg(not(debug_assertions))]
     let _ = bytes;
 }
+/// Records one newly retained read-only query statement in the Debug gauge.
+///
+/// Exposed to the store, which owns the retained pool; a no-op in release
+/// builds, where the whole instrumentation module is compiled out.
+pub(crate) fn note_query_stmt_retained_add() {
+    #[cfg(debug_assertions)]
+    instrumentation::note_query_stmt_retained_add();
+}
+/// Records one finalized retained query statement in the Debug gauge.
+///
+/// The complement of [`note_query_stmt_retained_add`]; leasable anchors stay
+/// counted until the return path finalizes them, never when they are taken.
+pub(crate) fn note_query_stmt_retained_remove() {
+    #[cfg(debug_assertions)]
+    instrumentation::note_query_stmt_retained_remove();
+}
+/// Records one reused retained query-statement slot.
+fn note_query_stmt_hit() {
+    #[cfg(debug_assertions)]
+    instrumentation::note_query_stmt_hit();
+}
+/// Records one cold prepare admitted into the retained query-statement pool.
+fn note_query_stmt_miss() {
+    #[cfg(debug_assertions)]
+    instrumentation::note_query_stmt_miss();
+}
+/// Records one retained-query-statement eviction that finalized a slot.
+pub(crate) fn note_query_stmt_eviction() {
+    #[cfg(debug_assertions)]
+    instrumentation::note_query_stmt_eviction();
+}
+/// Reports the live retained-query-statement gauge to this crate's unit tests.
+#[cfg(all(test, debug_assertions))]
+pub(crate) fn query_stmt_retained() -> u64 {
+    instrumentation::query_stmt_retained()
+}
+
 fn note_code_bulk_load() {
     #[cfg(debug_assertions)]
     instrumentation::note_code_bulk_load();
@@ -833,6 +975,9 @@ pub(crate) fn reset_query_counters() {
     // All eight D7 navigation-cache counters, so one native measurement covers
     // exactly one operation (D7).
     instrumentation::reset_nav_cache_counters();
+    // The three per-window retained-statement counters; the retained gauge is a
+    // live value and is never zeroed here (D5).
+    instrumentation::reset_query_stmt_counters();
 }
 
 /// The single query-side SQLite MEMUSED sample.
@@ -907,6 +1052,504 @@ fn core_bytes(head: usize, admitted: usize) -> usize {
         head.saturating_sub(admitted)
             .saturating_sub(REPREPARE_HEADROOM)
     }
+}
+
+/// Shared exact-stream body for the retained reader, the staged lazy reader and
+/// HEAD's transient fallback.
+#[allow(clippy::too_many_arguments)]
+fn exact_stream(
+    table: &DiskAnnTable,
+    generation: &Generation,
+    budget: &mut Budget,
+    decode: &mut Vec<f32>,
+    statement: &mut Statement<'static>,
+    query: &[f32],
+    k: usize,
+    rowid: Option<u64>,
+    results: &mut Vec<SearchResult>,
+) -> Result<()> {
+    reset_reader(statement)?;
+    match rowid {
+        // Point stream: generation_id plus the exact public rowid probe.
+        Some(rowid) => {
+            statement.bind_i64(1, checked_id(generation.generation_id)?)?;
+            statement.bind_i64(2, checked_id(rowid)?)?;
+        }
+        // Unfiltered stream: the whole packed generation key range, so the
+        // plan is one INTEGER PRIMARY KEY range seek with no ORDER BY sorter
+        // and a forged row above `total_count` still reaches `exact_identity`.
+        None => {
+            let (low, high) = gen_key_bounds(generation.generation_id)?;
+            statement.bind_i64(1, low)?;
+            statement.bind_i64(2, high)?;
+        }
+    }
+    // Charge point misses too: a huge IN set cannot evade the visit bound.
+    if rowid.is_some() {
+        budget.visit()?;
+    }
+    let mut count = 0usize;
+    while statement.step()? == Step::Row {
+        if rowid.is_none() {
+            budget.visit()?;
+        }
+        count += 1;
+        if count
+            > usize::try_from(generation.eligible_count)
+                .map_err(|_| too_big("DiskANN eligible population overflow"))?
+            || (rowid.is_some() && count > 1)
+        {
+            return Err(corrupt("DiskANN eligible count/rowid uniqueness mismatch"));
+        }
+        let (_, label) = exact_identity(generation, statement)?;
+        check_blob(statement, 6, 7, table.vector_bytes(), "query vector")?;
+        let metric = table.space().distance_type;
+        let dimension = table.space().dim;
+        let mut distance = 0.0;
+        statement.with_column_blob(7, |bytes| {
+            with_decoded_vector(bytes, dimension, decode, &mut |vector| {
+                let vector = vector
+                    .validate(dimension)
+                    .map_err(|_| corrupt("DiskANN eligible vector invalid"))?;
+                distance = score(metric, query, vector)?;
+                Ok(())
+            })
+        })?;
+        insert_best(results, SearchResult::new(distance, label), k);
+    }
+    if rowid.is_none() && count as u64 != generation.eligible_count {
+        return Err(corrupt("DiskANN published eligible count mismatch"));
+    }
+    Ok(())
+}
+
+/// How one checked-out read-only query statement leaves the operation (D3.2).
+///
+/// The `query_stmt_retained` gauge counts a statement from the moment it is
+/// admitted until it is actually finalized. A statement taken out of
+/// `QueryStatements` therefore still holds exactly one credit: it may only
+/// leave through `put()` (`Return`) or through
+/// `QueryStatements::discard_taken()` (`Discard`). A statement this operation
+/// prepared itself was never admitted and is finalized directly (`Finish`),
+/// with no gauge change. Every path that abandons a checked-out reader resolves
+/// it through this decision, so a failed read, a declined commit and a rejected
+/// slot return can never leak a credit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PooledExit {
+    /// It goes back into the slot it came from; the gauge credit stays.
+    Return,
+    /// It is finalized through the pool; exactly one credit leaves the gauge.
+    Discard,
+    /// It was never admitted; finalizing it never touches the gauge.
+    Finish,
+}
+
+/// Resolves one checked-out statement's exit path.
+///
+/// `slot_free` is only consulted for a pooled statement: a rejection that
+/// cannot be routed through `discard_taken` (an unexpectedly occupied slot,
+/// an abandoned read) must still release the credit.
+fn pooled_exit(pooled: bool, slot_free: bool) -> PooledExit {
+    match (pooled, slot_free) {
+        (false, _) => PooledExit::Finish,
+        (true, true) => PooledExit::Return,
+        (true, false) => PooledExit::Discard,
+    }
+}
+
+/// Operation-local staging for freshly prepared Tier-B statements (D3.3).
+///
+/// A statement prepared before the two-tier split cannot be admitted yet: the
+/// `tier_b_budget` and `admitted_cap` it must respect are only known after the
+/// Tier-A readers, the carry and the navigation cache's slice are decided. It is
+/// therefore held here, finalized with zero gauge change on every early exit, and
+/// offered into the pool strictly inside `tier_b_budget` after `guard.verify`.
+struct PendingSetup {
+    slot: usize,
+    statement: Option<Statement<'static>>,
+    bytes: usize,
+    reprepares: i32,
+}
+
+#[derive(Default)]
+struct PendingSetupStmts {
+    items: Vec<PendingSetup>,
+}
+
+impl PendingSetupStmts {
+    fn new() -> Self {
+        Self { items: Vec::new() }
+    }
+    /// Stages one freshly prepared statement and its MEMUSED measurement.
+    fn stage(&mut self, slot: usize, statement: Statement<'static>, bytes: usize) {
+        self.items.push(PendingSetup {
+            slot,
+            reprepares: statement.reprepares(),
+            statement: Some(statement),
+            bytes,
+        });
+    }
+    /// Finalizes every staged statement. A staged statement was never admitted,
+    /// so this never touches the retained gauge.
+    fn finish_all(&mut self) {
+        for item in &mut self.items {
+            if let Some(statement) = item.statement.take() {
+                let _ = statement.finish();
+            }
+        }
+        self.items.clear();
+    }
+    /// Offers each staged statement inside `cursor` and admits it within the
+    /// pool's `admitted_cap`, finalizing anything that does not fit (D3.3 P5).
+    fn commit(&mut self, pool: &mut QueryStatements, cursor: &mut ReaderAllowance) {
+        for item in self.items.drain(..) {
+            let Some(statement) = item.statement else {
+                continue;
+            };
+            if cursor.offer_non_closing(Some(item.bytes)).is_none() {
+                let _ = statement.finish();
+                continue;
+            }
+            let retained = RetainedQueryStmt {
+                statement,
+                bytes: item.bytes,
+                reprepares: item.reprepares,
+            };
+            if pool.try_admit_within_cap(item.slot, retained) {
+                note_query_stmt_miss();
+            }
+        }
+    }
+}
+
+/// The pre-`open_navigation` disjoint split between the Tier-B statement budget
+/// and the navigation-cache slice (D3.3 P4).
+///
+/// The two slices can never overlap: on a normal budget the whole remaining
+/// Tier-A allowance is reserved for Tier-B statements first and only the true
+/// surplus is handed to `NavCache`; on a tight budget Tier-B is closed entirely
+/// and `NavCache` receives all of the surplus.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TierSplit {
+    /// Bytes the six setup/pragma statements may retain.
+    tier_b_budget: usize,
+    /// Bytes handed to the navigation cache.
+    nav_surplus: usize,
+    /// Bytes the split reserved away from the navigation cache for Tier-B
+    /// statements, the mutation stamp checked out for this operation and any
+    /// anchor a concurrent cursor still holds.
+    reserved: usize,
+    /// The same reservation without the operation-local mutation stamp: on
+    /// `NavRoute::Local` only statements that survive the operation occupy the
+    /// copied core allowance, and a transient stamp is finalized instead.
+    core_reserved: usize,
+    /// Exact ceiling admitted Tier-A plus Tier-B statements may occupy.
+    admitted_cap: usize,
+    /// Whether the tight branch was taken.
+    tight: bool,
+}
+
+fn two_tier_split(
+    raw_surplus: usize,
+    remaining: usize,
+    leased: usize,
+    held: usize,
+    tier_a_bytes: usize,
+) -> TierSplit {
+    // The mutation stamp is checked out for the whole operation, so the cache
+    // slice must never overlap it; the core allowance only has to answer for the
+    // statements that survive, which is exactly `tier_b_budget`.
+    let live = leased.saturating_add(held);
+    if raw_surplus >= 2 * remaining {
+        // Normal budget: reserve the whole remaining Tier-A allowance for the
+        // setup/pragma statements before the navigation cache sees anything. A
+        // concurrent cursor's leased anchor is part of that reservation, so the
+        // cache can never overlap it either.
+        let reserved = remaining.max(live);
+        TierSplit {
+            tier_b_budget: remaining,
+            nav_surplus: raw_surplus.saturating_sub(reserved),
+            reserved,
+            core_reserved: remaining.max(leased),
+            admitted_cap: tier_a_bytes.saturating_add(remaining),
+            tight: false,
+        }
+    } else {
+        // Tight budget: no statement may be retained at all, so the navigation
+        // cache receives every surplus byte the leased anchor does not occupy.
+        TierSplit {
+            tier_b_budget: 0,
+            nav_surplus: raw_surplus.saturating_sub(live),
+            reserved: live,
+            core_reserved: leased,
+            admitted_cap: tier_a_bytes,
+            tight: true,
+        }
+    }
+}
+
+/// The one owner-visit window a lazy projection is admitted against (D1.3).
+///
+/// The check runs before the first projected row leaves SQLite, so an exhausted
+/// `max_visits` budget fails with `SQLITE_TOOBIG` and zero rows emitted instead
+/// of producing a partial result set.
+fn lazy_admit_projection(lazy: &mut LazyProjection, outstanding: usize) -> Result<()> {
+    if lazy.current_verified_in_filter || lazy.projection_admitted {
+        return Ok(());
+    }
+    if lazy.remaining_visits < outstanding {
+        return Err(too_big("DiskANN query exceeded max_visits"));
+    }
+    lazy.projection_admitted = true;
+    Ok(())
+}
+
+/// Charges one lazily resolved projection visit and republishes the live total.
+fn lazy_charge_projection_visit(lazy: &mut LazyProjection) {
+    lazy.remaining_visits = lazy.remaining_visits.saturating_sub(1);
+    lazy.total_visits_so_far = lazy.total_visits_so_far.saturating_add(1);
+    record_owner_visits(lazy.total_visits_so_far);
+}
+
+/// The single-row repeat cache answer, so a second `COL_VECTOR` reference on the
+/// same row executes no SQL and charges no second visit.
+fn lazy_cached_row(lazy: &LazyProjection, current: usize) -> Option<&[u8]> {
+    match &lazy.cached_row {
+        Some((row, bytes)) if *row == current => Some(bytes),
+        _ => None,
+    }
+}
+
+/// Runs one read on the retained slot for `shape`.
+///
+/// Returns `None` when retention is off or no slot was retained, so the caller
+/// takes the operation-local prepare path. A completed read goes straight back
+/// into its slot (gauge unchanged); a failed one is finalized exactly once.
+fn pooled_read<T>(
+    table: &DiskAnnTable,
+    retain: bool,
+    shape: ReaderShape,
+    read: impl FnOnce(&mut Statement<'static>) -> Result<T>,
+) -> Option<Result<T>> {
+    if !retain {
+        return None;
+    }
+    let slot = shape.slot()?;
+    let mut retained = take_pooled(table, slot)?;
+    match read(&mut retained.statement) {
+        Ok(value) => {
+            table.query_statements().put(slot, retained);
+            Some(Ok(value))
+        }
+        Err(error) => {
+            table.query_statements().discard_taken(retained);
+            Some(Err(error))
+        }
+    }
+}
+
+/// Prepares one reader shape, honoring the Debug-only forced-failure hook.
+///
+/// A forced failure is a real prepare dispatch with invalid SQL, so the attempt
+/// counter sees it while the successful-prepare counter does not, and the shape
+/// silently falls back to the scalar path exactly like any other admission
+/// prepare failure.
+fn prepare_reader_sql(
+    table: &DiskAnnTable,
+    shape: ReaderShape,
+    sql: &str,
+) -> Result<Statement<'static>> {
+    if take_failed_reader_prepare(shape) {
+        return table
+            .connection()
+            .prepare(&format!("{sql} forced_reader_prepare_failure"));
+    }
+    table.connection().prepare(sql)
+}
+
+/// The outcome of one reprepare-gated MEMUSED re-measure of a retained reader.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReprepareSample {
+    /// The REPREPARE counter did not move: keep the admission-time measurement.
+    Unchanged,
+    /// The program was rebuilt and is still measurable at `bytes`.
+    Measured(usize),
+    /// The program was rebuilt and SQLite no longer measures it. The slot leaves
+    /// the gauge and the read continues on the operation-local scalar prepare:
+    /// an unmeasurable reader is an accounting event, never a query error
+    /// (matching `take_pooled` and `doc/diskann.md`).
+    Unmeasurable,
+}
+
+/// Samples one reused retained reader, re-measuring only after a reprepare.
+fn reprepare_sample(
+    last: i32,
+    current: i32,
+    measure: impl FnOnce() -> Option<usize>,
+) -> ReprepareSample {
+    if !should_remeasure(last, current) {
+        return ReprepareSample::Unchanged;
+    }
+    match measure() {
+        Some(bytes) => ReprepareSample::Measured(bytes),
+        None => ReprepareSample::Unmeasurable,
+    }
+}
+
+/// Takes one retained slot for this operation, re-measuring it only after a
+/// transparent reprepare.
+///
+/// Returns `None` when the slot is empty or the statement became unmeasurable
+/// (in which case the slot is finalized and leaves the gauge at once, and the
+/// caller serves the read from its transient scalar prepare).
+fn take_pooled(table: &DiskAnnTable, slot: usize) -> Option<RetainedQueryStmt> {
+    let mut retained = table.query_statements().take(slot)?;
+    note_query_stmt_hit();
+    let current = retained.statement.reprepares();
+    match reprepare_sample(retained.reprepares, current, || {
+        measure_statement(&retained.statement)
+    }) {
+        ReprepareSample::Unchanged => {}
+        ReprepareSample::Measured(bytes) => {
+            retained.bytes = bytes;
+            retained.reprepares = current;
+        }
+        ReprepareSample::Unmeasurable => {
+            table.query_statements().discard_taken(retained);
+            return None;
+        }
+    }
+    Some(retained)
+}
+
+/// One lazy route reader prepared during this operation and not yet offered to
+/// `QueryStatements` (D3.3 Priority 5 staging).
+///
+/// The pool's `admitted_cap` stays closed for the whole traversal, so a cold
+/// lazy reader lives here: it is reused operation-locally, and only
+/// `commit_query_statements` may admit it, after `guard.verify()` succeeded. It
+/// therefore never touches `query_stmt_retained` before the operation proved its
+/// snapshot.
+struct StagedReader {
+    slot: usize,
+    statement: Option<Statement<'static>>,
+    /// MEMUSED at the cold prepare; the commit admits exactly this measurement.
+    bytes: usize,
+    reprepares: i32,
+}
+
+/// Runs one lazy route read on the operation-local staged statement for `slot`.
+///
+/// Returns `None` when retention is off or the cold prepare failed, so the
+/// caller serves the read from its transient prepare/finalize path. A reused
+/// staged statement costs zero prepares, zero MEMUSED samples and zero gauge
+/// changes; a cold one is prepared and measured exactly once.
+fn staged_read<T>(
+    staged: &mut Vec<StagedReader>,
+    retain: bool,
+    slot: usize,
+    prepare: impl FnOnce() -> Option<Statement<'static>>,
+    read: impl FnOnce(&mut Statement<'static>) -> Result<T>,
+) -> Option<Result<T>> {
+    if !retain {
+        return None;
+    }
+    if let Some(entry) = staged.iter_mut().find(|entry| entry.slot == slot) {
+        let statement = entry.statement.as_mut()?;
+        return Some(read(statement));
+    }
+    let mut statement = prepare()?;
+    let Some(bytes) = measure_statement(&statement) else {
+        let _ = statement.finish();
+        return None;
+    };
+    let reprepares = statement.reprepares();
+    match read(&mut statement) {
+        Ok(value) => {
+            staged.push(StagedReader {
+                slot,
+                statement: Some(statement),
+                bytes,
+                reprepares,
+            });
+            Some(Ok(value))
+        }
+        Err(error) => {
+            let _ = statement.finish();
+            Some(Err(error))
+        }
+    }
+}
+
+/// Which commit stage one staged reader belongs to (D3.3 Priority 5 order).
+///
+/// `TierA` precedes `TierB` so a tight statement budget can only ever decline
+/// the Tier-B slots: `RerankPoint`/`NodeIdentity` and the lazy Tier-A readers are
+/// committed first, inside `admitted_cap`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum CommitStage {
+    TierA,
+    TierB,
+}
+
+/// Classifies one staged slot by its commit stage.
+fn commit_stage(slot: usize) -> CommitStage {
+    if slot < QUERY_TIER_A_SLOTS {
+        CommitStage::TierA
+    } else {
+        CommitStage::TierB
+    }
+}
+
+/// Whether `tier_b_budget` can admit anything at all in that stage.
+///
+/// A zero Tier-B budget (the tight branch) declines every Tier-B slot, including
+/// `QSLOT_ROOT_SCORE`; a Tier-A commitment is never gated on it.
+fn commit_admits(stage: CommitStage, tier_b_budget: usize) -> bool {
+    match stage {
+        CommitStage::TierA => true,
+        CommitStage::TierB => tier_b_budget > 0,
+    }
+}
+
+/// Finalizes every staged lazy reader that was not admitted.
+///
+/// A staged reader was never admitted, so this never touches the retained
+/// gauge: it is the operation's own transient cleanup.
+fn finalize_staged(staged: &mut Vec<StagedReader>) {
+    for entry in staged.drain(..) {
+        if let Some(statement) = entry.statement {
+            let _ = statement.finish();
+        }
+    }
+}
+
+/// One `QSLOT_CURRENT_VERIFY` pass: one charged owner visit and one vector-less
+/// point read per accepted row (D1.2).
+///
+/// The check proves the row still resolves through `current` for this exact
+/// generation, so D10's corruption rows fail closed on every route even when the
+/// traversal shape never joined `diskann_current` and no vector is projected.
+fn current_verify_pass(
+    generation: &Generation,
+    budget: &mut Budget,
+    statement: &mut Statement<'static>,
+    results: &[SearchResult],
+) -> Result<()> {
+    for result in results {
+        budget.visit()?;
+        reset_reader(statement)?;
+        statement.bind_i64(1, checked_id(generation.generation_id)?)?;
+        statement.bind_i64(2, checked_id(result.rowid)?)?;
+        if statement.step()? != Step::Row {
+            return Err(corrupt("DiskANN accepted immutable projection missing"));
+        }
+        exact_identity(generation, statement)?;
+        if statement.step()? != Step::Done {
+            return Err(corrupt("DiskANN accepted rowid not unique"));
+        }
+    }
+    Ok(())
 }
 
 /// Sequential, priority-ordered reader admission.
@@ -997,6 +1640,16 @@ impl ReaderShape {
     fn index(self) -> usize {
         self as usize
     }
+    /// The retained query-statement slot this shape occupies (D3.2).
+    fn slot(self) -> Option<usize> {
+        match self {
+            Self::NodeExpand => Some(QSLOT_NODE_EXPAND),
+            Self::RerankPoint => Some(QSLOT_RERANK_POINT),
+            Self::NodeIdentity => Some(QSLOT_NODE_IDENTITY),
+            Self::ExactUnfiltered => Some(QSLOT_EXACT_UNFILTERED),
+            Self::ExactPoint => Some(QSLOT_EXACT_POINT),
+        }
+    }
     /// Debug-only hook bit selecting this shape.
     #[cfg(debug_assertions)]
     fn mask(self) -> u64 {
@@ -1041,19 +1694,20 @@ impl ReaderPlan {
     }
 }
 
-/// Shapes used by a graph-route search, highest expected value first. The exact
-/// shape is filter-aware and the projection reader is only planned when an
-/// accepted row is projected.
+/// Shapes used by a graph-route search, highest expected value first (D2).
+///
+/// The plan is deliberately minimal: the exact stream reader (`ExactUnfiltered`)
+/// is never prepared for a graph query (it is admitted only on the exact route
+/// or lazily inside the shortfall fallback), the point reader is only planned for
+/// a rowid filter (projection is lazy and never needs it), and `NodeExpand` is
+/// deferred until the first adjacency miss so a warm navigation cache pays zero
+/// expansion prepares.
 fn graph_reader_plan(filter: &SearchFilter<'_>, project: bool) -> ReaderPlan {
+    let _ = project;
     let mut plan = ReaderPlan::new();
-    plan.push(ReaderShape::NodeExpand);
     plan.push(ReaderShape::RerankPoint);
     plan.push(ReaderShape::NodeIdentity);
-    match filter {
-        SearchFilter::None => plan.push(ReaderShape::ExactUnfiltered),
-        SearchFilter::Equals(_) | SearchFilter::In(_) => plan.push(ReaderShape::ExactPoint),
-    }
-    if project {
+    if matches!(filter, SearchFilter::Equals(_) | SearchFilter::In(_)) {
         plan.push(ReaderShape::ExactPoint);
     }
     plan
@@ -1117,6 +1771,9 @@ struct Readers {
     /// the never-measured sentinel, so even a first read from counter zero
     /// re-measures once and every finalized slot starts over.
     reprepares: [i32; READER_SHAPES],
+    /// True for a shape whose statement was taken from the retained pool, so the
+    /// commit step puts it back instead of trying to admit it again.
+    pooled: [bool; READER_SHAPES],
     /// Sum of the admission measurements for the retained shapes.
     retained_total: usize,
     /// Non-demotable admitted bytes (the retired-set shape). The load statement
@@ -1128,6 +1785,14 @@ struct Readers {
     /// One-shot Debug demotion request captured at operation start; always false
     /// in release builds and never read while a reader is on a row.
     force_demote: bool,
+    /// Whether any reader was demoted (or `force_demote` fired) during this
+    /// operation. A demoted operation never commits its readers back (D3.3).
+    demoted: bool,
+    /// Statements that came from the retained pool and were finalized here
+    /// (demotion, an unmeasurable reprepare or a failed operation). The pool owns
+    /// their gauge credit, so the graph drains this list and discards them
+    /// through `QueryStatements::discard_taken` exactly once.
+    obsolete: Vec<RetainedQueryStmt>,
 }
 impl Readers {
     fn new() -> Self {
@@ -1135,10 +1800,13 @@ impl Readers {
             statements: std::array::from_fn(|_| None),
             measurements: [None; READER_SHAPES],
             reprepares: [i32::MIN; READER_SHAPES],
+            pooled: [false; READER_SHAPES],
             retained_total: 0,
             pinned_total: 0,
             high_water: 0,
             force_demote: false,
+            demoted: false,
+            obsolete: Vec::new(),
         }
     }
     /// Captures the one-shot Debug demotion request for this operation, so the
@@ -1156,14 +1824,75 @@ impl Readers {
         self.statements[shape.index()] = Some(statement);
     }
     fn retain(&mut self, shape: ReaderShape, statement: Statement<'static>, bytes: usize) {
+        self.retain_with_origin(shape, statement, bytes, false);
+    }
+    /// Retains a shape whose statement was taken from the retained pool.
+    fn retain_retained(&mut self, shape: ReaderShape, statement: Statement<'static>, bytes: usize) {
+        self.retain_with_origin(shape, statement, bytes, true);
+    }
+    fn retain_with_origin(
+        &mut self,
+        shape: ReaderShape,
+        statement: Statement<'static>,
+        bytes: usize,
+        pooled: bool,
+    ) {
         let index = shape.index();
         // The REPREPARE counter sampled with the measurement is the only signal
         // that SQLite may have rebuilt this program behind our back.
         self.reprepares[index] = statement.reprepares();
         self.statements[index] = Some(statement);
         self.measurements[index] = Some(bytes);
+        self.pooled[index] = pooled;
         self.retained_total = self.retained_total.saturating_add(bytes);
         self.high_water = self.retained_total;
+    }
+    /// Clears one checked-out shape's bookkeeping and reports what it held.
+    ///
+    /// A failed read holds the statement outside the slot table: `take()` already
+    /// emptied `statements[index]`, so `finish_all` can never see it. This is
+    /// therefore the only place its pooled origin and measurement can be
+    /// recovered before the gauge release (D3.2).
+    fn abandon(&mut self, shape: ReaderShape) -> (Option<usize>, bool) {
+        let index = shape.index();
+        let bytes = self.measurements[index];
+        let pooled = self.pooled[index];
+        self.measurements[index] = None;
+        self.reprepares[index] = i32::MIN;
+        self.pooled[index] = false;
+        (bytes, pooled)
+    }
+    /// Moves every still-admitted reader out for the post-verify commit.
+    ///
+    /// Returns an empty set when this operation demoted a reader: a demoted
+    /// operation proved its statement envelope no longer holds, so nothing about
+    /// it may be retained. The statements handed out keep their exact
+    /// measurement and pooled origin, and the caller either puts them back or
+    /// admits them within `admitted_cap`.
+    fn survivors(&mut self) -> Vec<(ReaderShape, Statement<'static>, usize, i32, bool)> {
+        let mut survivors = Vec::new();
+        if !self.demoted {
+            for shape in ReaderShape::ALL {
+                let index = shape.index();
+                if let (Some(statement), Some(bytes)) =
+                    (self.statements[index].take(), self.measurements[index])
+                {
+                    survivors.push((
+                        shape,
+                        statement,
+                        bytes,
+                        self.reprepares[index],
+                        self.pooled[index],
+                    ));
+                }
+            }
+        }
+        self.demote_all();
+        survivors
+    }
+    /// Whether any retained-pool gauge credit is still waiting to be released.
+    fn has_obsolete(&self) -> bool {
+        !self.obsolete.is_empty()
     }
     /// Records a non-demotable admitted shape (the retired-set load).
     fn pin(&mut self, bytes: usize) {
@@ -1202,10 +1931,22 @@ impl Readers {
         let Some(statement) = self.statements[index].take() else {
             return;
         };
+        // Capture the pooled origin and the admission measurement before the
+        // sample: a demotion inside `apply_read_sample` clears both, and this
+        // statement is outside the slot table, so nothing else can release its
+        // `query_stmt_retained` credit (D3.2).
+        let pooled = self.pooled[index];
+        let bytes = self.measurements[index].unwrap_or(0);
         let current = statement.reprepares();
         self.apply_read_sample(shape, current, || measure_statement(&statement));
         if self.measurements[index].is_some() {
             self.statements[index] = Some(statement);
+        } else if pooled {
+            self.obsolete.push(RetainedQueryStmt {
+                statement,
+                bytes,
+                reprepares: i32::MIN,
+            });
         } else {
             let _ = statement.finish();
         }
@@ -1250,10 +1991,23 @@ impl Readers {
         // Clearing the measurement first marks the shape unretained even when
         // `note_read` holds its statement: the slot is empty either way, and the
         // sampler finishes that statement itself.
+        let bytes = self.measurements[index].unwrap_or(0);
+        let pooled = self.pooled[index];
         self.measurements[index] = None;
         self.reprepares[index] = i32::MIN;
+        self.pooled[index] = false;
         if let Some(statement) = self.statements[index].take() {
-            let _ = statement.finish();
+            if pooled {
+                // A pooled statement still carries its retained gauge credit:
+                // hand it to the pool instead of finalizing it here.
+                self.obsolete.push(RetainedQueryStmt {
+                    statement,
+                    bytes,
+                    reprepares: i32::MIN,
+                });
+            } else {
+                let _ = statement.finish();
+            }
         }
     }
     fn demote_all(&mut self) {
@@ -1261,25 +2015,45 @@ impl Readers {
             self.finalize(shape);
         }
         self.reprepares.fill(i32::MIN);
+        self.pooled.fill(false);
         self.high_water = 0;
+        self.demoted = true;
     }
     fn demote_to_admitted(&mut self) {
+        let mut demoted = false;
         for index in demotion_order(&self.measurements) {
             if self.aggregate() <= self.retained_total {
                 break;
             }
+            demoted |= self.measurements[index].is_some();
             self.finalize(ReaderShape::ALL[index]);
         }
         self.high_water = self.aggregate();
+        if demoted {
+            // A growth-driven demotion is still a demotion: the operation may not
+            // commit its readers back (D3.3 Priority 5).
+            self.demoted = true;
+        }
     }
     /// Finalizes every remaining reader, returning the first cleanup error.
     fn finish_all(&mut self) -> Result<()> {
         let mut cleanup = Ok(());
         for shape in ReaderShape::ALL {
             let index = shape.index();
+            let bytes = self.measurements[index].unwrap_or(0);
+            let pooled = self.pooled[index];
             self.measurements[index] = None;
             self.reprepares[index] = i32::MIN;
+            self.pooled[index] = false;
             if let Some(statement) = self.statements[index].take() {
+                if pooled {
+                    self.obsolete.push(RetainedQueryStmt {
+                        statement,
+                        bytes,
+                        reprepares: i32::MIN,
+                    });
+                    continue;
+                }
                 if let Err(error) = statement.finish() {
                     if cleanup.is_ok() {
                         cleanup = Err(error);
@@ -2013,27 +2787,31 @@ fn node_identity_read(
 
 /// The frozen root is the only node whose vector is still read from its node
 /// row: it has no canonical entries row and no adjacency slot identity.
-fn root_score_scalar(
+///
+/// One `root_score_sql` execution: reset, bind the packed `node_key`, prove the
+/// root's role/identity and hand its node-row vector to `action`. It charges
+/// nothing (the caller owns the scored-candidate visit) and drains to `DONE`, so
+/// a reused `QSLOT_ROOT_SCORE` statement always goes back resettable.
+fn root_score_read(
     table: &DiskAnnTable,
     generation: &Generation,
     retired: &Retired,
+    statement: &mut Statement<'static>,
     id: u64,
     decode: &mut Vec<f32>,
     action: &mut dyn FnMut(StoredVector<'_>) -> Result<()>,
 ) -> Result<()> {
-    let sql = root_score_sql(table);
-    scalar_node_row(
-        table,
-        &sql,
-        generation,
-        id,
-        "DiskANN referenced root node is missing",
-        "DiskANN root node not unique",
-        move |statement| {
-            node_identity_of(generation, retired, statement, id)?;
-            node_vector_of(table, statement, 3, 4, decode, action)
-        },
-    )
+    reset_reader(statement)?;
+    bind_node(generation, statement, id)?;
+    if statement.step()? != Step::Row {
+        return Err(corrupt("DiskANN referenced root node is missing"));
+    }
+    node_identity_of(generation, retired, statement, id)?;
+    node_vector_of(table, statement, 3, 4, decode, action)?;
+    if statement.step()? != Step::Done {
+        return Err(corrupt("DiskANN root node not unique"));
+    }
+    Ok(())
 }
 
 /// Fast-route scored-row classification: interval bounds first, then exact
@@ -2381,7 +3159,8 @@ fn deliver_batch_vector(
     action(index, id, rowid, vector)
 }
 
-type QueryOutcome = (Vec<SearchResult>, Option<Vec<Vec<u8>>>);
+/// One successful graph route: the sorted results and their lazy projection.
+type QueryOutcome = (Vec<SearchResult>, QueryProjection);
 
 /// The published generation's retired-entry identities, resolved once at
 /// operation start inside the metadata anchor's snapshot.
@@ -2463,6 +3242,24 @@ struct PublishedGraph<'a, 'f> {
     /// Real (release-active) post-processing boundary. Only decision reads taken
     /// while this is set populate the carry.
     in_post_process: bool,
+    /// Whether this operation may reuse and commit retained query statements
+    /// (D5 `force_query_readers_off` clears it for exactly one operation).
+    retain: bool,
+    /// The `PRAGMA schema_version` this operation read while probing the
+    /// navigation cache; the lazy projection's fast-path mid-cursor mutation
+    /// guard uses it to skip the ten-table stamp.
+    schema_version: Option<i64>,
+    /// Tier-B statement bytes reserved away from the copied core allowance when
+    /// `open_navigation()` fell through to `NavRoute::Local`, where the
+    /// navigation cache does not exist and the core would otherwise receive them.
+    reserved_tier_b: usize,
+    /// Cold lazy route readers this operation prepared but may not admit until
+    /// `commit_query_statements` runs (D3.3 Priority 5): `QSLOT_NODE_EXPAND`,
+    /// `QSLOT_EXACT_UNFILTERED`, `QSLOT_EXACT_POINT` and
+    /// `QSLOT_CURRENT_VERIFY` as Tier-A, and `QSLOT_ROOT_SCORE` as Tier-B.
+    /// Staging keeps `admitted_cap` closed for the whole traversal, so a
+    /// mid-traversal lazy reader can never displace a retained route reader.
+    staged: Vec<StagedReader>,
     #[cfg(debug_assertions)]
     phase: Phase,
 }
@@ -2483,6 +3280,37 @@ impl<'a, 'f> PublishedGraph<'a, 'f> {
         for &shape in plan.as_slice() {
             if cursor.closed() {
                 break;
+            }
+            // Priority 2a: reuse an already-retained Tier-A slot. It is never
+            // re-measured or re-prepared, so a warm query #2 does zero MEMUSED
+            // samples, zero prepares and zero finalizes for this shape. The
+            // Debug forced-failure bit is left untouched: it selects the next
+            // *prepare* of that shape, and a reused slot never prepares one.
+            if !self.readers.force_demote {
+                if let Some(slot) = shape.slot() {
+                    if let Some(retained) = take_pooled(self.table, slot) {
+                        if shape == ReaderShape::RerankPoint {
+                            note_point_slot(point_columns(self.table).current.is_some());
+                        }
+                        let bytes = retained.bytes;
+                        match cursor.offer(Some(bytes)) {
+                            Some(admitted) => {
+                                // Remember that this shape came from the pool so
+                                // the commit step puts it back instead of
+                                // re-admitting it.
+                                self.readers
+                                    .retain_retained(shape, retained.statement, admitted);
+                            }
+                            None => {
+                                // The slot no longer fits this operation's
+                                // allowance: return it unchanged and keep the
+                                // admission closed exactly as a fresh decline.
+                                self.table.query_statements().put(slot, retained);
+                            }
+                        }
+                        continue;
+                    }
+                }
             }
             let Some(sql) = shape.sql(self.table) else {
                 continue;
@@ -2531,13 +3359,21 @@ impl<'a, 'f> PublishedGraph<'a, 'f> {
     /// successful-prepare counter does not, and the shape silently falls back to
     /// the scalar path exactly like any other admission prepare failure.
     fn prepare_reader(&self, shape: ReaderShape, sql: &str) -> Result<Statement<'static>> {
-        if take_failed_reader_prepare(shape) {
-            return self
-                .table
-                .connection()
-                .prepare(&format!("{sql} forced_reader_prepare_failure"));
+        prepare_reader_sql(self.table, shape, sql)
+    }
+    /// Releases the gauge credit of every pooled reader this operation finalized.
+    ///
+    /// A statement taken out of `QueryStatements` stays counted until it is put
+    /// back or discarded; demotion, an unmeasurable reprepare and a failed
+    /// operation finalize it here, so the pool is charged exactly once.
+    fn flush_obsolete(&mut self) {
+        if self.readers.obsolete.is_empty() {
+            return;
         }
-        self.table.connection().prepare(sql)
+        let obsolete = std::mem::take(&mut self.readers.obsolete);
+        for retained in obsolete {
+            self.table.query_statements().discard_taken(retained);
+        }
     }
     /// Restores a completed reader and samples it, or finalizes the affected
     /// reader on a failed read while preserving the primary error.
@@ -2551,10 +3387,31 @@ impl<'a, 'f> PublishedGraph<'a, 'f> {
             Ok(value) => {
                 self.readers.restore(shape, statement);
                 self.readers.note_read(shape);
+                self.flush_obsolete();
                 Ok(value)
             }
             Err(error) => {
-                let _ = statement.finish();
+                // The read failed with the statement checked out, so the shape's
+                // slot is empty and `finish_all` will never see it. Recover its
+                // pooled origin first: a retained read must leave the gauge
+                // through `discard_taken`, exactly once.
+                let (bytes, pooled) = self.readers.abandon(shape);
+                match pooled_exit(pooled, false) {
+                    PooledExit::Discard => {
+                        self.table
+                            .query_statements()
+                            .discard_taken(RetainedQueryStmt {
+                                statement,
+                                bytes: bytes.unwrap_or(0),
+                                reprepares: i32::MIN,
+                            });
+                    }
+                    // A statement this operation prepared itself carries no
+                    // gauge credit.
+                    PooledExit::Return | PooledExit::Finish => {
+                        let _ = statement.finish();
+                    }
+                }
                 Err(error)
             }
         }
@@ -2563,6 +3420,7 @@ impl<'a, 'f> PublishedGraph<'a, 'f> {
     /// never replaced by a cleanup error.
     fn finish_readers<T>(&mut self, result: Result<T>) -> Result<T> {
         let cleanup = self.readers.finish_all();
+        self.flush_obsolete();
         match result {
             Err(error) => Err(error),
             Ok(value) => cleanup.map(|()| value),
@@ -2639,14 +3497,72 @@ impl<'a, 'f> PublishedGraph<'a, 'f> {
         }
         note(Verb::Scored);
         if Some(id) == self.generation.root_local_id {
-            return root_score_scalar(
+            // The frozen root's node-row score read has its own lazily admitted
+            // Tier-B slot, so a warm `quantization=none` query prepares and
+            // finalizes nothing for the start point. A quantized route never
+            // reaches here: it scores the root from its setup-time code distance.
+            if self.retain {
+                if let Some(mut retained) = take_pooled(self.table, QSLOT_ROOT_SCORE) {
+                    let outcome = root_score_read(
+                        self.table,
+                        &self.generation,
+                        &self.retired,
+                        &mut retained.statement,
+                        id,
+                        &mut self.decode,
+                        action,
+                    );
+                    return match outcome {
+                        Ok(()) => {
+                            self.table
+                                .query_statements()
+                                .put(QSLOT_ROOT_SCORE, retained);
+                            Ok(())
+                        }
+                        Err(error) => {
+                            self.table.query_statements().discard_taken(retained);
+                            Err(error)
+                        }
+                    };
+                }
+            }
+            // A cold prepare is a real host prepare, never the Debug
+            // forced-failure hook: that hook selects `ReaderShape` prepares and
+            // the root score is not one of them. It is staged as a Tier-B reader
+            // and admitted only after `guard.verify()`, so a tight budget commits
+            // the Tier-A readers first and can decline this slot outright.
+            let sql = root_score_sql(self.table);
+            let staged = {
+                let table = self.table;
+                let retain = self.retain;
+                let generation = &self.generation;
+                let retired = &self.retired;
+                let decode = &mut self.decode;
+                let staged = &mut self.staged;
+                staged_read(
+                    staged,
+                    retain,
+                    QSLOT_ROOT_SCORE,
+                    || table.connection().prepare(&sql).ok(),
+                    |statement| {
+                        root_score_read(table, generation, retired, statement, id, decode, action)
+                    },
+                )
+            };
+            if let Some(outcome) = staged {
+                return outcome;
+            }
+            let mut statement = self.table.connection().prepare(&sql)?;
+            let outcome = root_score_read(
                 self.table,
                 &self.generation,
                 &self.retired,
+                &mut statement,
                 id,
                 &mut self.decode,
                 action,
             );
+            return finish(statement, outcome);
         }
         note(Verb::RerankPoint);
         // A retained RerankPoint is reused here with require_current = false, so a
@@ -2787,140 +3703,211 @@ impl<'a, 'f> PublishedGraph<'a, 'f> {
         } else {
             ReaderShape::ExactUnfiltered
         };
-        let Some(mut statement) = self.readers.take(shape) else {
-            let mut statement =
-                self.table
-                    .connection()
-                    .prepare(&exact_sql(self.table, rowid.is_some(), true))?;
-            let outcome = self.exact_stream(&mut statement, query, k, rowid, results);
-            return finish(statement, outcome);
+        if let Some(mut statement) = self.readers.take(shape) {
+            note_reader_execution();
+            let outcome = exact_stream(
+                self.table,
+                &self.generation,
+                &mut self.budget,
+                &mut self.decode,
+                &mut statement,
+                query,
+                k,
+                rowid,
+                results,
+            );
+            return self.finish_reader(shape, statement, outcome);
+        }
+        // D2: the stream shape is never admitted eagerly on a graph route. A
+        // retained slot is still reused when it exists (an earlier exact route
+        // admitted it), and only a genuinely cold shortfall prepares one.
+        let sql = exact_sql(self.table, rowid.is_some(), true);
+        let pooled = {
+            let table = self.table;
+            let retain = self.retain;
+            let generation = &self.generation;
+            let budget = &mut self.budget;
+            let decode = &mut self.decode;
+            pooled_read(table, retain, shape, |statement| {
+                exact_stream(
+                    table, generation, budget, decode, statement, query, k, rowid, results,
+                )
+            })
         };
-        note_reader_execution();
-        let outcome = self.exact_stream(&mut statement, query, k, rowid, results);
-        self.finish_reader(shape, statement, outcome)
-    }
-    /// Shared exact-stream body for both the retained reader and HEAD's fallback.
-    fn exact_stream(
-        &mut self,
-        statement: &mut Statement<'static>,
-        query: &[f32],
-        k: usize,
-        rowid: Option<u64>,
-        results: &mut Vec<SearchResult>,
-    ) -> Result<()> {
-        reset_reader(statement)?;
-        match rowid {
-            // Point stream: generation_id plus the exact public rowid probe.
-            Some(rowid) => {
-                statement.bind_i64(1, checked_id(self.generation.generation_id)?)?;
-                statement.bind_i64(2, checked_id(rowid)?)?;
-            }
-            // Unfiltered stream: the whole packed generation key range, so the
-            // plan is one INTEGER PRIMARY KEY range seek with no ORDER BY sorter
-            // and a forged row above `total_count` still reaches `exact_identity`.
-            None => {
-                let (low, high) = gen_key_bounds(self.generation.generation_id)?;
-                statement.bind_i64(1, low)?;
-                statement.bind_i64(2, high)?;
-            }
+        if let Some(outcome) = pooled {
+            note_reader_execution();
+            return outcome;
         }
-        // Charge point misses too: a huge IN set cannot evade the visit bound.
-        if rowid.is_some() {
-            self.budget.visit()?;
-        }
-        let mut count = 0usize;
-        while statement.step()? == Step::Row {
-            if rowid.is_none() {
-                self.budget.visit()?;
-            }
-            count += 1;
-            if count
-                > usize::try_from(self.generation.eligible_count)
-                    .map_err(|_| too_big("DiskANN eligible population overflow"))?
-                || (rowid.is_some() && count > 1)
-            {
-                return Err(corrupt("DiskANN eligible count/rowid uniqueness mismatch"));
-            }
-            let (_, label) = exact_identity(&self.generation, statement)?;
-            check_blob(statement, 6, 7, self.table.vector_bytes(), "query vector")?;
-            let metric = self.table.space().distance_type;
-            let dimension = self.table.space().dim;
-            let mut distance = 0.0;
-            statement.with_column_blob(7, |bytes| {
-                with_decoded_vector(bytes, dimension, &mut self.decode, &mut |vector| {
-                    let vector = vector
-                        .validate(dimension)
-                        .map_err(|_| corrupt("DiskANN eligible vector invalid"))?;
-                    distance = score(metric, query, vector)?;
-                    Ok(())
-                })
-            })?;
-            insert_best(results, SearchResult::new(distance, label), k);
-        }
-        if rowid.is_none() && count as u64 != self.generation.eligible_count {
-            return Err(corrupt("DiskANN published eligible count mismatch"));
-        }
-        Ok(())
-    }
-    /// Accepted-row projection: one point-reader execution per projected row.
-    ///
-    /// `expected_entry` is the entry id the quantized rerank scored for this
-    /// public rowid; None on the routes that resolve results by rowid alone.
-    fn project(&mut self, rowid: u64, expected_entry: Option<u64>) -> Result<Vec<u8>> {
-        self.budget.visit()?;
-        note(Verb::Projection);
-        let Some(mut statement) = self.readers.take(ReaderShape::ExactPoint) else {
-            let mut statement = self
-                .table
-                .connection()
-                .prepare(&exact_sql(self.table, true, true))?;
-            let outcome = self.project_stream(&mut statement, rowid, expected_entry);
-            return finish(statement, outcome);
-        };
-        note_reader_execution();
-        let outcome = self.project_stream(&mut statement, rowid, expected_entry);
-        self.finish_reader(ReaderShape::ExactPoint, statement, outcome)
-    }
-    /// Shared accepted-row point read for both the retained reader and HEAD's
-    /// fallback; returns the owned projection bytes.
-    fn project_stream(
-        &mut self,
-        statement: &mut Statement<'static>,
-        rowid: u64,
-        expected_entry: Option<u64>,
-    ) -> Result<Vec<u8>> {
-        reset_reader(statement)?;
-        statement.bind_i64(1, checked_id(self.generation.generation_id)?)?;
-        statement.bind_i64(2, checked_id(rowid)?)?;
-        if statement.step()? != Step::Row {
-            return Err(corrupt("DiskANN accepted immutable projection missing"));
-        }
-        exact_identity(&self.generation, statement)?;
-        if let Some(expected) = expected_entry {
-            if nonnegative(statement, 1, "eligible entry ID")? != expected {
-                return Err(corrupt(
-                    "DiskANN projected entry ID differs from the reranked entry ID",
-                ));
+        // D3.3: a cold shortfall reader is staged operation-locally and admitted
+        // only after `guard.verify()`; the pool's envelope stays closed now.
+        if let Some(slot) = shape.slot() {
+            let staged = {
+                let table = self.table;
+                let retain = self.retain;
+                let generation = &self.generation;
+                let budget = &mut self.budget;
+                let decode = &mut self.decode;
+                let staged = &mut self.staged;
+                staged_read(
+                    staged,
+                    retain,
+                    slot,
+                    || table.connection().prepare(&sql).ok(),
+                    |statement| {
+                        exact_stream(
+                            table, generation, budget, decode, statement, query, k, rowid, results,
+                        )
+                    },
+                )
+            };
+            if let Some(outcome) = staged {
+                return outcome;
             }
         }
-        let bytes = bounded_blob(
-            statement,
-            6,
-            7,
-            self.table.vector_bytes(),
-            true,
-            "accepted vector",
-        )?;
-        with_decoded_vector(
-            &bytes,
-            self.table.space().dim,
+        // Retention is off or the cold prepare failed: HEAD's transient reader.
+        let mut statement = self.table.connection().prepare(&sql)?;
+        let outcome = exact_stream(
+            self.table,
+            &self.generation,
+            &mut self.budget,
             &mut self.decode,
-            &mut |_| Ok(()),
-        )?;
-        if statement.step()? != Step::Done {
-            return Err(corrupt("DiskANN accepted rowid not unique"));
+            &mut statement,
+            query,
+            k,
+            rowid,
+            results,
+        );
+        finish(statement, outcome)
+    }
+    /// One neighbour expansion read (D2.3).
+    ///
+    /// `NodeExpand` is deliberately absent from the admission plan so a warm
+    /// navigation-cache hit prepares nothing: the first real adjacency miss takes
+    /// the retained slot when one exists, and only a genuinely cold operation
+    /// prepares a transient reader, admitting it within `admitted_cap` after the
+    /// read drained.
+    fn node_expand_into(&mut self, id: u64, ids: &mut Vec<u64>) -> Result<()> {
+        if let Some(mut statement) = self.readers.take(ReaderShape::NodeExpand) {
+            note_reader_execution();
+            let outcome = node_expand_read(
+                self.table,
+                &self.generation,
+                &self.retired,
+                &mut statement,
+                id,
+                ids,
+            );
+            return self.finish_reader(ReaderShape::NodeExpand, statement, outcome);
         }
-        Ok(bytes)
+        let pooled = {
+            let table = self.table;
+            let retain = self.retain;
+            let generation = &self.generation;
+            let retired = &self.retired;
+            pooled_read(table, retain, ReaderShape::NodeExpand, |statement| {
+                node_expand_read(table, generation, retired, statement, id, ids)
+            })
+        };
+        if let Some(outcome) = pooled {
+            note_reader_execution();
+            return outcome;
+        }
+        let Some(sql) = node_expand_sql(self.table) else {
+            return node_expand_scalar(self.table, &self.generation, &self.retired, id, ids);
+        };
+        // D3.3: the first cold expansion stages the reader operation-locally. It
+        // is admitted only after `guard.verify()`, so a mid-traversal lazy reader
+        // can never displace a retained route reader.
+        let staged = {
+            let table = self.table;
+            let retain = self.retain;
+            let generation = &self.generation;
+            let retired = &self.retired;
+            let staged = &mut self.staged;
+            staged_read(
+                staged,
+                retain,
+                QSLOT_NODE_EXPAND,
+                || prepare_reader_sql(table, ReaderShape::NodeExpand, &sql).ok(),
+                |statement| node_expand_read(table, generation, retired, statement, id, ids),
+            )
+        };
+        if let Some(outcome) = staged {
+            return outcome;
+        }
+        // Retention is off, or the forced/exhausted prepare kept HEAD's exact
+        // scalar prepare/finalize expansion.
+        let Ok(mut statement) = self.prepare_reader(ReaderShape::NodeExpand, &sql) else {
+            return node_expand_scalar(self.table, &self.generation, &self.retired, id, ids);
+        };
+        let outcome = node_expand_read(
+            self.table,
+            &self.generation,
+            &self.retired,
+            &mut statement,
+            id,
+            ids,
+        );
+        finish(statement, outcome)
+    }
+    /// Proves every accepted row still resolves through `current` (D1.2).
+    ///
+    /// The routes whose traversal shape never joined `diskann_current`
+    /// (`quantization=none`, a kind-0 fallback header, a declined quantizer slice
+    /// and the exact streams) verify each winner here, charging exactly one owner
+    /// visit per row, so D10's current-membership corruption checks stay
+    /// identical on `SELECT rowid, distance`. The projection verb is deliberately
+    /// not noted: this is an eligibility read, not a projected vector.
+    fn verify_current_rows(&mut self, results: &[SearchResult]) -> Result<()> {
+        if results.is_empty() {
+            return Ok(());
+        }
+        // The vector-less point shape is taken once for the whole pass.
+        if self.retain {
+            if let Some(mut retained) = take_pooled(self.table, QSLOT_CURRENT_VERIFY) {
+                let outcome = current_verify_pass(
+                    &self.generation,
+                    &mut self.budget,
+                    &mut retained.statement,
+                    results,
+                );
+                return match outcome {
+                    Ok(()) => {
+                        self.table
+                            .query_statements()
+                            .put(QSLOT_CURRENT_VERIFY, retained);
+                        Ok(())
+                    }
+                    Err(error) => {
+                        self.table.query_statements().discard_taken(retained);
+                        Err(error)
+                    }
+                };
+            }
+        }
+        let sql = exact_sql(self.table, true, false);
+        let staged = {
+            let table = self.table;
+            let retain = self.retain;
+            let generation = &self.generation;
+            let budget = &mut self.budget;
+            let staged = &mut self.staged;
+            staged_read(
+                staged,
+                retain,
+                QSLOT_CURRENT_VERIFY,
+                || table.connection().prepare(&sql).ok(),
+                |statement| current_verify_pass(generation, budget, statement, results),
+            )
+        };
+        if let Some(outcome) = staged {
+            return outcome;
+        }
+        // Retention is off or the cold prepare failed: HEAD's transient verifier.
+        let mut statement = self.table.connection().prepare(&sql)?;
+        let outcome =
+            current_verify_pass(&self.generation, &mut self.budget, &mut statement, results);
+        finish(statement, outcome)
     }
     /// Releases the streaming code reader and drops the bulk code buffer.
     ///
@@ -3055,6 +4042,7 @@ impl<'a, 'f> PublishedGraph<'a, 'f> {
         surplus: usize,
         core_floor: usize,
         force_blob_open_fail: bool,
+        pending: &mut PendingSetupStmts,
     ) -> Result<NavRoute<'a>> {
         let mut taken = taken;
         if !allowed {
@@ -3069,20 +4057,23 @@ impl<'a, 'f> PublishedGraph<'a, 'f> {
         // The two cache-key probes run once, inside the open anchor. Only a
         // primary SQLITE_AUTH degrades; every other status propagates verbatim
         // after the taken entry is released.
-        let data_version = match read_data_version(self.table) {
+        let data_version = match read_data_version(self.table, self.retain, pending) {
             Ok(value) => value,
             Err(error) => {
                 evict_nav_cache(taken.take());
                 return Err(error);
             }
         };
-        let schema_version = match read_schema_version(self.table) {
+        let schema_version = match read_schema_version(self.table, self.retain, pending) {
             Ok(value) => value,
             Err(error) => {
                 evict_nav_cache(taken.take());
                 return Err(error);
             }
         };
+        // The lazy projection's fast-path mid-cursor guard re-steps this exact
+        // value later, so it is captured here instead of being read twice.
+        self.schema_version = schema_version;
         let (Some(data_version), Some(schema_version)) = (data_version, schema_version) else {
             // A host authorizer denied a probe: cross-query caching is off for
             // this operation, which still succeeds through Format 6.
@@ -3510,7 +4501,10 @@ impl<'a, 'f> PublishedGraph<'a, 'f> {
         }
         let metric = build_metric(self.table.space().distance_type)?;
         let dimension = self.table.space().dim;
-        let post_reader_core = self.budget.core_bytes(self.readers.admitted_total());
+        let post_reader_core = self
+            .budget
+            .core_bytes(self.readers.admitted_total())
+            .saturating_sub(self.reserved_tier_b);
         let quant_surplus = post_reader_core.saturating_sub(core_floor);
         let eligible = usize::try_from(self.generation.eligible_count)
             .map_err(|_| too_big("DiskANN eligible population overflow"))?;
@@ -5000,45 +5994,6 @@ fn pragma_value(outcome: Result<i64>) -> Result<Option<i64>> {
     }
 }
 
-/// Reads one PRAGMA of the quoted schema name inside the open anchor.
-///
-/// The schema name is quoted, the statement is prepared and finalized on every
-/// path, and the value is read before the drain to DONE so the row cannot be
-/// half-consumed. Neither probe is counted as a setup read: they are cache-key
-/// metadata, which is why the C3 per-route setup identities stay exact.
-fn read_schema_pragma(table: &DiskAnnTable, pragma: &str) -> Result<Option<i64>> {
-    let sql = format!(
-        "PRAGMA {}.{pragma}",
-        quote_identifier(&table.names().schema)?
-    );
-    let mut statement = match table.connection().prepare(&sql) {
-        Ok(statement) => statement,
-        // A denied prepare is the same authorizer denial as a denied step.
-        Err(error) => return pragma_value(Err(error)),
-    };
-    let outcome = (|| -> Result<i64> {
-        if statement.step()? != Step::Row {
-            return Err(corrupt("DiskANN schema pragma returned no row"));
-        }
-        let value = statement.column_i64(0)?;
-        if statement.step()? != Step::Done {
-            return Err(corrupt("DiskANN schema pragma returned more than one row"));
-        }
-        Ok(value)
-    })();
-    pragma_value(finish(statement, outcome))
-}
-
-/// PRAGMA of the quoted schema name that reports cross-connection commits (D2.2).
-fn read_data_version(table: &DiskAnnTable) -> Result<Option<i64>> {
-    read_schema_pragma(table, "data_version")
-}
-
-/// PRAGMA of the quoted schema name that reports same-connection DDL changes.
-fn read_schema_version(table: &DiskAnnTable) -> Result<Option<i64>> {
-    read_schema_pragma(table, "schema_version")
-}
-
 /// Retained bytes of one quantizer's per-query lookup table plus its 64-byte
 /// slack, matching the scalar and PQ setup peaks.
 fn quant_lut_bytes(header: &CodeHeader) -> Result<usize> {
@@ -5181,30 +6136,20 @@ struct NavIdentity {
 
 /// One indexed count of this generation's retired entries. Equality against
 /// total_count - eligible_count is the D3 invariant over existing columns.
-fn retired_count(table: &DiskAnnTable, generation: &Generation) -> Result<u64> {
-    let mut statement = table.connection().prepare(&format!(
-        "SELECT count(*) FROM {} WHERE generation_id=?1",
-        table.names().generation_retired
-    ))?;
-    let outcome = (|| {
-        statement.bind_i64(1, checked_id(generation.generation_id)?)?;
-        if statement.step()? != Step::Row {
-            return Err(corrupt("DiskANN retired count is missing"));
-        }
-        let count = nonnegative(&statement, 0, "retired count")?;
-        if statement.step()? != Step::Done {
-            return Err(corrupt("DiskANN retired count is not unique"));
-        }
-        let expected = generation
-            .total_count
-            .checked_sub(generation.eligible_count)
-            .ok_or_else(|| corrupt("DiskANN eligible count exceeds total count"))?;
-        if count != expected {
-            return Err(corrupt("DiskANN generation retired count mismatch"));
-        }
-        Ok(count)
-    })();
-    let count = finish(statement, outcome)?;
+fn retired_count(
+    table: &DiskAnnTable,
+    generation: &Generation,
+    retain: bool,
+    pending: &mut PendingSetupStmts,
+) -> Result<u64> {
+    let count = read_retired_count(table, generation, retain, pending)?;
+    let expected = generation
+        .total_count
+        .checked_sub(generation.eligible_count)
+        .ok_or_else(|| corrupt("DiskANN eligible count exceeds total count"))?;
+    if count != expected {
+        return Err(corrupt("DiskANN generation retired count mismatch"));
+    }
     note(Verb::Setup);
     Ok(count)
 }
@@ -5262,8 +6207,10 @@ fn load_retired(
     table: &DiskAnnTable,
     generation: &Generation,
     cursor: &mut ReaderAllowance,
+    retain: bool,
+    pending: &mut PendingSetupStmts,
 ) -> Result<Retired> {
-    let count = retired_count(table, generation)?;
+    let count = retired_count(table, generation, retain, pending)?;
     note_retired_size(count);
     if count == 0 {
         return Ok(Retired::Empty);
@@ -5383,7 +6330,16 @@ fn read_shadow_stamp(statement: &mut Statement<'_>) -> Result<ShadowStamp> {
     })
 }
 
+/// One capture/verify stamp pass: reset the statement cursor, then read the one
+/// bound stamp row. The ten shadow bases stay bound across `reset()` and a
+/// transparent reprepare, so this never re-binds.
+fn capture_stamp(statement: &mut Statement<'static>) -> Result<ShadowStamp> {
+    statement.reset()?;
+    read_shadow_stamp(statement)
+}
+
 /// Whether either detector stamp moved between capture and verification.
+///
 fn detector_moved(
     before: ShadowStamp,
     after: ShadowStamp,
@@ -5393,24 +6349,97 @@ fn detector_moved(
     changes_before != changes_after || before != after
 }
 
+/// The shadow-stamp statement that survived `MutationGuard::verify`.
+///
+/// A statement taken from `QSLOT_SHADOW_STAMP` goes straight back into its slot
+/// (its bytes were already reserved by this operation); a freshly prepared one is
+/// admitted within the Tier-B budget at the same commit point.
+enum StampedStatement {
+    Retained {
+        retained: RetainedQueryStmt,
+    },
+    Fresh {
+        statement: Statement<'static>,
+        bytes: Option<usize>,
+    },
+}
+
 /// D3 two-stamp mid-operation mutation detector.
 ///
 /// Both stamps are captured immediately after the metadata anchor opens and
 /// before any other operation read, and verified immediately before knn returns
 /// Ok. Any move fails closed with SQLITE_BUSY on every route.
 ///
-/// The ten-table `sqlite_schema` stamp statement is prepared, bound and compiled
-/// once at capture and owned here, so verification is one `reset()` + `step()`
-/// instead of a fresh prepare/bind/compile on the ten shadow names. Bindings
-/// survive `reset()` and are never cleared, and the statement is always
-/// finalized on every path, so the guard is neither `Copy` nor `Clone`.
+/// The ten-table `sqlite_schema` stamp statement is taken from
+/// `QSLOT_SHADOW_STAMP` when retained and prepared, bound and compiled exactly
+/// once otherwise, so verification is one `reset()` + `step()` instead of a
+/// fresh prepare/bind/compile on the ten shadow names. Bindings survive
+/// `reset()` and a transparent reprepare, and are never cleared. The statement
+/// is returned to the pool (or finalized) on every path, so the guard is neither
+/// `Copy` nor `Clone`.
 struct MutationGuard {
     changes: i64,
     stamp: ShadowStamp,
-    statement: Statement<'static>,
+    statement: Option<Statement<'static>>,
+    /// True when the statement came from `QSLOT_SHADOW_STAMP`.
+    retained: bool,
+    bytes: Option<usize>,
+    reprepares: i32,
 }
 impl MutationGuard {
-    fn capture(table: &DiskAnnTable) -> Result<Self> {
+    /// Bytes this guard keeps out of the pool for the whole operation.
+    ///
+    /// The statement is checked out from capture to verify, so the pre-
+    /// `open_navigation` disjoint split must reserve its bytes explicitly.
+    fn held_bytes(&self) -> usize {
+        self.bytes.unwrap_or(0)
+    }
+    fn capture(table: &DiskAnnTable, retain: bool) -> Result<Self> {
+        if retain {
+            if let Some(mut retained) = table.query_statements().take(QSLOT_SHADOW_STAMP) {
+                note_query_stmt_hit();
+                let current = retained.statement.reprepares();
+                let measurable = match reprepare_sample(retained.reprepares, current, || {
+                    measure_statement(&retained.statement)
+                }) {
+                    ReprepareSample::Unchanged => true,
+                    ReprepareSample::Measured(bytes) => {
+                        retained.bytes = bytes;
+                        retained.reprepares = current;
+                        true
+                    }
+                    ReprepareSample::Unmeasurable => false,
+                };
+                if measurable {
+                    // The counter is a pure in-memory field read taken before the
+                    // stamp statement steps, so its window also covers that
+                    // statement's own execution, exactly as the per-read stamp
+                    // did.
+                    let changes = table.connection().total_changes();
+                    match capture_stamp(&mut retained.statement) {
+                        Ok(stamp) => {
+                            note(Verb::Setup);
+                            return Ok(Self {
+                                changes,
+                                stamp,
+                                bytes: Some(retained.bytes),
+                                reprepares: retained.reprepares,
+                                retained: true,
+                                statement: Some(retained.statement),
+                            });
+                        }
+                        Err(error) => {
+                            table.query_statements().discard_taken(retained);
+                            return Err(error);
+                        }
+                    }
+                }
+                // A reprepare SQLite no longer measures is never retained against
+                // an unknown footprint: the slot leaves the gauge exactly once and
+                // the guard falls through to its transient prepare.
+                table.query_statements().discard_taken(retained);
+            }
+        }
         let bases = table.names().shadow_bases();
         let sql = shadow_stamp_sql(table.names())?;
         let mut statement = table.connection().prepare(&sql)?;
@@ -5424,11 +6453,8 @@ impl MutationGuard {
             let _ = statement.finish();
             return Err(error);
         }
-        // The counter is a pure in-memory field read taken before the stamp
-        // statement steps, so its window also covers that statement's own
-        // execution, exactly as the per-read stamp did.
         let changes = table.connection().total_changes();
-        let stamp = match read_shadow_stamp(&mut statement) {
+        let stamp = match capture_stamp(&mut statement) {
             Ok(stamp) => {
                 note(Verb::Setup);
                 stamp
@@ -5438,10 +6464,14 @@ impl MutationGuard {
                 return Err(error);
             }
         };
+        let reprepares = statement.reprepares();
         Ok(Self {
             changes,
             stamp,
-            statement,
+            bytes: measure_statement(&statement),
+            reprepares,
+            retained: false,
+            statement: Some(statement),
         })
     }
     /// The connection change counter captured before the stamp statement stepped.
@@ -5452,19 +6482,21 @@ impl MutationGuard {
     fn stamp(&self) -> ShadowStamp {
         self.stamp
     }
-    fn verify(mut self, table: &DiskAnnTable) -> Result<()> {
+    fn verify(mut self, table: &DiskAnnTable) -> Result<StampedStatement> {
+        let Some(mut statement) = self.statement.take() else {
+            return Err(corrupt("DiskANN shadow stamp statement is missing"));
+        };
         let outcome = (|| {
-            self.statement.reset()?;
-            read_shadow_stamp(&mut self.statement)
+            statement.reset()?;
+            read_shadow_stamp(&mut statement)
         })();
         let stamp = match outcome {
             Ok(stamp) => {
                 note(Verb::Setup);
-                self.statement.finish()?;
                 stamp
             }
             Err(error) => {
-                let _ = self.statement.finish();
+                discard_stamp(table, statement, self.retained, self.bytes, self.reprepares);
                 return Err(error);
             }
         };
@@ -5472,17 +6504,51 @@ impl MutationGuard {
         // stamp did, so the counter window covers it.
         let changes = table.connection().total_changes();
         if detector_moved(self.stamp, stamp, self.changes, changes) {
+            discard_stamp(table, statement, self.retained, self.bytes, self.reprepares);
             return Err(IndexError::with_code(
                 ffi::SQLITE_BUSY as i32,
                 "DiskANN query observed a concurrent mutation",
             ));
         }
-        Ok(())
+        if self.retained {
+            return Ok(StampedStatement::Retained {
+                retained: RetainedQueryStmt {
+                    statement,
+                    bytes: self.bytes.unwrap_or(0),
+                    reprepares: self.reprepares,
+                },
+            });
+        }
+        Ok(StampedStatement::Fresh {
+            statement,
+            bytes: self.bytes,
+        })
     }
     /// Releases the stamp statement without masking the operation's failure.
-    fn abort(self) {
-        let _ = self.statement.finish();
+    fn abort(mut self, table: &DiskAnnTable) {
+        if let Some(statement) = self.statement.take() {
+            discard_stamp(table, statement, self.retained, self.bytes, self.reprepares);
+        }
     }
+}
+
+/// Finalizes one stamp statement, releasing a retained slot's gauge exactly once.
+fn discard_stamp(
+    table: &DiskAnnTable,
+    statement: Statement<'static>,
+    retained: bool,
+    bytes: Option<usize>,
+    reprepares: i32,
+) {
+    if retained {
+        table.query_statements().discard_taken(RetainedQueryStmt {
+            statement,
+            bytes: bytes.unwrap_or(0),
+            reprepares,
+        });
+        return;
+    }
+    let _ = statement.finish();
 }
 
 impl GraphStore for PublishedGraph<'_, '_> {
@@ -5701,21 +6767,7 @@ impl GraphStore for PublishedGraph<'_, '_> {
         // bridge nodes and the frozen root are navigation structure and are never
         // filtered out.
         let mut ids = Vec::new();
-        match self.readers.take(ReaderShape::NodeExpand) {
-            Some(mut statement) => {
-                note_reader_execution();
-                let outcome = node_expand_read(
-                    self.table,
-                    &self.generation,
-                    &self.retired,
-                    &mut statement,
-                    id,
-                    &mut ids,
-                );
-                self.finish_reader(ReaderShape::NodeExpand, statement, outcome)?;
-            }
-            None => node_expand_scalar(self.table, &self.generation, &self.retired, id, &mut ids)?,
-        }
+        self.node_expand_into(id, &mut ids)?;
         // Admits the validated four-byte list while it fits the entry's byte cap.
         // A full cache or a failed reservation declines silently: the expansion is
         // already answered.
@@ -5801,6 +6853,518 @@ fn workspace_floor(table: &DiskAnnTable, budget: &Budget, effective_l: usize) ->
     .workspace_floor(effective_l)
 }
 
+// --- retained query statements (D3.2/D3.3) ---------------------------------
+//
+// The connection-scoped pool is consulted before every setup read and every
+// route reader. A reused slot is one SQLite statement execution shorter, while a
+// cold prepare is staged and only admitted after the operation proved its
+// snapshot did not move, so no retained statement can ever describe a
+// half-verified read set.
+
+/// One retained-slot reuse cycle: take, re-measure only after a transparent
+/// reprepare, run, then put back (or finalize on failure).
+///
+/// Returns `None` when retention is off or no slot was retained, so the caller
+/// takes the operation-local prepare path. A slot is never stepped while the
+/// pool's `RefCell` is borrowed.
+fn with_pooled_reader<T>(
+    table: &DiskAnnTable,
+    slot: usize,
+    retain: bool,
+    read: impl FnOnce(&mut Statement<'static>) -> Result<T>,
+) -> Option<Result<T>> {
+    if !retain {
+        return None;
+    }
+    let mut retained = table.query_statements().take(slot)?;
+    note_query_stmt_hit();
+    let current = retained.statement.reprepares();
+    match reprepare_sample(retained.reprepares, current, || {
+        measure_statement(&retained.statement)
+    }) {
+        ReprepareSample::Unchanged => {}
+        ReprepareSample::Measured(bytes) => {
+            retained.bytes = bytes;
+            retained.reprepares = current;
+        }
+        ReprepareSample::Unmeasurable => {
+            // The slot leaves the gauge exactly once and the read is served from
+            // the caller's transient scalar prepare: an unmeasurable reader is an
+            // accounting event, never a query error.
+            table.query_statements().discard_taken(retained);
+            return None;
+        }
+    }
+    match read(&mut retained.statement) {
+        Ok(value) => {
+            table.query_statements().put(slot, retained);
+            Some(Ok(value))
+        }
+        Err(error) => {
+            table.query_statements().discard_taken(retained);
+            Some(Err(error))
+        }
+    }
+}
+
+/// Stages one cold Tier-B prepare for the post-verify commit.
+///
+/// The measurement is taken here, at admission time, exactly like every other
+/// cold prepare; a statement SQLite cannot measure (or one this operation may not
+/// retain) is finalized immediately and never retained against an unknown
+/// footprint.
+fn stage_pending(
+    pending: &mut PendingSetupStmts,
+    slot: usize,
+    statement: Statement<'static>,
+    retain: bool,
+) {
+    if !retain {
+        let _ = statement.finish();
+        return;
+    }
+    match measure_statement(&statement) {
+        Some(bytes) => pending.stage(slot, statement, bytes),
+        None => {
+            let _ = statement.finish();
+        }
+    }
+}
+
+/// The one retired-count projection, shared by the retained slot and the cold
+/// prepare so the two can never drift apart.
+fn retired_count_sql(names: &StorageNames) -> String {
+    format!(
+        "SELECT count(*) FROM {} WHERE generation_id=?1",
+        names.generation_retired
+    )
+}
+
+/// Reads the metadata anchor, reusing `QSLOT_META_ANCHOR` when it is retained.
+///
+/// The returned statement stays positioned on `Step::Row`: that is what holds
+/// the host read transaction open for the whole cursor. A reused anchor is
+/// re-measured only when its REPREPARE counter moved, and a fresh one leaves
+/// `anchor_lease = None` so the commit step decides whether it may be retained.
+fn read_metadata_anchor(
+    table: &DiskAnnTable,
+    retain: bool,
+) -> Result<(Metadata, Statement<'static>, Option<AnchorLease>)> {
+    if retain {
+        if let Some((mut anchor, mut lease)) = table.query_statements().take_anchor() {
+            note_query_stmt_hit();
+            let outcome = (|| -> Result<Metadata> {
+                anchor.reset_read_anchor()?;
+                if anchor.step()? != Step::Row {
+                    return Err(corrupt("DiskANN metadata missing"));
+                }
+                table.metadata_from_row(&anchor)
+            })();
+            match outcome {
+                Ok(metadata) => {
+                    // A transparent reprepare moves the retained footprint: the
+                    // lease must carry the new measurement so a later return
+                    // cannot admit an under-counted anchor.
+                    let current = anchor.reprepares();
+                    match reprepare_sample(lease.reprepares, current, || measure_statement(&anchor))
+                    {
+                        ReprepareSample::Unchanged => {}
+                        ReprepareSample::Measured(bytes) => {
+                            lease.bytes = bytes;
+                            lease.reprepares = current;
+                        }
+                        ReprepareSample::Unmeasurable => {
+                            // The slot leaves the gauge exactly once and the
+                            // anchor is prepared transiently below: an
+                            // unmeasurable reader is an accounting event, never a
+                            // query error.
+                            table.query_statements().discard_anchor(anchor, lease);
+                            return read_metadata_anchor_transient(table);
+                        }
+                    }
+                    return Ok((metadata, anchor, Some(lease)));
+                }
+                Err(error) => {
+                    table.query_statements().discard_anchor(anchor, lease);
+                    return Err(error);
+                }
+            }
+        }
+    }
+    read_metadata_anchor_transient(table)
+}
+
+/// The operation-local metadata anchor: prepared, stepped to its one row, and
+/// owned by the cursor as a transient (never admitted) statement.
+fn read_metadata_anchor_transient(
+    table: &DiskAnnTable,
+) -> Result<(Metadata, Statement<'static>, Option<AnchorLease>)> {
+    let mut anchor = table.connection().prepare(&metadata_sql(table))?;
+    let outcome = (|| -> Result<Metadata> {
+        if anchor.step()? != Step::Row {
+            return Err(corrupt("DiskANN metadata missing"));
+        }
+        table.metadata_from_row(&anchor)
+    })();
+    match outcome {
+        Ok(metadata) => Ok((metadata, anchor, None)),
+        Err(error) => {
+            let _ = anchor.finish();
+            Err(error)
+        }
+    }
+}
+
+/// Reads one published generation, reusing `QSLOT_GENERATION` when retained.
+///
+/// A cold prepare is staged instead of admitted: the operation has not proved
+/// its snapshot yet, and `admitted_cap` for this operation is not known until
+/// the reader split runs.
+fn read_generation(
+    table: &DiskAnnTable,
+    id: u64,
+    retain: bool,
+    pending: &mut PendingSetupStmts,
+) -> Result<Generation> {
+    let pooled = with_pooled_reader(table, QSLOT_GENERATION, retain, |statement| {
+        reset_reader(statement)?;
+        statement.bind_i64(1, checked_id(id)?)?;
+        table.generation_row(id, statement)
+    });
+    if let Some(outcome) = pooled {
+        return outcome;
+    }
+    let mut statement = table.connection().prepare(&generation_sql(table))?;
+    let outcome = (|| -> Result<Generation> {
+        statement.bind_i64(1, checked_id(id)?)?;
+        table.generation_row(id, &mut statement)
+    })();
+    match outcome {
+        Ok(generation) => {
+            stage_pending(pending, QSLOT_GENERATION, statement, retain);
+            Ok(generation)
+        }
+        Err(error) => {
+            let _ = statement.finish();
+            Err(error)
+        }
+    }
+}
+
+/// Reads the retired-entry count, reusing `QSLOT_RETIRED_COUNT` when retained.
+fn read_retired_count(
+    table: &DiskAnnTable,
+    generation: &Generation,
+    retain: bool,
+    pending: &mut PendingSetupStmts,
+) -> Result<u64> {
+    let read = |statement: &mut Statement<'static>| -> Result<u64> {
+        statement.bind_i64(1, checked_id(generation.generation_id)?)?;
+        if statement.step()? != Step::Row {
+            return Err(corrupt("DiskANN retired count is missing"));
+        }
+        let count = nonnegative(statement, 0, "retired count")?;
+        if statement.step()? != Step::Done {
+            return Err(corrupt("DiskANN retired count is not unique"));
+        }
+        Ok(count)
+    };
+    let pooled = with_pooled_reader(table, QSLOT_RETIRED_COUNT, retain, |statement| {
+        reset_reader(statement)?;
+        read(statement)
+    });
+    if let Some(outcome) = pooled {
+        return outcome;
+    }
+    let mut statement = table
+        .connection()
+        .prepare(&retired_count_sql(table.names()))?;
+    let outcome = read(&mut statement);
+    match outcome {
+        Ok(count) => {
+            stage_pending(pending, QSLOT_RETIRED_COUNT, statement, retain);
+            Ok(count)
+        }
+        Err(error) => {
+            let _ = statement.finish();
+            Err(error)
+        }
+    }
+}
+
+/// PRAGMA of the quoted schema name, reusing its retained slot when present.
+///
+/// A retained `PRAGMA` slot is reset and stepped exactly like the other setup
+/// reads. A cold one is staged for the post-verify commit. A host authorizer
+/// that denies the pragma finalizes the slot and degrades to `Ok(None)` instead
+/// of failing a query Format 6 would have served.
+fn read_schema_pragma(
+    table: &DiskAnnTable,
+    pragma: &str,
+    slot: usize,
+    retain: bool,
+    pending: &mut PendingSetupStmts,
+) -> Result<Option<i64>> {
+    let read = |statement: &mut Statement<'static>| -> Result<i64> {
+        if statement.step()? != Step::Row {
+            return Err(corrupt("DiskANN schema pragma returned no row"));
+        }
+        let value = statement.column_i64(0)?;
+        if statement.step()? != Step::Done {
+            return Err(corrupt("DiskANN schema pragma returned more than one row"));
+        }
+        Ok(value)
+    };
+    let pooled = with_pooled_reader(table, slot, retain, |statement| {
+        reset_reader(statement)?;
+        read(statement)
+    });
+    if let Some(outcome) = pooled {
+        return pragma_value(outcome);
+    }
+    let sql = format!(
+        "PRAGMA {}.{pragma}",
+        quote_identifier(&table.names().schema)?
+    );
+    let mut statement = match table.connection().prepare(&sql) {
+        Ok(statement) => statement,
+        // A denied prepare is the same authorizer denial as a denied step.
+        Err(error) => return pragma_value(Err(error)),
+    };
+    let outcome = read(&mut statement);
+    match outcome {
+        Ok(value) => {
+            stage_pending(pending, slot, statement, retain);
+            Ok(Some(value))
+        }
+        Err(error) => {
+            let _ = statement.finish();
+            pragma_value(Err(error))
+        }
+    }
+}
+
+/// PRAGMA of the quoted schema name that reports cross-connection commits (D2.2).
+fn read_data_version(
+    table: &DiskAnnTable,
+    retain: bool,
+    pending: &mut PendingSetupStmts,
+) -> Result<Option<i64>> {
+    read_schema_pragma(
+        table,
+        "data_version",
+        QSLOT_PRAGMA_DATA_VERSION,
+        retain,
+        pending,
+    )
+}
+
+/// PRAGMA of the quoted schema name that reports same-connection DDL changes.
+fn read_schema_version(
+    table: &DiskAnnTable,
+    retain: bool,
+    pending: &mut PendingSetupStmts,
+) -> Result<Option<i64>> {
+    read_schema_pragma(
+        table,
+        "schema_version",
+        QSLOT_PRAGMA_SCHEMA_VERSION,
+        retain,
+        pending,
+    )
+}
+
+/// Finalizes the readers that were not committed (D3.3 Priority 5 decline).
+///
+/// A survivor that came from the retained pool still holds its
+/// `query_stmt_retained` credit (taking a slot does not un-count it), so it may
+/// only leave through `QueryStatements::discard_taken`. A freshly prepared
+/// survivor was never admitted and is finalized directly.
+fn finalize_survivors(
+    pool: &mut QueryStatements,
+    survivors: Vec<(ReaderShape, Statement<'static>, usize, i32, bool)>,
+) {
+    for (_, statement, bytes, reprepares, pooled) in survivors {
+        match pooled_exit(pooled, false) {
+            PooledExit::Discard => pool.discard_taken(RetainedQueryStmt {
+                statement,
+                bytes,
+                reprepares,
+            }),
+            PooledExit::Return | PooledExit::Finish => {
+                let _ = statement.finish();
+            }
+        }
+    }
+}
+
+/// Finalizes the shadow-stamp statement without admitting it.
+fn discard_stamped(pool: &mut QueryStatements, stamped: StampedStatement) {
+    match stamped {
+        StampedStatement::Retained { retained } => pool.discard_taken(retained),
+        StampedStatement::Fresh { statement, .. } => {
+            let _ = statement.finish();
+        }
+    }
+}
+
+/// Commits this operation's survived statements after `guard.verify` (D3.3 P5).
+///
+/// Every admission is bounded twice: by the fresh Tier-B cursor (`tier_b_budget`)
+/// and by the pool's exact `admitted_cap`, which the pre-`open_navigation` split
+/// already carved out of the navigation cache's slice. Tier-A survivors are put
+/// back into the slots they came from or admitted within the cap, and anything
+/// that no longer fits is finalized instead of retained.
+#[allow(clippy::too_many_arguments)]
+fn commit_query_statements(
+    table: &DiskAnnTable,
+    admitted_cap: usize,
+    tier_b_budget: usize,
+    anchor: &mut Statement<'static>,
+    anchor_lease: &mut Option<AnchorLease>,
+    survivors: Vec<(ReaderShape, Statement<'static>, usize, i32, bool)>,
+    mut staged: Vec<StagedReader>,
+    stamped: StampedStatement,
+    pending: &mut PendingSetupStmts,
+) {
+    let mut pool = table.query_statements();
+    pool.set_admitted_cap(admitted_cap);
+    for (shape, statement, bytes, reprepares, pooled) in survivors {
+        let retained = RetainedQueryStmt {
+            statement,
+            bytes,
+            reprepares,
+        };
+        let Some(slot) = shape.slot() else {
+            // No route reader is slot-less today; a pooled one would still hold
+            // its credit, so it is released through the pool.
+            match pooled_exit(pooled, false) {
+                PooledExit::Discard => pool.discard_taken(retained),
+                PooledExit::Return | PooledExit::Finish => {
+                    let _ = retained.statement.finish();
+                }
+            }
+            continue;
+        };
+        if !pooled {
+            if pool.try_admit_within_cap(slot, retained) {
+                note_query_stmt_miss();
+            }
+            continue;
+        }
+        // A pooled survivor must go back through the pool. `put()` decrements the
+        // gauge only when it finalizes an unmeasurable reprepare, so an
+        // unexpectedly occupied slot (or an out-of-range slot) is released here
+        // instead of silently leaking its credit.
+        match pooled_exit(true, pool.slot_bytes(slot) == 0) {
+            PooledExit::Return => {
+                pool.put(slot, retained);
+            }
+            PooledExit::Discard => pool.discard_taken(retained),
+            PooledExit::Finish => {
+                let _ = retained.statement.finish();
+            }
+        }
+    }
+    // Tier-A lazy readers come after the retained route readers and before any
+    // Tier-B byte, so a tight `tier_b_budget` can never displace
+    // `RerankPoint`/`NodeIdentity` (D3.3 Priority 2 then 5).
+    for entry in &mut staged {
+        if commit_stage(entry.slot) != CommitStage::TierA {
+            continue;
+        }
+        let Some(statement) = entry.statement.take() else {
+            continue;
+        };
+        let retained = RetainedQueryStmt {
+            statement,
+            bytes: entry.bytes,
+            reprepares: entry.reprepares,
+        };
+        if pool.try_admit_within_cap(entry.slot, retained) {
+            note_query_stmt_miss();
+        }
+    }
+    // Tier-B is offered strictly inside the reserved budget, highest value
+    // first: the metadata anchor that holds this cursor's snapshot, then the
+    // mutation stamp, then the setup/pragma reads.
+    let mut cursor = ReaderAllowance::new(tier_b_budget);
+    let mut tier_b_open = true;
+    if let Some(lease) = *anchor_lease {
+        if cursor.offer_non_closing(Some(lease.bytes)).is_none() {
+            // The leased anchor no longer fits: advancing the epoch makes
+            // `x_close` finalize it instead of returning an over-budget slot.
+            pool.evict_tier_b();
+            tier_b_open = false;
+        }
+    } else if let Some(bytes) = measure_statement(anchor) {
+        let reprepares = anchor.reprepares();
+        if cursor.offer_non_closing(Some(bytes)).is_some() {
+            let lease = pool.register_new_anchor(bytes, reprepares);
+            *anchor_lease = Some(lease);
+            note_query_stmt_miss();
+        }
+    }
+    if !tier_b_open {
+        discard_stamped(&mut pool, stamped);
+        pending.finish_all();
+        finalize_staged(&mut staged);
+        pool.trim_to_cap();
+        return;
+    }
+    match stamped {
+        StampedStatement::Retained { retained } => {
+            if cursor.offer_non_closing(Some(retained.bytes)).is_some() {
+                pool.put(QSLOT_SHADOW_STAMP, retained);
+            } else {
+                pool.discard_taken(retained);
+            }
+        }
+        StampedStatement::Fresh { statement, bytes } => match bytes {
+            Some(bytes) if cursor.offer_non_closing(Some(bytes)).is_some() => {
+                let retained = RetainedQueryStmt {
+                    reprepares: statement.reprepares(),
+                    statement,
+                    bytes,
+                };
+                if pool.try_admit_within_cap(QSLOT_SHADOW_STAMP, retained) {
+                    note_query_stmt_miss();
+                }
+            }
+            _ => {
+                let _ = statement.finish();
+            }
+        },
+    }
+    pending.commit(&mut pool, &mut cursor);
+    // Tier-B lazy readers last: the frozen-root score reader is the lowest
+    // priority slot, so a tight budget declines it instead of any Tier-A reader.
+    for entry in &mut staged {
+        if commit_stage(entry.slot) != CommitStage::TierB {
+            continue;
+        }
+        let Some(statement) = entry.statement.take() else {
+            continue;
+        };
+        if !commit_admits(CommitStage::TierB, tier_b_budget)
+            || cursor.offer_non_closing(Some(entry.bytes)).is_none()
+        {
+            let _ = statement.finish();
+            continue;
+        }
+        let retained = RetainedQueryStmt {
+            statement,
+            bytes: entry.bytes,
+            reprepares: entry.reprepares,
+        };
+        if pool.try_admit_within_cap(entry.slot, retained) {
+            note_query_stmt_miss();
+        }
+    }
+    finalize_staged(&mut staged);
+    pool.trim_to_cap();
+}
+
 pub(crate) fn knn(
     table: &DiskAnnTable,
     query: &[f32],
@@ -5819,12 +7383,20 @@ pub(crate) fn knn(
     }
     // Capture the one-shot Debug requests for exactly this operation, so a host
     // hook applies to the next query even when that query takes an early route
-    // (where nothing is demoted, carried or cached). Always false in release
-    // builds.
+    // (where nothing is demoted, carried, cached or retained). Always false in
+    // release builds.
     let force_demote = take_force_demote();
     let force_carry_off = take_force_carry_off();
     let force_blob_open_fail = take_force_blob_open_fail();
     let force_nav_cache_off = take_force_nav_cache_off();
+    // D5: an armed "query readers off" request evicts the retained pool and
+    // disables cross-query retention for this operation only, so the same
+    // results and visit charges hold on the per-query prepare/finalize path.
+    let force_query_readers_off = take_force_query_readers_off();
+    if force_query_readers_off {
+        table.evict_query_statements();
+    }
+    let retain = !force_query_readers_off;
     // D7: an armed bypass means "off" for the whole operation, so the retained
     // entry is dropped before this query picks a route. Without this the exact
     // route, the empty route and a query with no published generation never
@@ -5843,30 +7415,63 @@ pub(crate) fn knn(
         table.space().dim,
         table.space().distance_type,
     )?;
-    let (metadata, anchor) = table.read_metadata()?;
+    // D3.3 step 1: the metadata anchor is the first setup read and is reused
+    // from `QSLOT_META_ANCHOR` when the pool still holds it.
+    let mut pending = PendingSetupStmts::new();
+    let (metadata, anchor, anchor_lease) = match read_metadata_anchor(table, retain) {
+        Ok(value) => value,
+        Err(error) => {
+            pending.finish_all();
+            table.evict_query_statements();
+            return Err(error);
+        }
+    };
+    let mut anchor = anchor;
+    let mut anchor_lease = anchor_lease;
     note(Verb::Setup);
     let Some(id) = metadata.published_generation else {
         // D7: no published generation means this route can never probe or
         // commit navigation state, so a retained entry is dropped here.
         table.evict_nav_cache();
+        // D3.3: a non-graph route retains nothing. The anchor's stale lease is
+        // handed to `x_close`, which finalizes it and releases the gauge.
+        pending.finish_all();
+        table.evict_query_statements();
         Budget::admit(table, 0, &filter, project_vector)?;
         return Ok(QueryRows {
             results: Vec::new(),
-            vectors: project_vector.then(Vec::new),
+            projection: QueryProjection::None,
             anchor,
+            anchor_lease,
         });
     };
     // D3: capture both detector stamps immediately after the metadata anchor and
     // before any other operation read. All later reads stay on the anchor's
     // snapshot; both stamps are verified before this function returns Ok.
-    let guard = MutationGuard::capture(table)?;
+    let guard = match MutationGuard::capture(table, retain) {
+        Ok(guard) => guard,
+        Err(error) => {
+            pending.finish_all();
+            table.evict_query_statements();
+            table.return_query_anchor(anchor, anchor_lease);
+            return Err(error);
+        }
+    };
     // The claimed navigation-cache entry this operation may commit back, and the
     // lease that owns the table's slot for the whole operation (D1). Both stay
     // empty on every route that never probes the cache.
     let mut nav_lease: Option<NavCacheLease<'_>> = None;
     let mut finished_cache: Option<NavCache> = None;
-    let result = (|| -> Result<QueryRows> {
-        let generation = table.read_generation(id)?;
+    // Reader statements that survived the operation, awaiting the post-verify
+    // commit (D3.3 Priority 5).
+    let mut survivors: Vec<(ReaderShape, Statement<'static>, usize, i32, bool)> = Vec::new();
+    // Lazy route readers this operation staged; admitted only by the commit.
+    let mut staged: Vec<StagedReader> = Vec::new();
+    let mut admitted_cap = 0usize;
+    let mut tier_b_budget = 0usize;
+    let mut demoted = false;
+    let result = (|| -> Result<QueryOutcome> {
+        let generation = read_generation(table, id, retain, &mut pending)?;
         note(Verb::Setup);
         if generation.state != 1 || generation.source_revision > metadata.revision {
             return Err(corrupt(
@@ -5885,15 +7490,13 @@ pub(crate) fn knn(
             // D6.1: the empty route keeps Format 6's frozen-root validation (a
             // corrupt root still fails closed) and never caches anything.
             // D7: it also never probes the cache, so any retained entry is
-            // dropped before the root read.
+            // dropped before the root read. D3.3: it retains no statements.
             table.evict_nav_cache();
             let _root_payload = read_root(table, &generation)?;
             record_owner_visits(budget.visits);
-            return Ok(QueryRows {
-                results: Vec::new(),
-                vectors: project_vector.then(Vec::new),
-                anchor,
-            });
+            pending.finish_all();
+            table.evict_query_statements();
+            return Ok((Vec::new(), QueryProjection::None));
         }
         let l = effective_l(override_l, table.options().search_list_size, count);
         record_search_l(l);
@@ -5924,6 +7527,10 @@ pub(crate) fn knn(
             },
             scored_entries: Vec::new(),
             in_post_process: false,
+            retain,
+            schema_version: None,
+            reserved_tier_b: 0,
+            staged: Vec::new(),
             #[cfg(debug_assertions)]
             phase: Phase::Setup,
         };
@@ -5938,8 +7545,17 @@ pub(crate) fn knn(
                 table.evict_nav_cache();
                 let _root_payload = read_root(table, &graph.generation)?;
                 let plan = exact_reader_plan(&filter, project_vector);
-                let mut cursor = ReaderAllowance::new(graph.budget.reader_allowance(None));
+                let allowance = graph.budget.reader_allowance(None);
+                let mut cursor = ReaderAllowance::new(allowance);
                 graph.admit_readers(&plan, &mut cursor);
+                // D3.3: no navigation cache exists here, so the whole allowance
+                // is the statement envelope and Tier-B commits what is left. The
+                // cap is closed during the scan itself: the eager plan already
+                // admitted every shape that fits, and the post-verify commit
+                // re-opens the exact envelope for the Tier-B statements.
+                table.query_statements().set_admitted_cap(0);
+                admitted_cap = allowance;
+                tier_b_budget = cursor.remaining;
                 graph.exact(&normalized, count, &filter)?
             } else {
                 // Eager route-aware envelope: the whole core floor and the
@@ -5951,9 +7567,28 @@ pub(crate) fn knn(
                 let floor = workspace_floor(table, &graph.budget, l).ok();
                 let allowance = floor.map_or(0, |floor| graph.budget.reader_allowance(Some(floor)));
                 let mut cursor = ReaderAllowance::new(allowance);
-                let retired = load_retired(table, &graph.generation, &mut cursor)?;
+                if allowance == 0 {
+                    // D3.3: a budget with no statement allowance retains
+                    // nothing at all, leaving `admitted_total == 0` and
+                    // `core_bytes == head` byte-exact.
+                    pending.finish_all();
+                    table.evict_query_statements();
+                    graph.retain = false;
+                }
+                let retired = load_retired(
+                    table,
+                    &graph.generation,
+                    &mut cursor,
+                    graph.retain,
+                    &mut pending,
+                )?;
                 if retired.is_unavailable() {
+                    // The whole query keeps HEAD's three-table eligibility path,
+                    // which never retains a statement or a navigation entry.
                     graph.fallback = true;
+                    pending.finish_all();
+                    table.evict_query_statements();
+                    graph.retain = false;
                 } else {
                     if let Retired::Admitted { bytes, .. } = &retired {
                         graph.readers.pin(*bytes);
@@ -5990,8 +7625,33 @@ pub(crate) fn knn(
                     graph.search_exact(&config, &normalized, count, override_l, &filter)?
                 } else {
                     let post_reader_core = config.limits.max_vector_bytes;
-                    let surplus = floor.map_or(0, |floor| post_reader_core.saturating_sub(floor));
+                    let raw_surplus =
+                        floor.map_or(0, |floor| post_reader_core.saturating_sub(floor));
                     let core_floor = floor.unwrap_or(0);
+                    // D3.3 P4: capture the checked-out anchor bytes BEFORE any
+                    // Tier-B trim, so a concurrent cursor's anchor always stays
+                    // inside the reservation.
+                    let live_leased = table.query_statements().leased_anchor_bytes();
+                    let held = guard.held_bytes();
+                    let split = two_tier_split(
+                        raw_surplus,
+                        cursor.remaining,
+                        live_leased,
+                        held,
+                        graph.readers.retained_total,
+                    );
+                    if split.tight {
+                        table.query_statements().evict_tier_b();
+                        pending.finish_all();
+                    } else {
+                        table.query_statements().trim_tier_b_to(split.tier_b_budget);
+                    }
+                    // D3.3: the pool's envelope stays closed for the whole
+                    // traversal. `commit_query_statements` opens it only after
+                    // `guard.verify()`, so a mid-traversal lazy reader can never
+                    // displace a retained route reader.
+                    admitted_cap = split.admitted_cap;
+                    tier_b_budget = split.tier_b_budget;
                     // The lease is taken only after reader admission, so a nested
                     // call declines cleanly instead of borrowing the cell twice.
                     nav_lease = table.begin_nav_cache();
@@ -6015,9 +7675,10 @@ pub(crate) fn knn(
                         count,
                         l,
                         eligible,
-                        surplus,
+                        split.nav_surplus,
                         core_floor,
                         force_blob_open_fail,
+                        &mut pending,
                     )?;
                     match route {
                         NavRoute::Cached(Some(traversal), max_vector_bytes) => {
@@ -6059,18 +7720,28 @@ pub(crate) fn knn(
                             config.limits.max_vector_bytes = max_vector_bytes;
                             graph.search_exact(&config, &normalized, count, override_l, &filter)?
                         }
-                        NavRoute::Local(header, root_payload) => graph.search_operation_local(
-                            &mut config,
-                            &normalized,
-                            count,
-                            l,
-                            floor,
-                            force_blob_open_fail,
-                            header.as_ref(),
-                            override_l,
-                            &filter,
-                            root_payload.as_deref(),
-                        )?,
+                        NavRoute::Local(header, root_payload) => {
+                            // No navigation cache exists on this route, so the
+                            // Tier-B reservation comes out of the copied core
+                            // allowance instead of a cache slice.
+                            graph.reserved_tier_b = split.core_reserved;
+                            config.limits.max_vector_bytes = config
+                                .limits
+                                .max_vector_bytes
+                                .saturating_sub(split.core_reserved);
+                            graph.search_operation_local(
+                                &mut config,
+                                &normalized,
+                                count,
+                                l,
+                                floor,
+                                force_blob_open_fail,
+                                header.as_ref(),
+                                override_l,
+                                &filter,
+                                root_payload.as_deref(),
+                            )?
+                        }
                     }
                 }
             };
@@ -6079,59 +7750,458 @@ pub(crate) fn knn(
                     .total_cmp(&b.distance)
                     .then(a.rowid.cmp(&b.rowid))
             });
-            let vectors = if project_vector {
-                let mut vectors = Vec::new();
-                reserve(&mut vectors, results.len())?;
+            // D1.2: on an unquantized non-fallback exact FP32 route the
+            // traversal never joined `diskann_current`, so current-table
+            // membership is proved here for every accepted row, one charged
+            // owner visit each, keeping D10's corruption checks identical on
+            // `SELECT rowid, distance`.
+            let mut current_verified_in_filter = false;
+            if !exact_route && !graph.fallback && graph.quant.is_none() {
+                graph.verify_current_rows(&results)?;
+                current_verified_in_filter = true;
+            }
+            let projection = if project_vector && !results.is_empty() {
+                let mut scored_entries = Vec::new();
+                reserve(&mut scored_entries, results.len())?;
                 for result in &results {
                     // A quantized route carries the entry id its rerank scored
-                    // into the accepted-row projection, which then proves the
-                    // projected row still serves that exact entry.
-                    let expected = graph.scored_entry(result.rowid);
-                    vectors.push(graph.project(result.rowid, expected)?);
+                    // into the lazy projection, which then proves the projected
+                    // row still serves that exact entry.
+                    scored_entries.push(graph.scored_entry(result.rowid));
                 }
-                Some(vectors)
+                QueryProjection::Lazy(LazyProjection {
+                    generation_id: graph.generation.generation_id,
+                    source_revision: graph.generation.source_revision,
+                    total_count: graph.generation.total_count,
+                    eligible_count: graph.generation.eligible_count,
+                    root_local_id: graph.generation.root_local_id,
+                    changes_stamp: guard.changes(),
+                    shadow_stamp: guard.stamp(),
+                    schema_version_stamp: graph.schema_version,
+                    scored_entries,
+                    current_verified_in_filter,
+                    remaining_visits: graph.budget.remaining(),
+                    total_visits_so_far: graph.budget.visits,
+                    projection_admitted: false,
+                    cached_row: None,
+                })
             } else {
-                None
+                QueryProjection::None
             };
-            Ok((results, vectors))
+            Ok((results, projection))
         })();
         // Every retained reader and the lazy miss reader are closed here, so the
-        // entry that leaves the graph holds no SQLite handle (D1). It leaves on
-        // BOTH paths: a failed operation drops it instead of restoring it, so no
-        // unverified navigation state can reach the next operation.
-        let finished = graph.finish_readers(outcome);
+        // entry that leaves the graph holds no SQLite handle (D1). On success the
+        // still-admitted readers are handed to the post-verify commit instead of
+        // being finalized; a failed operation finalizes them all.
         finished_cache = graph.nav_cache.take();
-        let (results, vectors) = finished?;
-        record_owner_visits(graph.budget.visits);
-        Ok(QueryRows {
-            results,
-            vectors,
-            anchor,
-        })
+        let value = match outcome {
+            Ok(value) => {
+                demoted = graph.readers.demoted;
+                survivors = graph.readers.survivors();
+                graph.flush_obsolete();
+                debug_assert!(!graph.readers.has_obsolete());
+                staged = std::mem::take(&mut graph.staged);
+                record_owner_visits(graph.budget.visits);
+                value
+            }
+            Err(error) => return graph.finish_readers(Err(error)),
+        };
+        Ok(value)
     })();
     // Both stamps were captured immediately after the anchor opened; any move
     // observed now fails closed on every route and before any row is returned.
     // A failed operation releases the owned stamp statement without masking the
     // primary error, so no path can leak or double-finalize it.
     let rows = match result {
-        Ok(rows) => {
+        Ok((results, projection)) => {
+            let stamped = match guard.verify(table) {
+                Ok(stamped) => stamped,
+                Err(error) => {
+                    // The failure path still owns the taken readers: a pooled
+                    // survivor holds a gauge credit that only `discard_taken`
+                    // may release, and every staged lazy reader is finalized with
+                    // zero gauge impact.
+                    finalize_survivors(&mut table.query_statements(), survivors);
+                    finalize_staged(&mut staged);
+                    pending.finish_all();
+                    table.evict_query_statements();
+                    table.return_query_anchor(anchor, anchor_lease);
+                    finish_nav_cache(nav_lease.take(), finished_cache.take(), false);
+                    return Err(error);
+                }
+            };
+            // D3.3 Priority 5: commit only after the guard proved the snapshot
+            // did not move, and never for a demoted, disabled or never-admitted
+            // operation (`admitted_cap == 0` marks the early and non-graph
+            // routes, whose pool was already evicted).
+            if retain && !force_demote && !demoted && admitted_cap > 0 {
+                commit_query_statements(
+                    table,
+                    admitted_cap,
+                    tier_b_budget,
+                    &mut anchor,
+                    &mut anchor_lease,
+                    survivors,
+                    staged,
+                    stamped,
+                    &mut pending,
+                );
+            } else {
+                finalize_survivors(&mut table.query_statements(), survivors);
+                finalize_staged(&mut staged);
+                discard_stamped(&mut table.query_statements(), stamped);
+                pending.finish_all();
+                if !retain || force_demote {
+                    table.evict_query_statements();
+                } else {
+                    // A demotion only closes Tier-A admission for this
+                    // operation; the pool keeps what it already holds, trimmed
+                    // to its exact cap.
+                    table.query_statements().trim_to_cap();
+                }
+            }
             // D1: the cache is committed back only after the mutation guard
             // proved the snapshot did not move, and only when both the lease and a
             // finished entry exist. Every other exit drops the entry.
-            if let Err(error) = guard.verify(table) {
-                finish_nav_cache(nav_lease.take(), finished_cache.take(), false);
-                return Err(error);
-            }
             finish_nav_cache(nav_lease.take(), finished_cache.take(), true);
-            rows
+            QueryRows {
+                results,
+                projection,
+                anchor,
+                anchor_lease,
+            }
         }
         Err(error) => {
-            guard.abort();
+            guard.abort(table);
+            pending.finish_all();
+            table.evict_query_statements();
+            table.return_query_anchor(anchor, anchor_lease);
             finish_nav_cache(nav_lease.take(), finished_cache.take(), false);
             return Err(error);
         }
     };
     Ok(rows)
+}
+
+/// The one `Generation` identity a lazy projection re-validates per row.
+///
+/// Only the immutable fields `exact_identity` proves are carried: the projection
+/// stores no SQLite handle and no borrowed state.
+fn lazy_generation(lazy: &LazyProjection) -> Generation {
+    Generation {
+        generation_id: lazy.generation_id,
+        job_id: 0,
+        state: 1,
+        source_revision: lazy.source_revision,
+        source_hash: None,
+        config_hash: [0u8; 32],
+        total_count: lazy.total_count,
+        eligible_count: lazy.eligible_count,
+        root_local_id: lazy.root_local_id,
+    }
+}
+
+/// Drops every cross-operation retained statement and navigation entry.
+///
+/// Both are strictly non-authoritative, so the mid-cursor mutation guard's
+/// fail-closed path releases them before returning `SQLITE_BUSY`.
+fn evict_lazy_state(table: &DiskAnnTable) {
+    table.evict_query_statements();
+    table.evict_nav_cache();
+}
+
+/// Admits one finished cold reader into its slot inside the disjoint cap.
+///
+/// A refused admission finalizes the statement, so a lazy reader can never grow
+/// the pool past `admitted_cap` and never encroaches on `NavCache`.
+fn admit_lazy_slot(table: &DiskAnnTable, slot: usize, statement: Statement<'static>) {
+    if table.query_statements().admitted_cap() == 0 {
+        let _ = statement.finish();
+        return;
+    }
+    let Some(bytes) = measure_statement(&statement) else {
+        let _ = statement.finish();
+        return;
+    };
+    let retained = RetainedQueryStmt {
+        reprepares: statement.reprepares(),
+        statement,
+        bytes,
+    };
+    if table
+        .query_statements()
+        .try_admit_within_cap(slot, retained)
+    {
+        note_query_stmt_miss();
+    }
+}
+
+/// Re-steps `PRAGMA <schema>.schema_version` for the fast mid-cursor guard.
+///
+/// A retained slot is reused and returned; a transient prepare is admitted inside
+/// the disjoint cap. A host authorizer denial degrades to `Ok(None)`, which sends
+/// the guard to the ten-table stamp instead of failing the query.
+fn read_lazy_schema_version(table: &DiskAnnTable) -> Result<Option<i64>> {
+    let read = |statement: &mut Statement<'static>| -> Result<i64> {
+        reset_reader(statement)?;
+        if statement.step()? != Step::Row {
+            return Err(corrupt("DiskANN schema pragma returned no row"));
+        }
+        let value = statement.column_i64(0)?;
+        if statement.step()? != Step::Done {
+            return Err(corrupt("DiskANN schema pragma returned more than one row"));
+        }
+        Ok(value)
+    };
+    if let Some(mut retained) = take_pooled(table, QSLOT_PRAGMA_SCHEMA_VERSION) {
+        let outcome = read(&mut retained.statement);
+        return match outcome {
+            Ok(value) => {
+                table
+                    .query_statements()
+                    .put(QSLOT_PRAGMA_SCHEMA_VERSION, retained);
+                Ok(Some(value))
+            }
+            Err(error) => {
+                table.query_statements().discard_taken(retained);
+                pragma_value(Err(error))
+            }
+        };
+    }
+    let sql = format!(
+        "PRAGMA {}.schema_version",
+        quote_identifier(&table.names().schema)?
+    );
+    let mut statement = match table.connection().prepare(&sql) {
+        Ok(statement) => statement,
+        Err(error) => return pragma_value(Err(error)),
+    };
+    match read(&mut statement) {
+        Ok(value) => {
+            admit_lazy_slot(table, QSLOT_PRAGMA_SCHEMA_VERSION, statement);
+            Ok(Some(value))
+        }
+        Err(error) => {
+            let _ = statement.finish();
+            pragma_value(Err(error))
+        }
+    }
+}
+
+/// The ten-table `QSLOT_SHADOW_STAMP` fallback of the mid-cursor guard.
+fn lazy_shadow_stamp(table: &DiskAnnTable, lazy: &LazyProjection) -> Result<()> {
+    let stamp = if let Some(mut retained) = take_pooled(table, QSLOT_SHADOW_STAMP) {
+        let outcome = capture_stamp(&mut retained.statement);
+        match outcome {
+            Ok(stamp) => {
+                table.query_statements().put(QSLOT_SHADOW_STAMP, retained);
+                stamp
+            }
+            Err(error) => {
+                table.query_statements().discard_taken(retained);
+                return Err(error);
+            }
+        }
+    } else {
+        let mut statement = table
+            .connection()
+            .prepare(&shadow_stamp_sql(table.names())?)?;
+        let bound = (|| {
+            for (index, base) in table.names().shadow_bases().iter().enumerate() {
+                statement.bind_text(index + 1, base)?;
+            }
+            Ok(())
+        })();
+        if let Err(error) = bound {
+            let _ = statement.finish();
+            return Err(error);
+        }
+        match capture_stamp(&mut statement) {
+            Ok(stamp) => {
+                admit_lazy_slot(table, QSLOT_SHADOW_STAMP, statement);
+                stamp
+            }
+            Err(error) => return finish(statement, Err(error)),
+        }
+    };
+    if detector_moved(
+        lazy.shadow_stamp,
+        stamp,
+        lazy.changes_stamp,
+        lazy.changes_stamp,
+    ) {
+        evict_lazy_state(table);
+        return Err(IndexError::with_code(
+            ffi::SQLITE_BUSY as i32,
+            "DiskANN query observed a concurrent mutation",
+        ));
+    }
+    Ok(())
+}
+
+/// Whether the fast `PRAGMA schema_version` read proves no same-connection DDL
+/// happened, so the ten-table `ShadowStamp` scan can be skipped.
+fn lazy_fast_path_clears(stamp: Option<i64>, observed: Option<i64>) -> bool {
+    match (stamp, observed) {
+        (Some(expected), Some(actual)) => expected == actual,
+        _ => false,
+    }
+}
+
+/// Fast-path mid-cursor mutation guard (D1.3 step 3).
+///
+/// A same-connection DML always moves `total_changes` and a same-connection DDL
+/// always moves `PRAGMA schema_version`; a cross-connection WAL commit moves
+/// neither and is isolated by the cursor's open snapshot. The ten-table stamp
+/// only runs when the schema version is unavailable, denied or moved.
+fn lazy_mutation_guard(table: &DiskAnnTable, lazy: &LazyProjection) -> Result<()> {
+    if table.connection().total_changes() != lazy.changes_stamp {
+        evict_lazy_state(table);
+        return Err(IndexError::with_code(
+            ffi::SQLITE_BUSY as i32,
+            "DiskANN query observed a concurrent mutation",
+        ));
+    }
+    let expected = lazy.schema_version_stamp;
+    if expected.is_some() {
+        let observed = match read_lazy_schema_version(table) {
+            Ok(observed) => observed,
+            Err(error) if error.code & 0xff == ffi::SQLITE_AUTH as i32 => None,
+            Err(error) => return Err(error),
+        };
+        if lazy_fast_path_clears(expected, observed) {
+            return Ok(());
+        }
+    }
+    lazy_shadow_stamp(table, lazy)
+}
+
+/// One accepted-row point read, validated against the cursor's snapshot.
+///
+/// Returns the canonical vector bytes exactly as committed: identity, the scored
+/// entry id on a quantized route, the bounded BLOB length and finiteness are all
+/// proved before the bytes can reach SQLite.
+fn lazy_exact_point(
+    table: &DiskAnnTable,
+    lazy: &LazyProjection,
+    rowid: u64,
+    expected_entry: Option<u64>,
+) -> Result<Vec<u8>> {
+    let generation = lazy_generation(lazy);
+    let mut decode = Vec::new();
+    let mut read = |statement: &mut Statement<'static>| -> Result<Vec<u8>> {
+        reset_reader(statement)?;
+        statement.bind_i64(1, checked_id(generation.generation_id)?)?;
+        statement.bind_i64(2, checked_id(rowid)?)?;
+        if statement.step()? != Step::Row {
+            return Err(corrupt("DiskANN accepted immutable projection missing"));
+        }
+        exact_identity(&generation, statement)?;
+        if let Some(expected) = expected_entry {
+            if nonnegative(statement, 1, "eligible entry ID")? != expected {
+                return Err(corrupt(
+                    "DiskANN projected entry ID differs from the reranked entry ID",
+                ));
+            }
+        }
+        let bytes = bounded_blob(
+            statement,
+            6,
+            7,
+            table.vector_bytes(),
+            true,
+            "accepted vector",
+        )?;
+        with_decoded_vector(&bytes, table.space().dim, &mut decode, &mut |_| Ok(()))?;
+        if statement.step()? != Step::Done {
+            return Err(corrupt("DiskANN accepted rowid not unique"));
+        }
+        Ok(bytes)
+    };
+    if let Some(mut retained) = take_pooled(table, QSLOT_EXACT_POINT) {
+        return match read(&mut retained.statement) {
+            Ok(bytes) => {
+                table.query_statements().put(QSLOT_EXACT_POINT, retained);
+                Ok(bytes)
+            }
+            Err(error) => {
+                table.query_statements().discard_taken(retained);
+                Err(error)
+            }
+        };
+    }
+    let sql = exact_sql(table, true, true);
+    let mut statement = table.connection().prepare(&sql)?;
+    match read(&mut statement) {
+        Ok(bytes) => {
+            admit_lazy_slot(table, QSLOT_EXACT_POINT, statement);
+            Ok(bytes)
+        }
+        Err(error) => finish(statement, Err(error)),
+    }
+}
+
+/// Resolves one lazily projected vector row inside `x_column(COL_VECTOR)`.
+///
+/// Runs inside the cursor's live `snapshot_anchor`, so every read observes the
+/// same committed snapshot the accepted rows came from. The single-row repeat
+/// cache answers a second `COL_VECTOR` reference on the same row with zero SQL
+/// and zero extra visits, and the atomic visit admission runs before the first
+/// projected row leaves SQLite so `max_visits` exhaustion returns no partial row.
+pub(crate) fn project_lazy_row<'a>(
+    table: &DiskAnnTable,
+    lazy: &'a mut LazyProjection,
+    results: &[SearchResult],
+    current: usize,
+) -> Result<&'a [u8]> {
+    let outcome = project_lazy_row_inner(table, lazy, results, current);
+    if outcome.is_err() {
+        // Every failure leaves the retained pool describing a read set this
+        // cursor can no longer prove: the slot table is evicted on every error
+        // kind, including `SQLITE_TOOBIG` (`max_visits`), `SQLITE_CORRUPT`,
+        // `SQLITE_BUSY`, I/O and interrupt. Advancing `tier_b_epoch` also makes
+        // `x_close` finalize a leased anchor instead of returning it.
+        table.evict_query_statements();
+    }
+    outcome
+}
+
+/// The fallible body of [`project_lazy_row`], kept separate so every error exit
+/// goes through the single eviction point above.
+fn project_lazy_row_inner<'a>(
+    table: &DiskAnnTable,
+    lazy: &'a mut LazyProjection,
+    results: &[SearchResult],
+    current: usize,
+) -> Result<&'a [u8]> {
+    // 1. Single-row repeat cache: a second `COL_VECTOR` reference on the same
+    // row answers with zero SQL and zero extra visits.
+    let cached = matches!(&lazy.cached_row, Some((row, _)) if *row == current);
+    if !cached {
+        let Some(result) = results.get(current) else {
+            return Err(IndexError::with_code(
+                ffi::SQLITE_MISUSE as i32,
+                "DiskANN vector projection row is out of range",
+            ));
+        };
+        let rowid = result.rowid;
+        let expected_entry = lazy.scored_entries.get(current).copied().flatten();
+        // 2. Atomic visit admission for every row this cursor will still project.
+        lazy_admit_projection(lazy, results.len().saturating_sub(current))?;
+        // 3. Mid-cursor mutation guard (fast path, then the stamp fallback).
+        lazy_mutation_guard(table, lazy)?;
+        // 4. The canonical point read.
+        let bytes = lazy_exact_point(table, lazy, rowid, expected_entry)?;
+        // 5. Charge the projection read and cache this row.
+        note(Verb::Projection);
+        if !lazy.current_verified_in_filter {
+            lazy_charge_projection_visit(lazy);
+        }
+        lazy.cached_row = Some((current, bytes));
+    }
+    lazy_cached_row(lazy, current)
+        .ok_or_else(|| corrupt("DiskANN lazy projection cache is missing"))
 }
 
 #[cfg(test)]
@@ -6487,34 +8557,27 @@ mod tests {
 
     #[test]
     fn graph_plan_is_filter_aware_and_never_repeats_a_shape() {
+        // D2: the graph plan is minimal. The exact stream reader is never
+        // eagerly prepared, projection never plans the point reader, and
+        // `NodeExpand` is deferred until the first adjacency miss.
         let plan = graph_reader_plan(&SearchFilter::None, false);
         assert_eq!(
             plan.as_slice(),
-            &[
-                ReaderShape::NodeExpand,
-                ReaderShape::RerankPoint,
-                ReaderShape::NodeIdentity,
-                ReaderShape::ExactUnfiltered
-            ]
+            &[ReaderShape::RerankPoint, ReaderShape::NodeIdentity]
         );
         let plan = graph_reader_plan(&SearchFilter::None, true);
         assert_eq!(
             plan.as_slice(),
-            &[
-                ReaderShape::NodeExpand,
-                ReaderShape::RerankPoint,
-                ReaderShape::NodeIdentity,
-                ReaderShape::ExactUnfiltered,
-                ReaderShape::ExactPoint
-            ]
+            &[ReaderShape::RerankPoint, ReaderShape::NodeIdentity],
+            "a projected unfiltered query prepares no exact reader at all"
         );
-        // The point shape is both the filtered fallback and the projection
-        // reader; it is planned once.
+        assert!(!plan.as_slice().contains(&ReaderShape::ExactUnfiltered));
+        assert!(!plan.as_slice().contains(&ReaderShape::NodeExpand));
+        // The point shape is the rowid-filter fallback; it is planned once.
         let plan = graph_reader_plan(&SearchFilter::Equals(7), true);
         assert_eq!(
             plan.as_slice(),
             &[
-                ReaderShape::NodeExpand,
                 ReaderShape::RerankPoint,
                 ReaderShape::NodeIdentity,
                 ReaderShape::ExactPoint
@@ -6525,16 +8588,33 @@ mod tests {
         assert_eq!(
             plan.as_slice(),
             &[
-                ReaderShape::NodeExpand,
                 ReaderShape::RerankPoint,
                 ReaderShape::NodeIdentity,
                 ReaderShape::ExactPoint
             ]
         );
+        // No plan ever repeats a shape or plans the deferred/lazy readers.
+        for filter in [
+            SearchFilter::None,
+            SearchFilter::Equals(3),
+            SearchFilter::In(&ids),
+        ] {
+            for project in [false, true] {
+                let plan = graph_reader_plan(&filter, project);
+                let mut seen = HashSet::new();
+                for shape in plan.as_slice() {
+                    assert!(seen.insert(shape.index()), "shape planned twice");
+                    assert_ne!(*shape, ReaderShape::NodeExpand);
+                    assert_ne!(*shape, ReaderShape::ExactUnfiltered);
+                }
+            }
+        }
     }
 
     #[test]
     fn exact_plan_needs_exactly_one_stream_shape_plus_projection() {
+        // D2: the exact route is the only place the unfiltered stream reader is
+        // eagerly prepared, and projection reuses the point shape.
         assert_eq!(
             exact_reader_plan(&SearchFilter::None, false).as_slice(),
             &[ReaderShape::ExactUnfiltered]
@@ -7696,5 +9776,504 @@ mod tests {
         assert_eq!(instrumentation::vectorlite_test_nav_cache_evictions(), 2);
         assert_eq!(instrumentation::vectorlite_test_nav_cache_bytes(), 0);
         instrumentation::reset_nav_cache_counters();
+    }
+
+    // --- retained query statements & lazy projection (Phase 4 T3) -----------
+
+    /// Serializes the tests that assert process-wide retained-statement
+    /// counters. The Debug counters are shared by the whole test binary.
+    static QUERY_STMT_COUNTER_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn query_stmt_counter_lock() -> std::sync::MutexGuard<'static, ()> {
+        QUERY_STMT_COUNTER_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// One lazy projection state with no cached row and no admitted projection.
+    fn lazy_fixture(remaining_visits: usize) -> LazyProjection {
+        LazyProjection {
+            generation_id: 4,
+            source_revision: 9,
+            total_count: 32,
+            eligible_count: 30,
+            root_local_id: Some(31),
+            changes_stamp: 11,
+            shadow_stamp: ShadowStamp {
+                tables: 10,
+                rootpage_sum: 4_242,
+            },
+            schema_version_stamp: Some(6),
+            scored_entries: vec![None, Some(77)],
+            current_verified_in_filter: false,
+            remaining_visits,
+            total_visits_so_far: 40,
+            projection_admitted: false,
+            cached_row: None,
+        }
+    }
+
+    #[test]
+    fn two_tier_split_reserves_tier_b_before_the_navigation_cache() {
+        // Normal budget: the whole remaining Tier-A allowance is reserved for the
+        // setup/pragma statements and only the true surplus reaches NavCache.
+        let normal = two_tier_split(512 * 1024, 200 * 1024, 0, 0, 40 * 1024);
+        assert!(!normal.tight);
+        assert_eq!(normal.tier_b_budget, 200 * 1024);
+        assert_eq!(normal.reserved, 200 * 1024);
+        assert_eq!(normal.nav_surplus, 512 * 1024 - 200 * 1024);
+        assert_eq!(normal.admitted_cap, 40 * 1024 + 200 * 1024);
+        // The two slices can never overlap.
+        assert_eq!(
+            normal.admitted_cap + normal.nav_surplus,
+            normal.tier_b_budget + 40 * 1024 + normal.nav_surplus
+        );
+        assert!(normal.tier_b_budget + normal.nav_surplus <= 512 * 1024);
+        // A concurrent cursor's leased anchor never overlaps the cache slice.
+        let leased = two_tier_split(512 * 1024, 64 * 1024, 27_792, 0, 0);
+        assert_eq!(
+            leased.reserved,
+            64 * 1024,
+            "the budget already covers the anchor"
+        );
+        assert_eq!(leased.nav_surplus, 512 * 1024 - 64 * 1024);
+        let oversized = two_tier_split(512 * 1024, 8 * 1024, 27_792, 0, 0);
+        assert_eq!(
+            oversized.reserved, 27_792,
+            "the anchor is reserved explicitly"
+        );
+        assert_eq!(oversized.nav_surplus, 512 * 1024 - 27_792);
+        // Exactly twice the remaining allowance still takes the normal branch.
+        let edge = two_tier_split(2 * 100, 100, 0, 0, 10);
+        assert!(!edge.tight);
+        assert_eq!(edge.nav_surplus, 100);
+    }
+
+    #[test]
+    fn tight_two_tier_split_closes_tier_b_and_hands_the_surplus_to_the_cache() {
+        // One byte below the normal threshold: Tier-B is closed entirely and the
+        // navigation cache receives every surplus byte.
+        let tight = two_tier_split(2 * 100 - 1, 100, 0, 0, 5_000);
+        assert!(tight.tight);
+        assert_eq!(tight.tier_b_budget, 0);
+        assert_eq!(tight.reserved, 0);
+        assert_eq!(tight.nav_surplus, 199);
+        assert_eq!(
+            tight.admitted_cap, 5_000,
+            "Tier-A stays admitted, so a lazy point reader may still use it"
+        );
+        // A leased anchor still comes out of the surplus before NavCache sees it.
+        let leased = two_tier_split(1_000, 10_000, 300, 0, 0);
+        assert!(leased.tight);
+        assert_eq!(leased.tier_b_budget, 0);
+        assert_eq!(leased.reserved, 300);
+        assert_eq!(leased.nav_surplus, 700);
+        // A surplus smaller than the leased anchor saturates instead of wrapping.
+        let saturated = two_tier_split(100, 10_000, 300, 0, 0);
+        assert_eq!(saturated.nav_surplus, 0);
+        assert_eq!(saturated.admitted_cap, 0);
+    }
+
+    #[test]
+    fn zero_allowance_declines_every_retained_statement() {
+        // A head budget that cannot cover the whole core floor plus the
+        // reprepare headroom yields exactly zero allowance, which is the
+        // condition that finalizes the pending setup statements and closes the
+        // pool instead of running the two-tier split.
+        let floor = small_budget_fixture_floor();
+        let boundary = floor + REPREPARE_HEADROOM;
+        let tight = Budget {
+            visits: 0,
+            max_visits: 4_096,
+            owner: 0,
+            cache_bytes: boundary,
+        };
+        assert_eq!(tight.reader_allowance(Some(floor)), 0);
+        // core_bytes with admitted == 0 is HEAD's exact value, so the core sees
+        // the whole head and the pool holds nothing.
+        assert_eq!(tight.core_bytes(0), tight.head_bytes());
+        // One byte above the floor plus headroom is the first admitted byte.
+        let first = Budget {
+            visits: 0,
+            max_visits: 4_096,
+            owner: 0,
+            cache_bytes: boundary + 1,
+        };
+        assert_eq!(first.reader_allowance(Some(floor)), 1);
+        // A budget with real headroom does allow statements.
+        let roomy = Budget {
+            visits: 0,
+            max_visits: 4_096,
+            owner: 0,
+            cache_bytes: 64 * 1024 * 1024,
+        };
+        let allowance = roomy.reader_allowance(Some(floor));
+        assert!(allowance > 0);
+        assert!(allowance <= MAX_READER_BYTES);
+    }
+
+    #[test]
+    fn lazy_projection_repeat_row_cache_answers_without_sql() {
+        let mut lazy = lazy_fixture(10);
+        assert!(lazy_cached_row(&lazy, 3).is_none(), "no row is cached yet");
+        lazy.cached_row = Some((3, vec![1u8, 2, 3, 4]));
+        assert_eq!(lazy_cached_row(&lazy, 3), Some(&[1u8, 2, 3, 4][..]));
+        assert!(
+            lazy_cached_row(&lazy, 2).is_none(),
+            "a different row must re-query"
+        );
+        // Serving the cached row never charges a visit or an admission.
+        assert_eq!(lazy.remaining_visits, 10);
+        assert!(!lazy.projection_admitted);
+        assert_eq!(lazy.total_visits_so_far, 40);
+    }
+
+    #[test]
+    fn lazy_projection_admission_is_atomic_and_charges_one_window() {
+        // The window is every row the cursor will still project.
+        let mut insufficient = lazy_fixture(4);
+        let error = lazy_admit_projection(&mut insufficient, 5).expect_err("5 > 4");
+        assert_eq!(error.code, ffi::SQLITE_TOOBIG as i32);
+        assert!(
+            !insufficient.projection_admitted,
+            "a rejected admission must not admit anything"
+        );
+        assert_eq!(insufficient.remaining_visits, 4, "and must charge nothing");
+
+        let mut enough = lazy_fixture(5);
+        lazy_admit_projection(&mut enough, 5).expect("exactly enough visits");
+        assert!(enough.projection_admitted);
+        assert_eq!(enough.remaining_visits, 5);
+        // A later row never re-checks or re-charges the window.
+        lazy_admit_projection(&mut enough, 0).expect("already admitted");
+        lazy_admit_projection(&mut enough, usize::MAX / 2)
+            .expect("an admitted window is never re-tested");
+
+        // A route that already charged its winners in `x_filter` admits
+        // unconditionally, even with zero remaining visits.
+        let mut verified = lazy_fixture(0);
+        verified.current_verified_in_filter = true;
+        lazy_admit_projection(&mut verified, 10).expect("pre-charged in x_filter");
+        assert!(!verified.projection_admitted);
+
+        // Per-row charging walks the window down exactly once per row.
+        let mut charged = lazy_fixture(2);
+        lazy_charge_projection_visit(&mut charged);
+        assert_eq!(charged.remaining_visits, 1);
+        assert_eq!(charged.total_visits_so_far, 41);
+        lazy_charge_projection_visit(&mut charged);
+        assert_eq!(charged.remaining_visits, 0);
+        assert_eq!(charged.total_visits_so_far, 42);
+        // Saturation never wraps.
+        lazy_charge_projection_visit(&mut charged);
+        assert_eq!(charged.remaining_visits, 0);
+        assert_eq!(charged.total_visits_so_far, 43);
+    }
+
+    #[test]
+    fn lazy_guard_fast_path_only_clears_on_an_unchanged_schema_version() {
+        assert!(lazy_fast_path_clears(Some(6), Some(6)));
+        assert!(!lazy_fast_path_clears(Some(6), Some(7)), "DDL moved it");
+        assert!(
+            !lazy_fast_path_clears(Some(6), None),
+            "a denied pragma falls back to the shadow stamp"
+        );
+        assert!(
+            !lazy_fast_path_clears(None, Some(6)),
+            "no captured stamp always falls back"
+        );
+        assert!(!lazy_fast_path_clears(None, None));
+        // The ten-table fallback detects either stamp moving.
+        let before = ShadowStamp {
+            tables: 10,
+            rootpage_sum: 4_242,
+        };
+        assert!(!detector_moved(before, before, 7, 7));
+        assert!(detector_moved(
+            before,
+            ShadowStamp {
+                tables: 10,
+                rootpage_sum: 4_243
+            },
+            7,
+            7
+        ));
+        assert!(detector_moved(before, before, 7, 8));
+    }
+
+    #[test]
+    fn force_query_readers_off_is_a_one_shot_operation_request() {
+        let _guard = query_stmt_counter_lock();
+        // The one-shot hook is consumed by exactly one operation.
+        assert!(!take_force_query_readers_off(), "never armed");
+        instrumentation::vectorlite_test_force_query_readers_off();
+        assert!(
+            take_force_query_readers_off(),
+            "the armed operation sees it"
+        );
+        assert!(!take_force_query_readers_off(), "and never the next one");
+    }
+
+    #[test]
+    fn retained_statement_counters_reset_but_the_live_gauge_does_not() {
+        let _guard = query_stmt_counter_lock();
+        instrumentation::reset_query_stmt_counters();
+        let before = instrumentation::vectorlite_test_query_stmt_retained();
+        instrumentation::note_query_stmt_retained_add();
+        note_query_stmt_hit();
+        note_query_stmt_hit();
+        note_query_stmt_miss();
+        instrumentation::note_query_stmt_eviction();
+        assert_eq!(instrumentation::vectorlite_test_query_stmt_hits(), 2);
+        assert_eq!(instrumentation::vectorlite_test_query_stmt_misses(), 1);
+        assert_eq!(instrumentation::vectorlite_test_query_stmt_evictions(), 1);
+        assert_eq!(
+            instrumentation::vectorlite_test_query_stmt_retained(),
+            before + 1
+        );
+        // The per-window reset zeroes the three counters and leaves the live
+        // gauge alone, exactly like `nav_cache_bytes`.
+        reset_query_counters();
+        assert_eq!(instrumentation::vectorlite_test_query_stmt_hits(), 0);
+        assert_eq!(instrumentation::vectorlite_test_query_stmt_misses(), 0);
+        assert_eq!(instrumentation::vectorlite_test_query_stmt_evictions(), 0);
+        assert_eq!(
+            instrumentation::vectorlite_test_query_stmt_retained(),
+            before + 1
+        );
+        instrumentation::note_query_stmt_retained_remove();
+        assert_eq!(
+            instrumentation::vectorlite_test_query_stmt_retained(),
+            before
+        );
+    }
+
+    #[test]
+    fn pending_setup_statements_finalize_without_touching_the_gauge() {
+        let _guard = query_stmt_counter_lock();
+        instrumentation::reset_query_stmt_counters();
+        let before = instrumentation::vectorlite_test_query_stmt_retained();
+        let mut pending = PendingSetupStmts::new();
+        pending.stage(QSLOT_GENERATION, crate::sqlite::test_statement(), 1_024);
+        pending.stage(QSLOT_RETIRED_COUNT, crate::sqlite::test_statement(), 512);
+        assert_eq!(pending.items.len(), 2);
+        pending.finish_all();
+        assert!(pending.items.is_empty(), "every staged statement is gone");
+        assert_eq!(
+            instrumentation::vectorlite_test_query_stmt_retained(),
+            before,
+            "a staged statement was never admitted, so the gauge never moved"
+        );
+        assert_eq!(instrumentation::vectorlite_test_query_stmt_misses(), 0);
+    }
+
+    #[test]
+    fn note_read_releases_a_demoted_pooled_reader_through_the_pool() {
+        // A pooled reader that `apply_read_sample` demotes is outside the slot
+        // table (note_read took it), so its gauge credit can only be released by
+        // handing it to `obsolete` for `discard_taken`. The three demotion
+        // triggers are pinned here.
+        let shape = ReaderShape::NodeExpand;
+        let index = shape.index();
+
+        // (a) An unmeasurable reprepare: the fixture statement has no VM, and the
+        // never-measured sentinel forces the re-measure.
+        let mut readers = Readers::new();
+        readers.statements[index] = Some(crate::sqlite::test_statement());
+        readers.measurements[index] = Some(1_024);
+        readers.reprepares[index] = i32::MIN;
+        readers.pooled[index] = true;
+        readers.retained_total = 1_024;
+        readers.high_water = 1_024;
+        readers.note_read(shape);
+        assert_eq!(readers.obsolete.len(), 1, "the pooled credit is released");
+        assert_eq!(readers.obsolete[0].bytes, 1_024);
+        assert!(readers.statements[index].is_none());
+        assert!(readers.measurements[index].is_none());
+        assert!(!readers.pooled[index]);
+        assert!(
+            !readers.demoted,
+            "an unmeasurable sample finalizes one reader, it is not a demotion"
+        );
+
+        // (b) The Debug force-demote hook: `demote_all` clears every shape, and
+        // the checked-out statement is still released exactly once.
+        let mut readers = Readers::new();
+        readers.statements[index] = Some(crate::sqlite::test_statement());
+        readers.measurements[index] = Some(2_048);
+        readers.reprepares[index] = 0;
+        readers.pooled[index] = true;
+        readers.retained_total = 2_048;
+        readers.high_water = 2_048;
+        readers.force_demote = true;
+        readers.note_read(shape);
+        assert_eq!(readers.obsolete.len(), 1);
+        assert_eq!(readers.obsolete[0].bytes, 2_048);
+        assert!(readers.demoted, "a forced demotion blocks the commit");
+        assert!(readers.measurements[index].is_none());
+
+        // (c) Growth-driven `demote_to_admitted`: a reprepare raised the retained
+        // measurement above the admitted sum, so the pooled reader is demoted
+        // largest-first, handed to `obsolete`, and the operation is marked
+        // demoted (D3.3 Priority 5 gate).
+        let mut readers = Readers::new();
+        readers.statements[index] = Some(crate::sqlite::test_statement());
+        readers.measurements[index] = Some(8_192);
+        readers.reprepares[index] = 0;
+        readers.pooled[index] = true;
+        readers.retained_total = 4_096;
+        readers.high_water = 8_192;
+        readers.demote_to_admitted();
+        assert_eq!(readers.obsolete.len(), 1);
+        assert_eq!(readers.obsolete[0].bytes, 8_192);
+        assert!(readers.demoted, "a growth demotion blocks the commit");
+        assert!(readers.measurements[index].is_none());
+        assert_eq!(readers.high_water, 0);
+
+        // A freshly prepared reader reports no pooled credit: finalizing it is a
+        // pure `finish` and never reaches the pool.
+        let mut readers = Readers::new();
+        readers.statements[index] = Some(crate::sqlite::test_statement());
+        readers.measurements[index] = Some(512);
+        readers.reprepares[index] = i32::MIN;
+        readers.retained_total = 512;
+        readers.high_water = 512;
+        readers.note_read(shape);
+        assert!(readers.obsolete.is_empty());
+        assert!(!readers.demoted);
+    }
+
+    #[test]
+    fn tight_budget_commits_tier_a_readers_before_any_tier_b_slot() {
+        // D3.3 P5 order: every staged Tier-A reader is committed before any
+        // Tier-B slot, so a zero `tier_b_budget` can only decline Tier-B.
+        assert_eq!(commit_stage(QSLOT_NODE_EXPAND), CommitStage::TierA);
+        assert_eq!(commit_stage(QSLOT_EXACT_UNFILTERED), CommitStage::TierA);
+        assert_eq!(commit_stage(QSLOT_EXACT_POINT), CommitStage::TierA);
+        assert_eq!(commit_stage(QSLOT_CURRENT_VERIFY), CommitStage::TierA);
+        assert_eq!(commit_stage(QSLOT_RERANK_POINT), CommitStage::TierA);
+        assert_eq!(commit_stage(QSLOT_NODE_IDENTITY), CommitStage::TierA);
+        assert_eq!(commit_stage(QSLOT_ROOT_SCORE), CommitStage::TierB);
+        assert!(commit_stage(QSLOT_ROOT_SCORE) > commit_stage(QSLOT_RERANK_POINT));
+        assert!(commit_stage(QSLOT_NODE_IDENTITY) <= commit_stage(QSLOT_NODE_EXPAND));
+        for slot in [
+            QSLOT_NODE_EXPAND,
+            QSLOT_EXACT_UNFILTERED,
+            QSLOT_CURRENT_VERIFY,
+            QSLOT_ROOT_SCORE,
+        ] {
+            assert_eq!(
+                commit_admits(commit_stage(slot), 0),
+                commit_stage(slot) == CommitStage::TierA,
+                "a zero Tier-B budget admits Tier-A only (slot {slot})"
+            );
+        }
+        assert!(commit_admits(CommitStage::TierB, 1));
+        assert!(
+            !commit_admits(CommitStage::TierB, 0),
+            "the tight branch retains no Tier-B slot, including QSLOT_ROOT_SCORE"
+        );
+    }
+
+    #[test]
+    fn an_unmeasurable_reprepare_degrades_to_the_scalar_path() {
+        // An unmeasurable reader is an accounting event, never a query error: the
+        // slot leaves the gauge and the read is served by the transient prepare.
+        assert_eq!(
+            reprepare_sample(3, 3, || panic!("an unreprepared reader is never sampled")),
+            ReprepareSample::Unchanged
+        );
+        assert_eq!(
+            reprepare_sample(i32::MIN, 0, || Some(2_048)),
+            ReprepareSample::Measured(2_048)
+        );
+        assert_eq!(
+            reprepare_sample(3, 4, || None),
+            ReprepareSample::Unmeasurable
+        );
+    }
+
+    #[test]
+    fn abandoned_and_declined_pooled_readers_keep_the_gauge_neutral() {
+        // D3.2 gauge law: a statement taken out of a slot keeps its
+        // `query_stmt_retained` credit until it is put back or discarded, so
+        // every non-returning exit of a pooled statement must resolve to
+        // `Discard` (one credit leaves) and every exit of a freshly prepared
+        // one to `Finish` (the gauge never moves).
+        assert_eq!(pooled_exit(false, true), PooledExit::Finish);
+        assert_eq!(pooled_exit(false, false), PooledExit::Finish);
+        assert_eq!(pooled_exit(true, true), PooledExit::Return);
+        // A failed read (`finish_reader`) and a declined commit
+        // (`finalize_survivors`) both pass `slot_free = false`, and so does an
+        // unexpectedly occupied slot in `commit_query_statements`.
+        assert_eq!(pooled_exit(true, false), PooledExit::Discard);
+
+        // The `finish_reader` error path recovers the pooled origin and the
+        // measurement from a shape whose statement `take()` already removed, so
+        // the credit can be released exactly once by `discard_taken` and
+        // `finish_all` never sees a half-cleared shape.
+        let mut readers = Readers::new();
+        let shape = ReaderShape::NodeExpand;
+        let index = shape.index();
+        readers.statements[index] = None; // taken for the read that failed
+        readers.measurements[index] = Some(4_096);
+        readers.reprepares[index] = 3;
+        readers.pooled[index] = true;
+        assert_eq!(readers.abandon(shape), (Some(4_096), true));
+        assert_eq!(readers.measurements[index], None);
+        assert_eq!(readers.reprepares[index], i32::MIN);
+        assert!(!readers.pooled[index]);
+        // A second abandon of the same shape is a no-op, so no path can release
+        // the same credit twice.
+        assert_eq!(readers.abandon(shape), (None, false));
+        // A freshly prepared reader reports `Finish`, which never touches the
+        // gauge even when a measurement was recorded for it.
+        readers.measurements[index] = Some(1_024);
+        readers.pooled[index] = false;
+        assert_eq!(readers.abandon(shape), (Some(1_024), false));
+        assert_eq!(pooled_exit(false, false), PooledExit::Finish);
+    }
+
+    #[test]
+    fn root_score_is_a_distinct_lazy_tier_b_slot() {
+        use crate::diskann_store::{QUERY_SLOTS, QUERY_TIER_A_SLOTS};
+        // The frozen root's score reader is the thirteenth slot and the last
+        // Tier-B slot: it is admitted lazily from `score_vector`, so it is never
+        // part of a route plan and a quantized route never prepares it.
+        assert_eq!(QSLOT_ROOT_SCORE, 12);
+        assert_eq!(QUERY_SLOTS, QSLOT_ROOT_SCORE + 1);
+        let highest_route_slot = ReaderShape::ALL
+            .iter()
+            .filter_map(|shape| shape.slot())
+            .max()
+            .expect("every route reader has a slot");
+        // Every route reader is a Tier-A slot and the root score is a Tier-B
+        // slot above all of them, so no route plan can ever collide with it.
+        assert!(QSLOT_ROOT_SCORE > highest_route_slot);
+        assert!(highest_route_slot < QUERY_TIER_A_SLOTS);
+        for filter in [SearchFilter::None, SearchFilter::Equals(3)] {
+            for project in [false, true] {
+                let plan = graph_reader_plan(&filter, project);
+                assert!(!plan.as_slice().contains(&ReaderShape::NodeExpand));
+                assert!(!plan.as_slice().contains(&ReaderShape::ExactUnfiltered));
+            }
+        }
+    }
+
+    #[test]
+    fn reader_shapes_map_onto_their_retained_slots() {
+        assert_eq!(ReaderShape::NodeExpand.slot(), Some(QSLOT_NODE_EXPAND));
+        assert_eq!(ReaderShape::RerankPoint.slot(), Some(QSLOT_RERANK_POINT));
+        assert_eq!(ReaderShape::NodeIdentity.slot(), Some(QSLOT_NODE_IDENTITY));
+        assert_eq!(
+            ReaderShape::ExactUnfiltered.slot(),
+            Some(QSLOT_EXACT_UNFILTERED)
+        );
+        assert_eq!(ReaderShape::ExactPoint.slot(), Some(QSLOT_EXACT_POINT));
+        // The deferred and lazy shapes are exactly the ones `graph_reader_plan`
+        // never plans eagerly.
+        let plan = graph_reader_plan(&SearchFilter::None, true);
+        assert!(!plan.as_slice().contains(&ReaderShape::ExactUnfiltered));
+        assert!(!plan.as_slice().contains(&ReaderShape::NodeExpand));
     }
 }

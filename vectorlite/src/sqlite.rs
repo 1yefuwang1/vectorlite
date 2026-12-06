@@ -514,6 +514,40 @@ impl Statement<'_> {
         Ok(())
     }
 
+    /// Rewinds a read-only anchor that may still be positioned on ROW.
+    ///
+    /// A virtual-table cursor deliberately keeps its metadata anchor on Row so
+    /// the host read transaction stays open across rows, which the ordinary
+    /// [`Statement::reset`] guard rejects on purpose: a half-consumed statement
+    /// is never silently rewound. This narrow method exists only for that
+    /// read-anchor reuse cycle. It accepts every live state (Ready, Row, Done),
+    /// rejects a failed statement exactly like `reset` does, and returns the
+    /// statement to Ready so it can be returned to a retained query slot.
+    pub(crate) fn reset_read_anchor(&mut self) -> Result<()> {
+        if self.state == State::Failed {
+            return Err(IndexError::with_code(
+                ffi::SQLITE_MISUSE as c_int,
+                "prepare a new statement after a failed step",
+            ));
+        }
+        if self.pointer.is_none() {
+            // Only unit-test fixtures own no statement VM; there is nothing for
+            // SQLite to rewind and no host API call is possible.
+            self.state = State::Ready;
+            return Ok(());
+        }
+        // SAFETY: this owns a live read-only statement in Ready, Row or Done.
+        // Resetting only rewinds the compiled program; it never commits, aborts
+        // or otherwise affects the enclosing transaction.
+        let status = unsafe { ffi::reset(self.raw()) };
+        if let Err(error) = self.check(status, "reset read anchor") {
+            self.state = State::Failed;
+            return Err(error);
+        }
+        self.state = State::Ready;
+        Ok(())
+    }
+
     /// Clears copied buffers and private pointer bindings before reuse. Bindings
     /// are cleared only while Ready, i.e. after a completed statement was reset;
     /// a failure is propagated and the statement stays Ready for another attempt.
@@ -806,6 +840,24 @@ pub(crate) fn qualified_name(schema: &str, table: &str) -> Result<String> {
     ))
 }
 
+/// A statement fixture that owns no host statement VM.
+///
+/// Retained-slot accounting tests in other modules need a statement they can
+/// store, take and finalize. With no `sqlite3_stmt` allocation every host call
+/// on it is skipped, so those tests never dispatch a mocked API.
+#[cfg(test)]
+pub(crate) fn test_statement() -> Statement<'static> {
+    Statement {
+        pointer: None,
+        connection: Connection {
+            db: NonNull::dangling(),
+            _lifetime: PhantomData,
+            _connection_local: PhantomData,
+        },
+        state: State::Ready,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -876,6 +928,62 @@ mod tests {
         };
         assert_eq!(
             statement.clear_bindings().unwrap_err().code,
+            ffi::SQLITE_MISUSE as c_int
+        );
+    }
+
+    #[test]
+    fn reset_read_anchor_allows_row_but_keeps_reset_and_failed_guards() {
+        install_fixture_api();
+        let connection = fixture_connection();
+
+        // Every live state, including the Row a cursor anchor deliberately parks
+        // on, rewinds to Ready so the statement can be retained and reused.
+        let mut statement = connection.prepare("SELECT 1").unwrap();
+        for state in [State::Ready, State::Row, State::Done] {
+            statement.state = state;
+            statement
+                .reset_read_anchor()
+                .expect("every live anchor state rewinds");
+            assert!(matches!(statement.state, State::Ready));
+        }
+
+        // A failed statement is still never reused, and the ordinary reset keeps
+        // its stricter Done-only guard untouched.
+        statement.state = State::Failed;
+        assert_eq!(
+            statement.reset_read_anchor().unwrap_err().code,
+            ffi::SQLITE_MISUSE as c_int
+        );
+        assert!(matches!(statement.state, State::Failed));
+        statement.state = State::Row;
+        assert_eq!(
+            statement.reset().unwrap_err().code,
+            ffi::SQLITE_MISUSE as c_int
+        );
+
+        // A host reset failure marks the anchor Failed and returns the status.
+        statement.state = State::Row;
+        RESET_STATUS.with(|status| status.set(ffi::SQLITE_ERROR as c_int));
+        let error = statement.reset_read_anchor().unwrap_err();
+        RESET_STATUS.with(|status| status.set(ffi::SQLITE_OK as c_int));
+        assert_eq!(error.code, ffi::SQLITE_ERROR as c_int);
+        assert!(matches!(statement.state, State::Failed));
+    }
+
+    #[test]
+    fn reset_read_anchor_skips_the_host_for_a_fixture_without_a_vm() {
+        // Retained-slot tests in other modules use this VM-less fixture; it has
+        // nothing to rewind, but a failed state is still rejected first.
+        let mut statement = test_statement();
+        statement.state = State::Row;
+        statement
+            .reset_read_anchor()
+            .expect("an inert fixture has nothing to rewind");
+        assert!(matches!(statement.state, State::Ready));
+        statement.state = State::Failed;
+        assert_eq!(
+            statement.reset_read_anchor().unwrap_err().code,
             ffi::SQLITE_MISUSE as c_int
         );
     }

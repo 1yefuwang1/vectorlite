@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 use crate::batch_input::BatchView;
 use crate::core::{Index, SearchFilter, SearchResult};
-use crate::diskann_store::{DiskAnnTable, LiveIdProbe, QueryRows};
+use crate::diskann_store::{AnchorLease, DiskAnnTable, LiveIdProbe, QueryProjection, QueryRows};
 use crate::ffi::{
     self, sqlite3, sqlite3_context, sqlite3_index_info, sqlite3_module, sqlite3_value,
     sqlite3_vtab, sqlite3_vtab_cursor, Value,
@@ -124,8 +124,52 @@ pub struct Cursor {
     base: sqlite3_vtab_cursor,
     result: Vec<SearchResult>,
     current: usize,
-    disk_vectors: Option<Vec<Vec<u8>>>,
+    /// Eagerly projected rows for `select_rowids()` or the lazy projection
+    /// state a graph query resolves per row in `x_column(COL_VECTOR)`.
+    disk_projection: QueryProjection,
+    /// The cursor's live read anchor. While it is positioned on `Row` it holds
+    /// the host read transaction open for every callback below.
     snapshot_anchor: Option<Statement<'static>>,
+    /// Accounting proof for a `snapshot_anchor` admitted into
+    /// `QSLOT_META_ANCHOR`; `None` marks a transient anchor.
+    anchor_lease: Option<AnchorLease>,
+}
+
+impl Drop for Cursor {
+    fn drop(&mut self) {
+        // Defensive: `x_close` and the `x_filter` reuse path already return the
+        // anchor through the table, so this normally does nothing. If a cursor
+        // is ever dropped without one, finish the anchor instead of leaving the
+        // retained gauge and leased bytes credited to a statement that is gone.
+        if self.snapshot_anchor.is_none() && self.anchor_lease.is_none() {
+            return;
+        }
+        // SAFETY: SQLite closes every cursor before it disconnects or destroys
+        // the parent table, so the vtab header is still live while this cursor
+        // drops. The callback serialization rule also excludes a concurrent
+        // access to the table's retained statement pool.
+        let vtab = unsafe { &*self.base.pVtab.cast::<VTab>() };
+        release_cursor_anchor(self, &vtab.backend);
+    }
+}
+
+/// Returns a cursor's snapshot anchor to the table's retained pool.
+///
+/// Both `x_close` and the `x_filter` reuse path call this before the statement
+/// is replaced, so `query_stmt_retained` and the leased-anchor bytes stay exact
+/// on every path. A backend without a retained query pool finalizes the anchor.
+fn release_cursor_anchor(cursor: &mut Cursor, backend: &Backend) {
+    let Some(anchor) = cursor.snapshot_anchor.take() else {
+        cursor.anchor_lease = None;
+        return;
+    };
+    let lease = cursor.anchor_lease.take();
+    match backend {
+        Backend::Diskann(table) => table.return_query_anchor(anchor, lease),
+        Backend::Hnsw(_) => {
+            let _ = anchor.finish();
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -563,8 +607,9 @@ unsafe extern "C" fn x_open(
         base: sqlite3_vtab_cursor { pVtab: p_vtab },
         result: Vec::new(),
         current: 0,
-        disk_vectors: None,
+        disk_projection: QueryProjection::None,
         snapshot_anchor: None,
+        anchor_lease: None,
     });
     // SAFETY: SQLite supplies the output slot and retains ownership until
     // xClose. Cursor is repr(C) with sqlite3_vtab_cursor as its first field.
@@ -573,7 +618,16 @@ unsafe extern "C" fn x_open(
 }
 
 unsafe extern "C" fn x_close(p_cur: *mut sqlite3_vtab_cursor) -> c_int {
-    // SAFETY: SQLite closes the allocation from xOpen exactly once.
+    // SAFETY: SQLite closes the allocation from xOpen exactly once and keeps the
+    // parent table live until then.
+    let cursor = unsafe { &mut *p_cur.cast::<Cursor>() };
+    // SAFETY: the cursor's parent table outlives every cursor of that table.
+    let vtab = unsafe { &*cursor.base.pVtab.cast::<VTab>() };
+    // Returning the anchor here resets the statement cursor and drops the read
+    // transaction, preserving vectorlite_index_build's transaction-free guard.
+    release_cursor_anchor(cursor, &vtab.backend);
+    // SAFETY: SQLite closes the allocation from xOpen exactly once, and no table
+    // borrow survives the release above.
     drop(unsafe { Box::from_raw(p_cur.cast::<Cursor>()) });
     ffi::SQLITE_OK as c_int
 }
@@ -610,9 +664,12 @@ unsafe extern "C" fn x_column(
     ctx: *mut sqlite3_context,
     n: c_int,
 ) -> c_int {
-    // SAFETY: p_cur and its owning table remain live throughout the callback.
-    let cursor = unsafe { &*p_cur.cast::<Cursor>() };
-    let Some(row) = cursor.result.get(cursor.current) else {
+    // SAFETY: SQLite serializes all callbacks on a cursor, so this exclusive
+    // borrow is the only live one for the whole callback. It is needed because
+    // a lazy projection records its resolved row in the cursor.
+    let cursor = unsafe { &mut *p_cur.cast::<Cursor>() };
+    let current = cursor.current;
+    let Some(row) = cursor.result.get(current) else {
         return ffi::SQLITE_ERROR as c_int;
     };
     match n {
@@ -623,39 +680,78 @@ unsafe extern "C" fn x_column(
         COL_VECTOR => {
             // SAFETY: SQLite keeps the parent table alive until xClose.
             let vtab = unsafe { &*cursor.base.pVtab.cast::<VTab>() };
-            if matches!(vtab.backend, Backend::Diskann(_)) {
-                if let Some(bytes) = cursor
-                    .disk_vectors
-                    .as_ref()
-                    .and_then(|vectors| vectors.get(cursor.current))
-                {
-                    // SAFETY: ctx is live and SQLite copies cursor-owned bytes;
-                    // these bytes belong to the same snapshot as its distance.
-                    unsafe { ffi::result_blob(ctx, bytes) };
-                    return ffi::SQLITE_OK as c_int;
-                }
-                return vtab.report(VTabError::with_code(
-                    ffi::SQLITE_MISUSE as c_int,
-                    "DiskANN vector column was not included in its snapshot projection",
-                ));
-            }
-            let Backend::Hnsw(entry) = &vtab.backend else {
-                return ffi::SQLITE_MISUSE as c_int;
-            };
-            match entry.index.get_vector(row.rowid) {
-                Some(v) => {
-                    // SAFETY: SQLite copies these bytes before return.
-                    unsafe { ffi::result_blob(ctx, &vector::blob_from_f32(&v)) };
-                }
-                None => {
-                    // SAFETY: ctx is the callback's live result context.
-                    unsafe {
-                        ffi::result_error(
-                            ctx,
-                            &format!("Can't find vector with rowid {}", row.rowid),
-                        )
-                    };
-                    return ffi::SQLITE_ERROR as c_int;
+            match &vtab.backend {
+                Backend::Hnsw(entry) => match entry.index.get_vector(row.rowid) {
+                    Some(v) => {
+                        // SAFETY: SQLite copies these bytes before return.
+                        unsafe { ffi::result_blob(ctx, &vector::blob_from_f32(&v)) };
+                    }
+                    None => {
+                        // SAFETY: ctx is the callback's live result context.
+                        unsafe {
+                            ffi::result_error(
+                                ctx,
+                                &format!("Can't find vector with rowid {}", row.rowid),
+                            )
+                        };
+                        return ffi::SQLITE_ERROR as c_int;
+                    }
+                },
+                Backend::Diskann(table) => {
+                    // The projection borrow is restricted to its own field, so
+                    // the row slice and the snapshot anchor stay readable here.
+                    match &mut cursor.disk_projection {
+                        QueryProjection::Eager(vectors) => {
+                            let Some(bytes) = vectors.get(current) else {
+                                return vtab.report(VTabError::with_code(
+                                    ffi::SQLITE_MISUSE as c_int,
+                                    "DiskANN vector column was not included in its snapshot projection",
+                                ));
+                            };
+                            // SAFETY: ctx is live and SQLite copies cursor-owned
+                            // bytes from the same snapshot as the distance.
+                            unsafe { ffi::result_blob(ctx, bytes) };
+                        }
+                        QueryProjection::Lazy(lazy) => {
+                            if let Some((row, bytes)) = &lazy.cached_row {
+                                if *row == current {
+                                    // SAFETY: the cached bytes belong to this
+                                    // cursor's snapshot and SQLite copies them.
+                                    unsafe { ffi::result_blob(ctx, bytes) };
+                                    return ffi::SQLITE_OK as c_int;
+                                }
+                            }
+                            let _guard = match DiskannCallbackGuard::for_backend(&vtab.backend) {
+                                Ok(guard) => guard,
+                                Err(error) => return vtab.report(error),
+                            };
+                            if cursor.snapshot_anchor.is_none() {
+                                return vtab.report(VTabError::with_code(
+                                    ffi::SQLITE_MISUSE as c_int,
+                                    "DiskANN vector projection requires an open snapshot anchor",
+                                ));
+                            }
+                            match crate::diskann_query::project_lazy_row(
+                                table,
+                                lazy,
+                                &cursor.result,
+                                current,
+                            ) {
+                                Ok(bytes) => {
+                                    // SAFETY: ctx is live and project_lazy_row
+                                    // returns bytes owned by the same cursor.
+                                    unsafe { ffi::result_blob(ctx, bytes) };
+                                }
+                                Err(error) => return vtab.report(error.into()),
+                            }
+                        }
+                        QueryProjection::None => {
+                            return vtab.report(VTabError::with_code(
+                                ffi::SQLITE_MISUSE as c_int,
+                                "DiskANN vector column was not included in its snapshot projection",
+                            ));
+                        }
+                    }
                 }
             }
         }
@@ -999,6 +1095,10 @@ fn query_rows(
     }
 }
 
+// One stack-scoped x_filter result that is consumed immediately, never stored
+// in a collection: boxing the larger DiskANN payload would only add a per-query
+// allocation without changing any lifetime.
+#[allow(clippy::large_enum_variant)]
 enum QueryBatch {
     Hnsw(Vec<SearchResult>),
     Diskann(QueryRows),
@@ -1053,18 +1153,25 @@ unsafe extern "C" fn x_filter(
     let cursor = unsafe { &mut *p_cur.cast::<Cursor>() };
     // SAFETY: SQLite keeps the cursor's parent table alive during the callback.
     let vtab = unsafe { &*cursor.base.pVtab.cast::<VTab>() };
+    // A reentrant callback fails closed before this filter touches any cursor or
+    // retained-pool state, so the guard is taken first.
     let _operation = match DiskannCallbackGuard::for_backend(&vtab.backend) {
         Ok(guard) => guard,
         Err(error) => return vtab.report(error),
     };
+    // SQLite can reuse a cursor for a new plan without closing it, so the old
+    // snapshot anchor is returned before the state below is cleared. Its reset
+    // also ends the previous read transaction before the new query opens one.
+    release_cursor_anchor(cursor, &vtab.backend);
     if matches!(vtab.backend, Backend::Diskann(_)) {
         // Release old capacity before admitting a new operation's workspace.
         cursor.result = Vec::new();
     } else {
         cursor.result.clear();
     }
-    cursor.disk_vectors = None;
+    cursor.disk_projection = QueryProjection::None;
     cursor.snapshot_anchor = None;
+    cursor.anchor_lease = None;
     cursor.current = 0;
     let codes = if idx_str.is_null() {
         &[][..]
@@ -1108,8 +1215,9 @@ unsafe extern "C" fn x_filter(
         }
         Ok(QueryBatch::Diskann(rows)) => {
             cursor.result = rows.results;
-            cursor.disk_vectors = rows.vectors;
+            cursor.disk_projection = rows.projection;
             cursor.snapshot_anchor = Some(rows.anchor);
+            cursor.anchor_lease = rows.anchor_lease;
             ffi::SQLITE_OK as c_int
         }
         Err(error) => vtab.report(error),

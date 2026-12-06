@@ -6,16 +6,29 @@
  * instrumentation entry points from the loaded module (dlsym / GetProcAddress)
  * and includes no Vectorlite header.
  *
- * Format-6 C3 gate measured here:
- *   - memused_samples per query stays in 1..16 (reprepare-gated MEMUSED sampling);
- *   - prepares == finalizes and blob_opens == blob_closes after the cursor closes,
- *     on the normal query, the forced-error query and the fallback query;
- *   - on the quantized graph route (quantization=auto resolves to SQ8 at dim 8)
- *     rerank_reads <= R with R = max(2*k, 20) for SQ8, max(3*k, 24) for SQ4 and
- *     max(4*k, L) for PQ, and the D10 owner-visit identity
- *     expansions + 2*scored + decision + rerank_reads + k holds exactly;
+ * Phase-4 C3 statement gate measured here (Debug only):
+ *   - the exact conservation law prepares + retained_before == finalizes +
+ *     retained_after holds on EVERY measured window (cold, warm, uncached,
+ *     projected, error, fallback, partial-admission, demotion, invalidation and
+ *     the streaming ladder), together with blob_opens == blob_closes;
+ *   - retained_before/retained_after come from the live
+ *     vectorlite_test_query_stmt_retained() gauge, and a full un-reset
+ *     connection lifecycle ending at sqlite3_close() proves
+ *     total_prepares == total_finalizes with query_stmt_retained() == 0;
+ *   - warm query #2 (SELECT rowid, distance, quantized) prepares 0, finalizes 0,
+ *     keeps retained_after == retained_before > 0, reads projection 0, samples
+ *     MEMUSED 0, has query_stmt_hits > 0 / misses == 0 / evictions == 0,
+ *     nav_cache_hits == 1, node_expand == 0, blob_opens == 0, setup == 8 and the
+ *     unprojected D10 identity expansions + 2*scored + decision + rerank_reads;
+ *   - a projected SELECT rowid, embedding, distance window charges projection ==
+ *     k and last_query_visits == expansions + 2*scored + decision + rerank_reads
+ *     + k on quantized, and unchanged 2*k on quantization=none (no
+ *     double-charging), returns byte-identical vectors to the uncached run, and
+ *     its warm repeat runs the retained ExactPoint with prepares == 0;
  *   - quantization=none keeps Format 5's exact-FP32 identity
- *     expansions + 2*scored + decision + 2*k with zero code-slab reads;
+ *     expansions + 2*scored + decision + 2*k with zero code-slab reads,
+ *     QSLOT_CURRENT_VERIFY adds exactly k statement executions, and the
+ *     two-table NodeScore form is the only Slot-1 shape;
  *   - all four code-access paths are exercised and counted: (a) the bulk
  *     in-operation load (code_bulk_loads > 0), (b) MemoizedBlob for a generation
  *     above the 1.5 MB bulk threshold (code_slab_blob_reads <= code_slabs, i.e.
@@ -29,36 +42,37 @@
  *   - a partial-admission fixture with cache_bytes=71000 still fails with HEAD's
  *     SQLITE_TOOBIG scratch message, returns no rows and closes every statement.
  *
- * Phase-3 navigation-cache evidence measured here (the cache is default-on,
- * lazy-memoized and strictly non-authoritative, so Format 6's operation-local
- * paths stay covered by the Debug bypass hook):
- *   - cold query #1 on a freshly published table records nav_cache_misses == 1,
- *     nav_cache_slab_misses > 0 and code_slab_blob_reads > 0 on quantized tables,
- *     nav_cache_adj_misses > 0 and a non-empty nav_cache_bytes, with setup == 9
- *     and balanced prepares/finalizes plus blob_opens/blob_closes;
- *   - warm query #2 repeating the exact same (k, L) query records
- *     nav_cache_hits == 1, nav_cache_slab_hits > 0 (quantized),
- *     nav_cache_adj_hits == expansions, zero nav_cache_*_misses, node_expand == 0,
- *     setup == 8, zero code-slab reads and zero BLOB opens, and returns
- *     bit-identical (rowid, distance) rows;
- *   - force_nav_cache_off() keeps Format 6 uncached: the SQ8 in-operation bulk
- *     load (code_bulk_loads == 1), the SQ4 MemoizedBlob reader, the
- *     quantization=none exact route (executions == terms) and the whole
- *     InMemory -> BlobStreaming -> SqlStreaming ladder;
- *   - the D10 owner-visit identity holds identically on cold, warm and uncached
- *     windows, and the per-route statement identities match D6.4 exactly
- *     (quantization=none cold terms + 2 / warm terms + 2 after adjacency hits /
- *     uncached terms; quantized executions <= terms with
- *     executions + nav_cache_adj_hits >= setup + expansions);
- *   - a supported DML on the same connection evicts the entry, so the next query
- *     is a cold miss and the write-then-read window balances every statement.
+ * Phase-3 navigation-cache and Format-6 code-access evidence is preserved (the
+ * cache is default-on, lazy-memoized and strictly non-authoritative):
+ *   - cold query #1 records nav_cache_misses == 1, nav_cache_slab_misses > 0 and
+ *     code_slab_blob_reads > 0 on quantized tables, nav_cache_adj_misses > 0 and
+ *     a non-empty nav_cache_bytes, with setup == 9 and one retained admission;
+ *   - warm query #2 records nav_cache_hits == 1, nav_cache_slab_hits > 0
+ *     (quantized), nav_cache_adj_hits == expansions, zero nav_cache_*_misses,
+ *     node_expand == 0, setup == 8 and bit-identical rows;
+ *   - the uncached windows arm force_nav_cache_off() AND
+ *     force_query_readers_off(), so they keep both Format 6's operation-local
+ *     code path (SQ8 bulk load, SQ4 MemoizedBlob, none exact route) and its
+ *     per-query prepare/finalize statement path;
+ *   - the InMemory -> BlobStreaming -> SqlStreaming ladder is swept and every
+ *     rung conserves its statements;
+ *   - a supported DML on the same connection evicts both the navigation entry
+ *     and the retained pool, and its write-then-read window conserves every
+ *     statement;
+ *   - a cross-connection commit evicts only the navigation entry, leaving this
+ *     connection's retained pool untouched.
  *
  * counts_ok (SQ8), cq (SQ4) and counts_none each run a cold/warm/uncached
- * L=10 window followed by a matching cold->warm pair at L=100.
+ * L=10 window followed by a matching cold->warm pair at L=100; counts_ok and
+ * counts_none additionally run an uncached/cold/warm projected-vector window.
  *
  * Debug-only fail-reader-prepare hook mask semantics (ReaderShape::ALL bit
  * index): bit 0 NodeExpand, bit 1 RerankPoint, bit 2 NodeIdentity,
- * bit 3 ExactUnfiltered, bit 4 ExactPoint.
+ * bit 3 ExactUnfiltered, bit 4 ExactPoint. The construction-failure windows arm
+ * force_query_readers_off() as well: a reused retained slot never prepares a
+ * statement and would leave the one-shot failure bit armed. The eager graph plan
+ * no longer prepares the two exact shapes, so an exact projected query drains
+ * their bits before the next window runs.
  *
  * Forced-error fixture: a valid core configuration with max_visits=16 over 600
  * published rows, queried with k=1 and L=8. Its first expansion executes a
@@ -129,15 +143,19 @@ enum {
   FALLBACK_L = 4,
   STREAM_K = 10,
   STREAM_L = 40,
-  /* C3 statement-shape limits, sized from the measured counts_ok windows at
-   * 10,000 x 8 SQ8: the cold window (nine setup reads plus the two deferred
-   * cache-key pragmas) prepares 15, the uncached Format-6 window 14 and the warm
-   * hit 11. Kept tight so a new eager read or a leaked prepare cannot hide. */
-  PREPARE_LIMIT = 15,
-  PREPARE_DELTA_LIMIT = 4,
+  /* C3 statement-shape limit, sized from the measured counts_ok windows at
+   * 10,000 x 8 SQ8: the coldest retained window prepares 13 statements and a
+   * forced-uncached Format-6 window (every retained slot evicted first)
+   * prepares at most this many. A warm retained hit prepares zero. Kept tight
+   * so a new eager read or a leaked prepare cannot hide. */
+  PREPARE_LIMIT = 16,
   /* Demotion must prepare far more than the retained reader set. */
   FORCED_DEMOTE_MIN_EXTRA_PREPARES = 8,
-  /* Five header prepares plus at most the one admission-closing reader try. */
+  /* Measured Phase-4 exact value: the fixed setup/header prepares the partial
+   * route issues before its reader allowance closes (metadata, generation, root,
+   * retired count, identity/state probes, schema stamp and the cache-key
+   * pragmas) plus the one admission-closing reader try. Re-pinned from the live
+   * Debug build. */
   PARTIAL_ADMISSION_MAX_ATTEMPTS = 8,
   /* MEMUSED samples per query: admission plus every reprepare-gated re-measure. */
   MEMUSED_MIN_PER_QUERY = 1,
@@ -151,6 +169,11 @@ enum {
   READER_SHAPE_EXACT_POINT = 0x10,
   /* Captured (rowid, distance) rows: the largest measured query is k=10. */
   RESULT_SLOTS = 32,
+  /* Projected query windows run on the dim-8 fixtures, so one float32 vector is
+   * 32 bytes; the buffer is oversized and every capture is bounds-checked. */
+  PROJECTED_VECTOR_BYTES = 64,
+  /* Small fixture for the full un-reset connection lifecycle. */
+  LIFECYCLE_ROWS = 300,
   /* Bounded public lifecycle steps. */
   STEP_RECORDS = 256,
   STEP_BYTES = 65536,
@@ -170,6 +193,7 @@ static const char FALLBACK_TABLE[] = "cf";
 static const char FALLBACK_REFERENCE_TABLE[] = "cg";
 static const char STREAM_TABLE[] = "cs";
 static const char SQ4_TABLE[] = "cq";
+static const char LIFECYCLE_TABLE[] = "cl";
 static const char SUCCESS_OPTIONS[] =
     "degree=8, build_list_size=16, search_list_size=8, max_visits=65536, "
     "cache_bytes=67108864, quantization=auto";
@@ -197,6 +221,9 @@ static const char FALLBACK_REFERENCE_OPTIONS[] =
 static const char SQ4_OPTIONS[] =
     "degree=2, build_list_size=2, search_list_size=8, max_visits=65536, "
     "cache_bytes=67108864, quantization=sq4";
+static const char LIFECYCLE_OPTIONS[] =
+    "degree=4, build_list_size=8, search_list_size=8, max_visits=65536, "
+    "cache_bytes=67108864, quantization=auto";
 static const char STREAM_OPTIONS_BASE[] =
     "degree=16, build_list_size=32, search_list_size=8, max_visits=65536, "
     "quantization=sq8, cache_bytes=";
@@ -262,9 +289,15 @@ typedef struct TestApi {
   uint64_t (*nav_cache_adj_misses)(void);
   uint64_t (*nav_cache_bytes)(void);
   void (*force_nav_cache_off)(void);
+  /* Phase-4 D5 retained query-statement counters and bypass hook. */
+  uint64_t (*query_stmt_hits)(void);
+  uint64_t (*query_stmt_misses)(void);
+  uint64_t (*query_stmt_evictions)(void);
+  uint64_t (*query_stmt_retained)(void);
+  void (*force_query_readers_off)(void);
 } TestApi;
 
-#define TEST_API_SYMBOL_COUNT 47
+#define TEST_API_SYMBOL_COUNT 52
 
 /* C3 verdict checks are non-fatal: every measurement is reported before the
  * host exits nonzero, so a failing gate still records its machine-checkable
@@ -465,6 +498,18 @@ static TestApi resolve_test_api(const char *extension) {
       module, "vectorlite_test_nav_cache_bytes");
   api.force_nav_cache_off = (void (*)(void))require_symbol(
       module, "vectorlite_test_force_nav_cache_off");
+  /* Phase-4 D5: reused retained slots, cold admissions, evictions, the live
+   * retained gauge, and the one-shot per-query-readers bypass. */
+  api.query_stmt_hits = (uint64_t (*)(void))require_symbol(
+      module, "vectorlite_test_query_stmt_hits");
+  api.query_stmt_misses = (uint64_t (*)(void))require_symbol(
+      module, "vectorlite_test_query_stmt_misses");
+  api.query_stmt_evictions = (uint64_t (*)(void))require_symbol(
+      module, "vectorlite_test_query_stmt_evictions");
+  api.query_stmt_retained = (uint64_t (*)(void))require_symbol(
+      module, "vectorlite_test_query_stmt_retained");
+  api.force_query_readers_off = (void (*)(void))require_symbol(
+      module, "vectorlite_test_force_query_readers_off");
   printf("SYMBOLS resolved %d Debug-only instrumentation exports from %s\n",
          TEST_API_SYMBOL_COUNT, extension);
   return api;
@@ -515,6 +560,11 @@ typedef struct QueryCounters {
   uint64_t nav_adj_misses;
   uint64_t nav_bytes;
   uint64_t executions;
+  /* Phase-4 D5 per-window retained-statement counters (deltas; the retained
+   * gauge itself is read separately because it is a live value). */
+  uint64_t stmt_hits;
+  uint64_t stmt_misses;
+  uint64_t stmt_evictions;
 } QueryCounters;
 
 static QueryCounters read_query_counters(void) {
@@ -556,6 +606,9 @@ static QueryCounters read_query_counters(void) {
   counters.nav_adj_misses = test_api.nav_cache_adj_misses();
   counters.nav_bytes = test_api.nav_cache_bytes();
   counters.executions = 0;
+  counters.stmt_hits = test_api.query_stmt_hits();
+  counters.stmt_misses = test_api.query_stmt_misses();
+  counters.stmt_evictions = test_api.query_stmt_evictions();
   return counters;
 }
 
@@ -602,6 +655,9 @@ static QueryCounters counter_delta(QueryCounters before, QueryCounters after) {
    * snapshot instead of being differenced. */
   delta.nav_bytes = after.nav_bytes;
   delta.executions = after.executions - before.executions;
+  delta.stmt_hits = after.stmt_hits - before.stmt_hits;
+  delta.stmt_misses = after.stmt_misses - before.stmt_misses;
+  delta.stmt_evictions = after.stmt_evictions - before.stmt_evictions;
   return delta;
 }
 
@@ -972,6 +1028,8 @@ typedef struct ErrorMeasurement {
   char message[256];
   Counters before_finalize;
   Counters after_finalize;
+  uint64_t retained_before;
+  uint64_t retained_after;
   uint64_t last_search_l;
   uint64_t reader_executions_delta;
   uint64_t batch_calls_delta;
@@ -995,6 +1053,7 @@ static ErrorMeasurement measure_forced_error(sqlite3 *db, const char *table,
   test_api.reset_counters();
   readers_before = test_api.reader_executions();
   batches_before = test_api.batch_calls();
+  measurement.retained_before = test_api.query_stmt_retained();
   before = read_query_counters();
   REQUIRE(sqlite3_prepare_v2(db, measurement.sql, -1, &statement, NULL) ==
           SQLITE_OK);
@@ -1020,6 +1079,7 @@ static ErrorMeasurement measure_forced_error(sqlite3 *db, const char *table,
   measurement.reader_executions_delta =
       test_api.reader_executions() - readers_before;
   measurement.batch_calls_delta = test_api.batch_calls() - batches_before;
+  measurement.retained_after = test_api.query_stmt_retained();
   measurement.query = counter_delta(before, read_query_counters());
   return measurement;
 }
@@ -1029,6 +1089,10 @@ static ErrorMeasurement measure_forced_error(sqlite3 *db, const char *table,
 typedef struct KnnResult {
   int64_t rowid;
   double distance;
+  /* Populated only by a projected window: the exact committed blob SQLite
+   * returned for COL_VECTOR on this row. */
+  size_t vector_bytes;
+  unsigned char vector[PROJECTED_VECTOR_BYTES];
 } KnnResult;
 
 typedef struct KnnList {
@@ -1048,6 +1112,22 @@ static int knn_lists_identical(const KnnList *expected, const KnnList *actual) {
   return 1;
 }
 
+/* Byte-for-byte parity of the vectors two projected windows returned, in the
+ * same rowid order. This is the Phase-4 lazy-projection parity check. */
+static int projected_vectors_identical(const KnnList *expected,
+                                       const KnnList *actual) {
+  if (expected->count != actual->count) return 0;
+  for (size_t index = 0; index < expected->count; ++index) {
+    const KnnResult *left = &expected->rows[index];
+    const KnnResult *right = &actual->rows[index];
+    if (left->rowid != right->rowid) return 0;
+    if (left->vector_bytes != right->vector_bytes) return 0;
+    if (left->vector_bytes == 0) return 0;
+    if (memcmp(left->vector, right->vector, left->vector_bytes) != 0) return 0;
+  }
+  return 1;
+}
+
 typedef struct KnnMeasurement {
   int k;
   int l;
@@ -1055,8 +1135,12 @@ typedef struct KnnMeasurement {
   int step_code;
   int extended_code;
   int finalize_code;
+  int projected;
   char message[256];
+  Counters statements_before;
   Counters after_finalize;
+  uint64_t retained_before;
+  uint64_t retained_after;
   uint64_t prepare_attempts;
   uint64_t last_search_l;
   uint64_t reader_executions_delta;
@@ -1065,51 +1149,92 @@ typedef struct KnnMeasurement {
   char sql[512];
 } KnnMeasurement;
 
-static void knn_rows_sql(char *out, size_t capacity, const char *table, int k,
-                         int l) {
-  int written = snprintf(
-      out, capacity,
-      "SELECT rowid, distance FROM %s WHERE knn_search(embedding, "
-      "knn_param(?1,%d,'{\"search_list_size\":%d}'))",
-      table, k, l);
+typedef struct MeasureSpec {
+  int k;
+  int l;
+  const float *vector;
+  int dimension;
+  int reset;
+  int projected;
+  const QueryCounters *before;
+  int retained_known;
+  uint64_t retained_before;
+  int statements_known;
+  Counters statements_before;
+} MeasureSpec;
+
+static void knn_columns_sql(char *out, size_t capacity, const char *table,
+                            int k, int l, int projected) {
+  int written;
+  if (projected) {
+    written = snprintf(
+        out, capacity,
+        "SELECT rowid, embedding, distance FROM %s WHERE knn_search(embedding, "
+        "knn_param(?1,%d,'{\"search_list_size\":%d}'))",
+        table, k, l);
+  } else {
+    written = snprintf(
+        out, capacity,
+        "SELECT rowid, distance FROM %s WHERE knn_search(embedding, "
+        "knn_param(?1,%d,'{\"search_list_size\":%d}'))",
+        table, k, l);
+  }
   REQUIRE(written > 0 && (size_t)written < capacity);
 }
 
-/* Resets the statement counters, runs exactly the public result-capturing query,
- * records every returned (rowid, distance) pair even on a failing step, and
- * reads the final counters after the host statement is finalized, so lifecycle
- * balance is measured after the cursor closes. */
-static KnnMeasurement measure_knn_window(sqlite3 *db, const char *table, int k,
-                                         int l, const float *vector,
-                                         int dimension, int reset) {
+/* Resets the statement counters (unless the window spans a preceding DML),
+ * runs exactly the public result-capturing query, records every returned
+ * (rowid, distance[, embedding]) row even on a failing step, and reads the
+ * final counters and the live retained gauge after the host statement is
+ * finalized, so the conservation law is measured after the cursor closes. */
+static KnnMeasurement measure_knn_window(sqlite3 *db, const char *table,
+                                         MeasureSpec spec) {
   KnnMeasurement measurement;
   sqlite3_stmt *statement = NULL;
   uint64_t readers_before;
   QueryCounters before;
   int rc;
   memset(&measurement, 0, sizeof(measurement));
-  REQUIRE(k > 0 && k <= RESULT_SLOTS);
-  measurement.k = k;
-  measurement.l = l;
-  knn_rows_sql(measurement.sql, sizeof(measurement.sql), table, k, l);
-  if (reset) test_api.reset_counters();
+  REQUIRE(spec.k > 0 && spec.k <= RESULT_SLOTS);
+  measurement.k = spec.k;
+  measurement.l = spec.l;
+  measurement.projected = spec.projected;
+  knn_columns_sql(measurement.sql, sizeof(measurement.sql), table, spec.k,
+                  spec.l, spec.projected);
+  if (spec.reset) test_api.reset_counters();
+  measurement.statements_before =
+      spec.statements_known ? spec.statements_before : read_counters();
   readers_before = test_api.reader_executions();
-  before = read_query_counters();
+  before = spec.before != NULL ? *spec.before : read_query_counters();
+  measurement.retained_before = spec.retained_known
+                                    ? spec.retained_before
+                                    : test_api.query_stmt_retained();
   trace_statements = 0;
   trace_counting = 1;
   REQUIRE(sqlite3_trace_v2(db, SQLITE_TRACE_STMT, trace_callback, NULL) ==
           SQLITE_OK);
   REQUIRE(sqlite3_prepare_v2(db, measurement.sql, -1, &statement, NULL) ==
           SQLITE_OK);
-  REQUIRE(sqlite3_bind_blob(statement, 1, vector,
-                            (int)((size_t)dimension * sizeof(float)),
+  REQUIRE(sqlite3_bind_blob(statement, 1, spec.vector,
+                            (int)((size_t)spec.dimension * sizeof(float)),
                             SQLITE_STATIC) == SQLITE_OK);
   while ((rc = sqlite3_step(statement)) == SQLITE_ROW) {
     KnnResult *result;
     REQUIRE(measurement.list.count < RESULT_SLOTS);
     result = &measurement.list.rows[measurement.list.count];
     result->rowid = sqlite3_column_int64(statement, 0);
-    result->distance = sqlite3_column_double(statement, 1);
+    if (spec.projected) {
+      const void *blob = sqlite3_column_blob(statement, 1);
+      int bytes = sqlite3_column_bytes(statement, 1);
+      REQUIRE(bytes == spec.dimension * (int)sizeof(float));
+      REQUIRE(bytes > 0 && (size_t)bytes <= PROJECTED_VECTOR_BYTES);
+      REQUIRE(blob != NULL);
+      memcpy(result->vector, blob, (size_t)bytes);
+      result->vector_bytes = (size_t)bytes;
+      result->distance = sqlite3_column_double(statement, 2);
+    } else {
+      result->distance = sqlite3_column_double(statement, 1);
+    }
     ++measurement.list.count;
   }
   measurement.rows = measurement.list.count;
@@ -1121,6 +1246,7 @@ static KnnMeasurement measure_knn_window(sqlite3 *db, const char *table, int k,
   trace_counting = 0;
   REQUIRE(sqlite3_trace_v2(db, 0, NULL, NULL) == SQLITE_OK);
   measurement.after_finalize = read_counters();
+  measurement.retained_after = test_api.query_stmt_retained();
   measurement.prepare_attempts = test_api.prepare_attempts();
   measurement.last_search_l = test_api.last_search_l();
   measurement.reader_executions_delta =
@@ -1130,13 +1256,34 @@ static KnnMeasurement measure_knn_window(sqlite3 *db, const char *table, int k,
   return measurement;
 }
 
-/* Every ordinary window resets the Debug counters first. The invalidation window
- * spans one DML plus the query it invalidated, so it keeps the counters running
- * and proves the whole write-then-read pair balances its statements. */
+/* Every ordinary window resets the Debug counters first. */
 static KnnMeasurement measure_knn_rows(sqlite3 *db, const char *table, int k,
                                        int l, const float *vector,
                                        int dimension) {
-  return measure_knn_window(db, table, k, l, vector, dimension, 1);
+  MeasureSpec spec;
+  memset(&spec, 0, sizeof(spec));
+  spec.k = k;
+  spec.l = l;
+  spec.vector = vector;
+  spec.dimension = dimension;
+  spec.reset = 1;
+  return measure_knn_window(db, table, spec);
+}
+
+/* A projected window selects COL_VECTOR, so SQLite dispatches x_column and the
+ * lazy projection runs inside the live cursor snapshot. */
+static KnnMeasurement measure_knn_projected(sqlite3 *db, const char *table,
+                                            int k, int l, const float *vector,
+                                            int dimension) {
+  MeasureSpec spec;
+  memset(&spec, 0, sizeof(spec));
+  spec.k = k;
+  spec.l = l;
+  spec.vector = vector;
+  spec.dimension = dimension;
+  spec.reset = 1;
+  spec.projected = 1;
+  return measure_knn_window(db, table, spec);
 }
 
 /* --- C3 identity checks --------------------------------------------------- */
@@ -1175,40 +1322,49 @@ static uint64_t rerank_bound(int quantized_kind, int k, int l) {
   return scaled > (uint64_t)l ? scaled : (uint64_t)l;
 }
 
-/* D10 section 3 owner-visit identities.
+/* D10 section 3 owner-visit identities, Phase 4 (lazy projection).
  *
- * quantization=none keeps Format 5 unchanged:
- *   expansions + 2*scored + decision + 2*k
- * Quantized routes replace the final top-k read loop with the bounded top-R
- * exact rerank and the accepted-row projection:
- *   expansions + 2*scored + decision + rerank_reads + k
+ * A plain "SELECT rowid, distance" never invokes x_column(COL_VECTOR), so no
+ * projection visit is charged at all:
+ *   quantized: expansions + 2*scored + decision + rerank_reads
+ *   none:      expansions + 2*scored + decision + 2*k
+ *
+ * A projected "SELECT rowid, embedding, distance" charges exactly k extra
+ * visits on a quantized route (one lazy ExactPoint per projected row) and zero
+ * extra on quantization=none: x_filter's QSLOT_CURRENT_VERIFY already charged
+ * one visit per winner, so the identity stays 2*k and never becomes 3*k.
  */
 static uint64_t expected_owner_visits(const QueryCounters *q, int k,
-                                      int quantized) {
+                                      int quantized, int projected) {
   uint64_t terms = q->expansions + 2 * q->scored + q->decision;
-  if (quantized) return terms + q->rerank + (uint64_t)k;
-  return terms + 2 * (uint64_t)k;
+  if (quantized) {
+    terms += q->rerank;
+    if (projected) terms += (uint64_t)k;
+  } else {
+    terms += 2 * (uint64_t)k;
+  }
+  return terms;
 }
 
-/* Reports the full Phase-3 evidence of one measured query. Every number is
+/* Reports the full Phase-4 evidence of one measured query. Every number is
  * printed before any verdict so a failing gate still records its measurements. */
 static void report_nav_cache(const char *label, MeasuredRoute route,
                              const KnnMeasurement *m) {
   const QueryCounters *q = &m->query;
   uint64_t terms = q->setup + q->expansions + q->scored + q->decision +
                    q->projection;
-  printf("C3_NAV_CACHE %s route=%s executions=%" PRIu64 " terms=%" PRIu64
-         " setup=%" PRIu64 " expansions=%" PRIu64 " scored=%" PRIu64
-         " decision=%" PRIu64 " projection=%" PRIu64 " rerank_reads=%" PRIu64
-         " node_expand=%" PRIu64 " nav_hits=%" PRIu64 " nav_misses=%" PRIu64
-         " nav_evictions=%" PRIu64 " nav_slab_hits=%" PRIu64
-         " nav_slab_misses=%" PRIu64 " nav_adj_hits=%" PRIu64
-         " nav_adj_misses=%" PRIu64 " nav_bytes=%" PRIu64 " code_bulk=%" PRIu64
-         " code_blob=%" PRIu64 " code_sql=%" PRIu64 " blob_opens=%" PRIu64
-         " blob_closes=%" PRIu64 " memused=%" PRIu64
-         " last_query_visits=%" PRIu64 " prepares=%" PRIu64
-         " finalizes=%" PRIu64 " rows=%zu\n",
-         label, route_name(route), q->executions, terms, q->setup,
+  printf("C3_NAV_CACHE %s route=%s projected=%d executions=%" PRIu64
+         " terms=%" PRIu64 " setup=%" PRIu64 " expansions=%" PRIu64
+         " scored=%" PRIu64 " decision=%" PRIu64 " projection=%" PRIu64
+         " rerank_reads=%" PRIu64 " node_expand=%" PRIu64 " nav_hits=%" PRIu64
+         " nav_misses=%" PRIu64 " nav_evictions=%" PRIu64
+         " nav_slab_hits=%" PRIu64 " nav_slab_misses=%" PRIu64
+         " nav_adj_hits=%" PRIu64 " nav_adj_misses=%" PRIu64
+         " nav_bytes=%" PRIu64 " code_bulk=%" PRIu64 " code_blob=%" PRIu64
+         " code_sql=%" PRIu64 " blob_opens=%" PRIu64 " blob_closes=%" PRIu64
+         " memused=%" PRIu64 " last_query_visits=%" PRIu64
+         " prepares=%" PRIu64 " finalizes=%" PRIu64 " rows=%zu\n",
+         label, route_name(route), m->projected, q->executions, terms, q->setup,
          q->expansions, q->scored, q->decision, q->projection, q->rerank,
          q->node_expand, q->nav_hits, q->nav_misses, q->nav_evictions,
          q->nav_slab_hits, q->nav_slab_misses, q->nav_adj_hits,
@@ -1218,9 +1374,33 @@ static void report_nav_cache(const char *label, MeasuredRoute route,
          m->after_finalize.finalizes, m->rows);
 }
 
-/* Phase-3 C3.2: cold query #1 on a freshly published or freshly invalidated
- * table misses the entry, populates slabs and adjacency lazily and executes
- * exactly the two cache-key pragma statements beyond Format 6's shape. */
+/* C3/D6.1 exact statement conservation law for one measured window:
+ *   prepares + retained_before == finalizes + retained_after
+ * plus the independent BLOB-handle balance. retained_before is captured from
+ * the live gauge before the window and retained_after after the host cursor
+ * closes, so every retained statement the window admitted or finalized is
+ * accounted for exactly once. */
+static void check_statement_balance(const char *label, MeasuredRoute route,
+                                    const KnnMeasurement *m) {
+  uint64_t prepares = m->after_finalize.prepares - m->statements_before.prepares;
+  uint64_t finalizes =
+      m->after_finalize.finalizes - m->statements_before.finalizes;
+  printf("C3_STMT_BALANCE %s route=%s prepares=%" PRIu64 " finalizes=%" PRIu64
+         " retained_before=%" PRIu64 " retained_after=%" PRIu64
+         " stmt_hits=%" PRIu64 " stmt_misses=%" PRIu64
+         " stmt_evictions=%" PRIu64 " conserved=%d blob_balanced=%d\n",
+         label, route_name(route), prepares, finalizes, m->retained_before,
+         m->retained_after, m->query.stmt_hits, m->query.stmt_misses,
+         m->query.stmt_evictions,
+         prepares + m->retained_before == finalizes + m->retained_after,
+         m->query.blob_opens == m->query.blob_closes);
+  CHECK(prepares + m->retained_before == finalizes + m->retained_after);
+  CHECK(m->query.blob_opens == m->query.blob_closes);
+}
+
+/* Phase-4 C3.2: cold query #1 on a freshly published or freshly invalidated
+ * table misses the navigation entry, populates slabs and adjacency lazily and
+ * admits its setup/reader statements into the retained pool. */
 static void check_nav_cold(const KnnMeasurement *m, int quantized) {
   const QueryCounters *q = &m->query;
   CHECK(q->nav_misses == 1);
@@ -1228,7 +1408,8 @@ static void check_nav_cold(const KnnMeasurement *m, int quantized) {
   CHECK(q->nav_adj_misses > 0);
   CHECK(q->nav_bytes > 0);
   CHECK(q->setup == 9);
-  CHECK(m->after_finalize.prepares == m->after_finalize.finalizes);
+  /* A cold window always admits at least one retained statement. */
+  CHECK(q->stmt_misses > 0);
   CHECK(q->blob_opens == q->blob_closes);
   if (quantized) {
     /* One lazy operation-local miss reader at most. */
@@ -1239,9 +1420,10 @@ static void check_nav_cold(const KnnMeasurement *m, int quantized) {
   }
 }
 
-/* Phase-3 C3.3: warm query #2 repeating the same (k, L) query. Every slab and
- * adjacency entry the traversal touches is resident, so the operation executes
- * no NodeExpand, reads no code slab and opens no BLOB handle. */
+/* Phase-4 C3.3 / D6.1: warm query #2 repeating the same (k, L) query. Every
+ * slab and adjacency entry the traversal touches is resident, and every
+ * statement the previous window admitted is still retained, so the operation
+ * prepares and finalizes nothing, samples no MEMUSED and only reuses slots. */
 static void check_nav_warm(const KnnMeasurement *m, int quantized) {
   const QueryCounters *q = &m->query;
   CHECK(q->nav_hits == 1);
@@ -1256,7 +1438,14 @@ static void check_nav_warm(const KnnMeasurement *m, int quantized) {
   CHECK(q->code_sql == 0);
   CHECK(q->blob_opens == 0);
   CHECK(q->blob_closes == 0);
-  CHECK(m->after_finalize.prepares == m->after_finalize.finalizes);
+  /* Zero new SQL, zero admission and zero reprepare-gated MEMUSED sample. */
+  CHECK(m->after_finalize.prepares == 0);
+  CHECK(m->after_finalize.finalizes == 0);
+  CHECK(m->retained_before > 0);
+  CHECK(m->retained_after == m->retained_before);
+  CHECK(q->memused == 0);
+  CHECK(q->stmt_hits > 0);
+  CHECK(q->stmt_misses == 0);
   if (quantized) {
     CHECK(q->nav_slab_hits > 0);
     CHECK(q->nav_slab_misses == 0);
@@ -1266,10 +1455,13 @@ static void check_nav_warm(const KnnMeasurement *m, int quantized) {
   }
 }
 
-/* Phase-3 C3.6: the Debug force_nav_cache_off() hook takes the live entry,
+/* Phase-4 C3.6: the Debug force_nav_cache_off() hook takes the live entry,
  * drops it and runs Format 6's operation-local path, so the cache gauge starts
- * empty and no navigation-cache read is recorded. The caller must run this
- * window right after a warm query so a live entry exists to evict. */
+ * empty and no navigation-cache read is recorded. The window also arms
+ * force_query_readers_off(), so it exercises exactly the per-query
+ * prepare/finalize path: every retained slot is evicted first and nothing is
+ * re-admitted. The caller must run this window right after a warm query so a
+ * live entry exists to evict. */
 static void check_nav_uncached(const KnnMeasurement *m) {
   const QueryCounters *q = &m->query;
   CHECK(q->nav_hits == 0);
@@ -1281,10 +1473,16 @@ static void check_nav_uncached(const KnnMeasurement *m) {
   CHECK(q->nav_adj_hits == 0);
   CHECK(q->nav_adj_misses == 0);
   CHECK(q->setup == 9);
-  CHECK(m->after_finalize.prepares == m->after_finalize.finalizes);
+  CHECK(m->retained_before > 0);
+  /* The bypass evicts exactly this table's retained slots, so the global gauge
+   * falls and nothing is re-admitted; the conservation law accounts for every
+   * evicted statement as a finalize. */
+  CHECK(m->retained_after <= m->retained_before);
+  CHECK(q->stmt_evictions >= 1);
+  CHECK(q->stmt_misses == 0);
 }
 
-/* Asserts the Phase-3 route evidence and the D10 owner-visit identity on one
+/* Asserts the Phase-4 route evidence and the D10 owner-visit identity on one
  * measured quantized success query. The host trace supplies total statement
  * executions; every other term is an exported Debug-only counter. */
 static void check_c3_quantized_identity(const char *label,
@@ -1294,16 +1492,18 @@ static void check_c3_quantized_identity(const char *label,
   const QueryCounters *q = &m->query;
   uint64_t terms = q->setup + q->expansions + q->scored + q->decision +
                    q->projection;
-  uint64_t owner_visits = expected_owner_visits(q, m->k, 1);
+  uint64_t owner_visits = expected_owner_visits(q, m->k, 1, m->projected);
   uint64_t bound = rerank_bound(quantized_kind, m->k, m->l);
   report_nav_cache(label, route, m);
+  check_statement_balance(label, route, m);
   CHECK(m->step_code == SQLITE_DONE);
   CHECK(m->rows == (size_t)m->k);
   CHECK(q->identity_3table == 0);
   CHECK(q->fallback_3table == 0);
   CHECK(q->scored > 0);
   CHECK(q->decision == (uint64_t)m->l);
-  CHECK(q->projection == (uint64_t)m->k);
+  /* Lazy projection: zero COL_VECTOR reads unless the window selects it. */
+  CHECK(q->projection == (m->projected ? (uint64_t)m->k : 0));
   CHECK(q->carry_admissions == 1);
   CHECK(q->carry_bytes > 0);
   /* Slot 1 is the three-table RerankPoint form on every quantized table. */
@@ -1314,10 +1514,18 @@ static void check_c3_quantized_identity(const char *label,
   CHECK(q->carry_hits == 0);
   CHECK(q->rerank <= bound);
   CHECK(q->rerank > 0);
-  CHECK(q->memused >= (uint64_t)MEMUSED_MIN_PER_QUERY);
-  CHECK(q->memused <= (uint64_t)MEMUSED_MAX_PER_QUERY);
+  /* Warm query #2 samples no MEMUSED at all; any other window stays bounded
+   * and must sample once when it starts from an empty retained pool. */
+  if (route == ROUTE_WARM) {
+    CHECK(q->memused == 0);
+  } else {
+    CHECK(q->memused <= (uint64_t)MEMUSED_MAX_PER_QUERY);
+    if (m->retained_before == 0) {
+      CHECK(q->memused >= (uint64_t)MEMUSED_MIN_PER_QUERY);
+    }
+  }
   /* The D10 owner-visit identity is route-independent and must hold bit for
-   * bit on the cold, warm and uncached windows alike. */
+   * bit on the cold, warm, uncached and projected windows alike. */
   CHECK(q->last_query_visits == owner_visits);
   CHECK(m->last_search_l == (uint64_t)m->l);
   if (route == ROUTE_WARM) {
@@ -1364,15 +1572,18 @@ static void check_c3_quantized_identity(const char *label,
   }
 }
 
-/* Asserts the Phase-3 route evidence and the C3 identity for the
+/* Asserts the Phase-4 route evidence and the C3 identity for the
  * quantization=none exact-FP32 route.
  *
- * quantization=none never reads a code slab, so the only statement-count
- * difference between the windows is the two cache-key pragma statements the
- * host trace counts in executions (D2.2 keeps them out of setup):
- *   cold      setup == 9, executions == terms + 2
- *   warm      setup == 8, executions + nav_cache_adj_hits == terms + 2
- *   uncached  setup == 9, executions == terms
+ * quantization=none never reads a code slab. x_filter also runs the vector-less
+ * QSLOT_CURRENT_VERIFY for the k winners (one charged visit each) and sets
+ * current_verified_in_filter, so a projected window does not double-charge.
+ * The host trace therefore counts:
+ *   cold      setup == 9, executions == terms + 2 + k
+ *   warm      setup == 8, executions + nav_cache_adj_hits == terms + 2 + k
+ *   uncached  setup == 9, executions == terms + k
+ * where the extra k is exactly the k QSLOT_CURRENT_VERIFY executions, and the
+ * two cold/warm pragmas are the cache-key data_version/schema_version reads.
  */
 static void check_c3_exact_identity(const char *label,
                                     const KnnMeasurement *m,
@@ -1380,14 +1591,15 @@ static void check_c3_exact_identity(const char *label,
   const QueryCounters *q = &m->query;
   uint64_t terms = q->setup + q->expansions + q->scored + q->decision +
                    q->projection;
-  uint64_t owner_visits = expected_owner_visits(q, m->k, 0);
+  uint64_t owner_visits = expected_owner_visits(q, m->k, 0, m->projected);
   report_nav_cache(label, route, m);
+  check_statement_balance(label, route, m);
   CHECK(m->step_code == SQLITE_DONE);
   CHECK(m->rows == (size_t)m->k);
   CHECK(q->identity_3table == 0);
   CHECK(q->fallback_3table == 0);
   CHECK(q->decision == (uint64_t)m->l);
-  CHECK(q->projection == (uint64_t)m->k);
+  CHECK(q->projection == (m->projected ? (uint64_t)m->k : 0));
   CHECK(q->carry_admissions == 1);
   CHECK(q->carry_hits == (uint64_t)m->k);
   /* quantization=none prepares the two-table NodeScore form: no current join. */
@@ -1399,19 +1611,42 @@ static void check_c3_exact_identity(const char *label,
   CHECK(q->code_bulk == 0);
   CHECK(q->code_blob == 0);
   CHECK(q->code_sql == 0);
-  CHECK(q->memused >= (uint64_t)MEMUSED_MIN_PER_QUERY);
-  CHECK(q->memused <= (uint64_t)MEMUSED_MAX_PER_QUERY);
+  if (route == ROUTE_WARM) {
+    CHECK(q->memused == 0);
+  } else {
+    CHECK(q->memused <= (uint64_t)MEMUSED_MAX_PER_QUERY);
+    if (m->retained_before == 0) {
+      CHECK(q->memused >= (uint64_t)MEMUSED_MIN_PER_QUERY);
+    }
+  }
+  /* Lazy projection must not double-charge visits: the identity is 2*k on both
+   * SELECT rowid, distance and SELECT rowid, embedding, distance. */
   CHECK(q->last_query_visits == owner_visits);
   CHECK(m->last_search_l == (uint64_t)m->l);
   if (route == ROUTE_WARM) {
     check_nav_warm(m, 0);
-    CHECK(q->executions + q->nav_adj_hits == terms + 2);
+    /* Every projected row also runs one fast-path PRAGMA schema_version
+     * execution, so the exact statement-count identity is pinned on the plain
+     * SELECT rowid, distance window (D6.1) and only bounded when projected. */
+    if (m->projected) {
+      CHECK(q->executions + q->nav_adj_hits >= terms + 2);
+    } else {
+      CHECK(q->executions + q->nav_adj_hits == terms + 2 + (uint64_t)m->k);
+    }
   } else if (route == ROUTE_COLD) {
     check_nav_cold(m, 0);
-    CHECK(q->executions == terms + 2);
+    if (m->projected) {
+      CHECK(q->executions >= terms + 2);
+    } else {
+      CHECK(q->executions == terms + 2 + (uint64_t)m->k);
+    }
   } else {
     check_nav_uncached(m);
-    CHECK(q->executions == terms);
+    if (m->projected) {
+      CHECK(q->executions >= terms);
+    } else {
+      CHECK(q->executions == terms + (uint64_t)m->k);
+    }
   }
 }
 
@@ -1448,6 +1683,12 @@ typedef struct StreamProbe {
   uint64_t rerank;
   uint64_t opens;
   uint64_t closes;
+  /* Phase-4 statement conservation for the same measured query window. */
+  Counters statements_before;
+  Counters statements_after;
+  uint64_t retained_before;
+  uint64_t retained_after;
+  uint64_t stmt_evictions;
   /* Phase-3 navigation-cache evidence for the same measured query. */
   uint64_t nav_hits;
   uint64_t nav_misses;
@@ -1456,9 +1697,16 @@ typedef struct StreamProbe {
   KnnList list;
 } StreamProbe;
 
+static int stream_probe_balanced(const StreamProbe *probe) {
+  return probe->statements_after.prepares + probe->retained_before ==
+         probe->statements_after.finalizes + probe->retained_after;
+}
+
 /* bypass_nav_cache arms the Debug force_nav_cache_off() hook so the probe keeps
  * observing Format 6's exact InMemory -> BlobStreaming -> SqlStreaming ladder;
- * the 0 arm exercises the default cached-lazy reader on the same fixture. */
+ * it also arms force_query_readers_off() so the same window proves Format 6's
+ * per-query prepare/finalize behaviour, while the 0 arm exercises the default
+ * cached-lazy retained reader on the same fixture. */
 static StreamProbe probe_stream_budget(sqlite3 *db, uint64_t cache_bytes,
                                        int force_blob_open_fail,
                                        int bypass_nav_cache) {
@@ -1479,8 +1727,13 @@ static StreamProbe probe_stream_budget(sqlite3 *db, uint64_t cache_bytes,
   create_and_publish(db, STREAM_TABLE, options, STREAM_ROWS, STREAM_DIMENSION,
                      NULL);
   if (force_blob_open_fail) test_api.force_blob_open_fail();
-  if (bypass_nav_cache) test_api.force_nav_cache_off();
+  if (bypass_nav_cache) {
+    test_api.force_nav_cache_off();
+    test_api.force_query_readers_off();
+  }
   before = read_query_counters();
+  probe.statements_before = read_counters();
+  probe.retained_before = test_api.query_stmt_retained();
   opens_before = test_api.blob_opens();
   closes_before = test_api.blob_closes();
   written = snprintf(sql, sizeof(sql),
@@ -1508,6 +1761,9 @@ static StreamProbe probe_stream_budget(sqlite3 *db, uint64_t cache_bytes,
   if (sqlite3_finalize(statement) != SQLITE_OK) return probe;
   if (rc != SQLITE_DONE) return probe;
   after = read_query_counters();
+  probe.statements_after = read_counters();
+  probe.retained_after = test_api.query_stmt_retained();
+  probe.stmt_evictions = after.stmt_evictions - before.stmt_evictions;
   probe.bulk = after.code_bulk - before.code_bulk;
   probe.blob = after.code_blob - before.code_blob;
   probe.sql = after.code_sql - before.code_sql;
@@ -1556,6 +1812,14 @@ int main(int argc, char **argv) {
   KnnMeasurement sq4_uncached_l10;
   KnnMeasurement sq4_cold_l100;
   KnnMeasurement sq4_warm_l100;
+  KnnMeasurement ok_proj_cold;
+  KnnMeasurement ok_proj_warm;
+  KnnMeasurement ok_proj_uncached;
+  KnnMeasurement none_proj_cold;
+  KnnMeasurement none_proj_warm;
+  KnnMeasurement none_proj_uncached;
+  KnnMeasurement construction_exact;
+  KnnMeasurement construction_clean;
   KnnMeasurement invalidated_warm;
   KnnMeasurement invalidated;
   ErrorMeasurement forced;
@@ -1570,7 +1834,12 @@ int main(int argc, char **argv) {
   Candidate success_candidate;
   Candidate none_candidate;
   Candidate sq4_candidate;
-  uint64_t prepare_delta;
+  QueryCounters invalidation_before;
+  Counters invalidation_statements;
+  uint64_t invalidation_retained;
+  uint64_t lifecycle_prepares;
+  uint64_t lifecycle_finalizes;
+  uint64_t lifecycle_retained;
   FILE *reserved;
 
   REQUIRE(argc == 3);
@@ -1666,15 +1935,18 @@ int main(int argc, char **argv) {
           (uint64_t)(FALLBACK_ROWS - 10));
   REQUIRE(sqlite3_get_autocommit(db) != 0);
 
-  /* --- Phase-3 C3, counts_ok (SQ8): cold query #1 on the freshly published
+  /* --- Phase-4 C3, counts_ok (SQ8): cold query #1 on the freshly published
    * table, warm query #2 repeating the exact same (k, L) on the same connection,
-   * the force_nav_cache_off() window that keeps Format 6's InMemory bulk load
-   * covered, and a second cold/warm pair at L=100. The uncached window drops the
-   * live entry, so the following L=100 query starts cold again. --- */
+   * the force_nav_cache_off() + force_query_readers_off() window that keeps
+   * Format 6's InMemory bulk load and per-query prepare/finalize path covered,
+   * and a second cold/warm pair at L=100. The uncached window drops the live
+   * entry and every retained statement, so the following L=100 query starts
+   * fully cold. --- */
   ok_cold_l10 = measure_knn_rows(db, SUCCESS_TABLE, SUCCESS_K, SUCCESS_LOW_L,
                                  query_vector, DIMENSION);
   ok_warm_l10 = measure_knn_rows(db, SUCCESS_TABLE, SUCCESS_K, SUCCESS_LOW_L,
                                  query_vector, DIMENSION);
+  test_api.force_query_readers_off();
   test_api.force_nav_cache_off();
   ok_uncached_l10 = measure_knn_rows(db, SUCCESS_TABLE, SUCCESS_K,
                                      SUCCESS_LOW_L, query_vector, DIMENSION);
@@ -1707,21 +1979,17 @@ int main(int argc, char **argv) {
   CHECK(ok_uncached_l10.rows == (size_t)SUCCESS_K);
   CHECK(ok_cold_l100.rows == (size_t)SUCCESS_K);
   CHECK(ok_warm_l100.rows == (size_t)SUCCESS_K);
-  /* The cold window prepares the two cache-key pragmas, so it is the widest
-   * prepare set this shape ever needs; every window must stay inside both the
-   * absolute limit and the cold-to-warm delta limit. */
+  /* The coldest retained window prepares the setup + route readers + Tier-B
+   * statements; the forced-uncached window evicts everything first, so both
+   * stay inside the absolute limit while the warm retained hit prepares zero. */
   CHECK(ok_cold_l10.after_finalize.prepares <= PREPARE_LIMIT);
   CHECK(ok_cold_l100.after_finalize.prepares <= PREPARE_LIMIT);
-  CHECK(ok_warm_l10.after_finalize.prepares <= PREPARE_LIMIT);
-  CHECK(ok_warm_l100.after_finalize.prepares <= PREPARE_LIMIT);
-  CHECK(ok_uncached_l10.after_finalize.prepares <= PREPARE_LIMIT);
-  prepare_delta = ok_cold_l10.after_finalize.prepares >
-                          ok_warm_l10.after_finalize.prepares
-                      ? ok_cold_l10.after_finalize.prepares -
-                            ok_warm_l10.after_finalize.prepares
-                      : ok_warm_l10.after_finalize.prepares -
-                            ok_cold_l10.after_finalize.prepares;
-  CHECK(prepare_delta <= PREPARE_DELTA_LIMIT);
+  CHECK(ok_warm_l10.after_finalize.prepares == 0);
+  CHECK(ok_warm_l100.after_finalize.prepares == 0);
+  /* The forced-uncached window runs the per-use Format-6 path, so it prepares
+   * once per executed reader rather than once per retained slot. */
+  CHECK(ok_uncached_l10.after_finalize.prepares > 0);
+  CHECK(ok_uncached_l10.query.stmt_evictions == 1);
   CHECK(ok_cold_l10.last_search_l == (uint64_t)SUCCESS_LOW_L);
   CHECK(ok_cold_l100.last_search_l == (uint64_t)SUCCESS_HIGH_L);
   CHECK(ok_cold_l10.reader_executions_delta > 0);
@@ -1746,6 +2014,55 @@ int main(int argc, char **argv) {
   CHECK(knn_lists_identical(&ok_cold_l10.list, &ok_uncached_l10.list));
   CHECK(knn_lists_identical(&ok_cold_l100.list, &ok_warm_l100.list));
 
+  /* --- Phase-4 C3.3, counts_ok projected query: SELECT rowid, embedding,
+   * distance forces the lazy x_column(COL_VECTOR) ExactPoint path. The uncached
+   * window (both Debug hooks) is the byte-for-byte Format-6 reference; the cold
+   * re-run repopulates the retained pool and the warm repeat must run ExactPoint
+   * from the retained QueryStatements with zero prepares and zero MEMUSED. --- */
+  test_api.force_query_readers_off();
+  test_api.force_nav_cache_off();
+  ok_proj_uncached =
+      measure_knn_projected(db, SUCCESS_TABLE, SUCCESS_K, SUCCESS_LOW_L,
+                            query_vector, DIMENSION);
+  ok_proj_cold = measure_knn_projected(db, SUCCESS_TABLE, SUCCESS_K,
+                                       SUCCESS_LOW_L, query_vector, DIMENSION);
+  ok_proj_warm = measure_knn_projected(db, SUCCESS_TABLE, SUCCESS_K,
+                                       SUCCESS_LOW_L, query_vector, DIMENSION);
+  printf("SQL_PROJECTED %s\n", ok_proj_cold.sql);
+  printf("MEASURED_PROJECTED_L10 cold_prepares=%" PRIu64
+         " warm_prepares=%" PRIu64 " warm_finalizes=%" PRIu64
+         " warm_memused=%" PRIu64 " warm_retained=%" PRIu64
+         " cold_projection=%" PRIu64 " warm_projection=%" PRIu64 "\n",
+         ok_proj_cold.after_finalize.prepares,
+         ok_proj_warm.after_finalize.prepares,
+         ok_proj_warm.after_finalize.finalizes, ok_proj_warm.query.memused,
+         ok_proj_warm.retained_after, ok_proj_cold.query.projection,
+         ok_proj_warm.query.projection);
+  CHECK(ok_proj_uncached.step_code == SQLITE_DONE);
+  CHECK(ok_proj_cold.step_code == SQLITE_DONE);
+  CHECK(ok_proj_warm.step_code == SQLITE_DONE);
+  CHECK(ok_proj_uncached.rows == (size_t)SUCCESS_K);
+  CHECK(ok_proj_cold.rows == (size_t)SUCCESS_K);
+  CHECK(ok_proj_warm.rows == (size_t)SUCCESS_K);
+  /* The projected rows are the same rowids and 0-ULP distances as the plain
+   * window, and every projected vector is byte-identical to the uncached
+   * Format-6 run. */
+  CHECK(knn_lists_identical(&ok_cold_l10.list, &ok_proj_cold.list));
+  CHECK(knn_lists_identical(&ok_cold_l10.list, &ok_proj_warm.list));
+  CHECK(projected_vectors_identical(&ok_proj_uncached.list,
+                                    &ok_proj_cold.list));
+  CHECK(projected_vectors_identical(&ok_proj_uncached.list,
+                                    &ok_proj_warm.list));
+  check_c3_quantized_identity("ok-proj-uncached-L10", &ok_proj_uncached, 1,
+                              ROUTE_UNCACHED);
+  check_c3_quantized_identity("ok-proj-cold-L10", &ok_proj_cold, 1, ROUTE_COLD);
+  check_c3_quantized_identity("ok-proj-warm-L10", &ok_proj_warm, 1, ROUTE_WARM);
+  CHECK(ok_proj_warm.after_finalize.prepares == 0);
+  CHECK(ok_proj_warm.after_finalize.finalizes == 0);
+  CHECK(ok_proj_warm.retained_after == ok_proj_warm.retained_before);
+  CHECK(ok_proj_warm.query.memused == 0);
+  CHECK(ok_proj_warm.query.projection == (uint64_t)SUCCESS_K);
+
   /* --- Phase-3 C3, counts_none: the same cold/warm/uncached windows on the
    * exact-FP32 route. The table stores no code artifact, so the only statement
    * difference is the two cache-key pragmas counted in executions. --- */
@@ -1753,6 +2070,7 @@ int main(int argc, char **argv) {
                                    query_vector, DIMENSION);
   none_warm_l10 = measure_knn_rows(db, NONE_TABLE, SUCCESS_K, SUCCESS_LOW_L,
                                    query_vector, DIMENSION);
+  test_api.force_query_readers_off();
   test_api.force_nav_cache_off();
   none_uncached_l10 = measure_knn_rows(db, NONE_TABLE, SUCCESS_K, SUCCESS_LOW_L,
                                        query_vector, DIMENSION);
@@ -1766,13 +2084,57 @@ int main(int argc, char **argv) {
                           ROUTE_UNCACHED);
   check_c3_exact_identity("none-cold-L100", &none_cold_l100, ROUTE_COLD);
   check_c3_exact_identity("none-warm-L100", &none_warm_l100, ROUTE_WARM);
-  CHECK(none_cold_l10.after_finalize.prepares ==
-        none_cold_l10.after_finalize.finalizes);
-  CHECK(none_cold_l100.after_finalize.prepares ==
-        none_cold_l100.after_finalize.finalizes);
   CHECK(knn_lists_identical(&none_cold_l10.list, &none_warm_l10.list));
   CHECK(knn_lists_identical(&none_cold_l10.list, &none_uncached_l10.list));
   CHECK(knn_lists_identical(&none_cold_l100.list, &none_warm_l100.list));
+
+  /* --- Phase-4 C3.3, counts_none projected query: x_filter already verified
+   * the k winners through QSLOT_CURRENT_VERIFY (one charged visit each), so
+   * x_column must add zero visits and the identity stays 2*k. The vectors are
+   * byte-identical to the uncached reference and the warm repeat prepares
+   * nothing. --- */
+  test_api.force_query_readers_off();
+  test_api.force_nav_cache_off();
+  none_proj_uncached =
+      measure_knn_projected(db, NONE_TABLE, SUCCESS_K, SUCCESS_LOW_L,
+                            query_vector, DIMENSION);
+  none_proj_cold = measure_knn_projected(db, NONE_TABLE, SUCCESS_K,
+                                         SUCCESS_LOW_L, query_vector, DIMENSION);
+  none_proj_warm = measure_knn_projected(db, NONE_TABLE, SUCCESS_K,
+                                         SUCCESS_LOW_L, query_vector, DIMENSION);
+  printf("SQL_PROJECTED_NONE %s\n", none_proj_cold.sql);
+  printf("MEASURED_PROJECTED_NONE cold_prepares=%" PRIu64
+         " warm_prepares=%" PRIu64 " warm_finalizes=%" PRIu64
+         " warm_memused=%" PRIu64 " cold_projection=%" PRIu64
+         " warm_projection=%" PRIu64 " cold_visits=%" PRIu64
+         " warm_visits=%" PRIu64 "\n",
+         none_proj_cold.after_finalize.prepares,
+         none_proj_warm.after_finalize.prepares,
+         none_proj_warm.after_finalize.finalizes, none_proj_warm.query.memused,
+         none_proj_cold.query.projection, none_proj_warm.query.projection,
+         none_proj_cold.query.last_query_visits,
+         none_proj_warm.query.last_query_visits);
+  CHECK(none_proj_uncached.step_code == SQLITE_DONE);
+  CHECK(none_proj_cold.step_code == SQLITE_DONE);
+  CHECK(none_proj_warm.step_code == SQLITE_DONE);
+  CHECK(none_proj_uncached.rows == (size_t)SUCCESS_K);
+  CHECK(none_proj_cold.rows == (size_t)SUCCESS_K);
+  CHECK(none_proj_warm.rows == (size_t)SUCCESS_K);
+  CHECK(knn_lists_identical(&none_cold_l10.list, &none_proj_cold.list));
+  CHECK(knn_lists_identical(&none_cold_l10.list, &none_proj_warm.list));
+  CHECK(projected_vectors_identical(&none_proj_uncached.list,
+                                    &none_proj_cold.list));
+  CHECK(projected_vectors_identical(&none_proj_uncached.list,
+                                    &none_proj_warm.list));
+  check_c3_exact_identity("none-proj-uncached-L10", &none_proj_uncached,
+                          ROUTE_UNCACHED);
+  check_c3_exact_identity("none-proj-cold-L10", &none_proj_cold, ROUTE_COLD);
+  check_c3_exact_identity("none-proj-warm-L10", &none_proj_warm, ROUTE_WARM);
+  CHECK(none_proj_cold.query.projection == (uint64_t)SUCCESS_K);
+  CHECK(none_proj_warm.query.projection == (uint64_t)SUCCESS_K);
+  CHECK(none_proj_warm.after_finalize.prepares == 0);
+  CHECK(none_proj_warm.after_finalize.finalizes == 0);
+  CHECK(none_proj_warm.query.memused == 0);
 
   /* --- SQ4 + MemoizedBlob: 1,050 x 3,000D resolves to the SQ4 plan with
    * 1,575,000 total code bytes, which is above the 1,500,000 bulk threshold, so
@@ -1795,6 +2157,7 @@ int main(int argc, char **argv) {
                                   sq4_query_vector, SQ4_DIMENSION);
   sq4_warm_l10 = measure_knn_rows(db, SQ4_TABLE, SUCCESS_K, SUCCESS_LOW_L,
                                   sq4_query_vector, SQ4_DIMENSION);
+  test_api.force_query_readers_off();
   test_api.force_nav_cache_off();
   sq4_uncached_l10 = measure_knn_rows(db, SQ4_TABLE, SUCCESS_K, SUCCESS_LOW_L,
                                       sq4_query_vector, SQ4_DIMENSION);
@@ -1878,14 +2241,16 @@ int main(int argc, char **argv) {
   CHECK(reference.step_code == SQLITE_DONE);
   CHECK(reference.rows == (size_t)FALLBACK_K);
   CHECK(knn_lists_identical(&reference.list, &fallback.list));
-  CHECK(fallback.after_finalize.prepares == fallback.after_finalize.finalizes);
+  check_statement_balance("fallback", ROUTE_COLD, &fallback);
+  check_statement_balance("fallback-reference", ROUTE_COLD, &reference);
   CHECK(fallback.query.identity_3table > 0);
   CHECK(fallback.query.fallback_3table > 0);
   CHECK(fallback.query.retired_fallbacks == 1);
   CHECK(fallback.query.retired_admissions == 0);
   CHECK(fallback.query.retired_size == 10);
   CHECK(fallback.query.decision == (uint64_t)FALLBACK_L);
-  CHECK(fallback.query.projection == (uint64_t)FALLBACK_K);
+  /* Lazy projection: the plain window reads no COL_VECTOR at all. */
+  CHECK(fallback.query.projection == 0);
   CHECK(fallback.query.blob_opens == fallback.query.blob_closes);
   /* The fallback keeps HEAD's three-table reader, so its visit accounting is its
    * own; the shared contract is the identical answer above plus balanced
@@ -1896,18 +2261,21 @@ int main(int argc, char **argv) {
   CHECK(reference.query.fallback_3table == 0);
   CHECK(reference.query.retired_admissions == 1);
   CHECK(reference.query.retired_fallbacks == 0);
-  CHECK(reference.after_finalize.prepares ==
-        reference.after_finalize.finalizes);
+  /* The fallback route retains nothing; its own answer is identical and its
+   * window balances exactly through the conservation law above. */
+  CHECK(reference.query.projection == 0);
 
   forced = measure_forced_error(db, FORCED_ERROR_TABLE, FORCED_ERROR_K,
                                 FORCED_ERROR_L, query_vector, DIMENSION);
   printf("SQL_FORCED_ERROR %s\n", forced.sql);
   printf("ERROR_POINT step_code=%d extended_code=%d primary_code=%d "
          "finalize_code=%d rows=%zu message=\"%s\" memused=%" PRIu64
-         " blob_opens=%" PRIu64 " blob_closes=%" PRIu64 "\n",
+         " blob_opens=%" PRIu64 " blob_closes=%" PRIu64
+         " retained_before=%" PRIu64 " retained_after=%" PRIu64 "\n",
          forced.step_code, forced.extended_code, forced.primary_code,
          forced.finalize_code, forced.rows, forced.message,
-         forced.query.memused, forced.query.blob_opens, forced.query.blob_closes);
+         forced.query.memused, forced.query.blob_opens, forced.query.blob_closes,
+         forced.retained_before, forced.retained_after);
   CHECK(forced.rows == 0);
   CHECK(forced.step_code != SQLITE_DONE);
   CHECK((forced.step_code & 0xff) == SQLITE_TOOBIG);
@@ -1915,7 +2283,11 @@ int main(int argc, char **argv) {
   CHECK(forced.primary_code == SQLITE_TOOBIG);
   CHECK(forced.reader_executions_delta > 0);
   CHECK(forced.before_finalize.prepares >= forced.before_finalize.finalizes);
-  CHECK(forced.after_finalize.prepares == forced.after_finalize.finalizes);
+  /* An error path evicts the retained pool instead of returning a half-used
+   * statement, so the window still conserves every prepare and finalize. */
+  CHECK(forced.after_finalize.prepares + forced.retained_before ==
+        forced.after_finalize.finalizes + forced.retained_after);
+  CHECK(forced.retained_after <= forced.retained_before);
   CHECK(forced.query.blob_opens == forced.query.blob_closes);
   CHECK(forced.query.memused <= (uint64_t)MEMUSED_MAX_PER_QUERY);
   printf("MEASURED_FORCED_ERROR prepares=%" PRIu64 " finalizes=%" PRIu64
@@ -1964,39 +2336,80 @@ int main(int argc, char **argv) {
   CHECK(normal_result.rows == (size_t)SUCCESS_K);
   CHECK(normal_result.query.rerank <=
         rerank_bound(1, SUCCESS_K, SUCCESS_LOW_L));
+  check_statement_balance("forced-demote-baseline", ROUTE_UNCACHED,
+                          &normal_result);
+  CHECK(normal_result.retained_after > 0);
   CHECK(demoted.step_code == SQLITE_DONE);
   CHECK(demoted.rows == (size_t)SUCCESS_K);
   CHECK(knn_lists_identical(&normal_result.list, &demoted.list));
-  CHECK(demoted.after_finalize.prepares == demoted.after_finalize.finalizes);
+  check_statement_balance("forced-demote", ROUTE_UNCACHED, &demoted);
+  /* Demotion finalizes the retained reader set instead of returning it, so the
+   * gauge can only fall, and the run prepares far more than the retained set. */
+  CHECK(demoted.retained_after <= demoted.retained_before);
   CHECK(demoted.after_finalize.prepares >
-        ok_uncached_l10.after_finalize.prepares +
+        normal_result.after_finalize.prepares +
             (uint64_t)FORCED_DEMOTE_MIN_EXTRA_PREPARES);
-  CHECK(recovered.step_code == SQLITE_DONE &&
-        recovered.after_finalize.prepares ==
-            ok_uncached_l10.after_finalize.prepares);
+  CHECK(recovered.step_code == SQLITE_DONE);
+  CHECK(recovered.rows == (size_t)SUCCESS_K);
+  CHECK(knn_lists_identical(&normal_result.list, &recovered.list));
+  check_statement_balance("forced-demote-recovered", ROUTE_UNCACHED, &recovered);
+  CHECK(recovered.retained_after > 0);
 
   /* --- construction failure: every selected reader shape fails its next real
-   * sqlite3_prepare_v2 dispatch and silently falls back to scalar. --- */
+   * sqlite3_prepare_v2 dispatch and silently falls back to scalar. The windows
+   * arm force_query_readers_off() as well, because a reused retained slot never
+   * prepares a statement and would leave the one-shot failure bit armed. --- */
   test_api.reset_counters();
   test_api.fail_reader_prepare((uint64_t)READER_SHAPE_ALL);
+  test_api.force_query_readers_off();
   test_api.force_nav_cache_off();
   construction_all = measure_knn_rows(db, SUCCESS_TABLE, SUCCESS_K,
                                       SUCCESS_LOW_L, query_vector, DIMENSION);
+  /* The eager graph plan no longer prepares ExactUnfiltered/ExactPoint, so an
+   * exact projected query consumes their still-armed bits and proves the lazy
+   * exact readers fail closed and then prepare normally on retry. */
+  test_api.force_query_readers_off();
+  test_api.force_nav_cache_off();
+  construction_exact = measure_knn_projected(db, FALLBACK_REFERENCE_TABLE, 1,
+                                             FALLBACK_ROWS, query_vector,
+                                             DIMENSION);
   test_api.reset_counters();
   test_api.fail_reader_prepare((uint64_t)READER_SHAPE_NODE_IDENTITY);
+  test_api.force_query_readers_off();
   test_api.force_nav_cache_off();
   construction_identity = measure_knn_rows(db, SUCCESS_TABLE, SUCCESS_K,
                                            SUCCESS_LOW_L, query_vector,
                                            DIMENSION);
+  /* No failure bit may survive: a fresh per-query path must prepare cleanly. */
+  test_api.reset_counters();
+  test_api.force_query_readers_off();
+  test_api.force_nav_cache_off();
+  construction_clean = measure_knn_rows(db, SUCCESS_TABLE, SUCCESS_K,
+                                        SUCCESS_LOW_L, query_vector, DIMENSION);
   printf("MEASURED_CONSTRUCTION_FAILURE mask=0x%02X step_code=%d rows=%zu "
          "prepares=%" PRIu64 " finalizes=%" PRIu64 " attempts=%" PRIu64
-         " reader_executions_delta=%" PRIu64 " rows_equal=%d\n",
+         " retained_before=%" PRIu64 " retained_after=%" PRIu64
+         " reader_executions_delta=%" PRIu64 " message=\"%s\" rows_equal=%d\n",
          (unsigned)READER_SHAPE_ALL, construction_all.step_code,
          construction_all.rows, construction_all.after_finalize.prepares,
          construction_all.after_finalize.finalizes,
-         construction_all.prepare_attempts,
-         construction_all.reader_executions_delta,
+         construction_all.prepare_attempts, construction_all.retained_before,
+         construction_all.retained_after,
+         construction_all.reader_executions_delta, construction_all.message,
          knn_lists_identical(&normal_result.list, &construction_all.list));
+  printf("MEASURED_CONSTRUCTION_FAILURE mask=0x%02X step_code=%d rows=%zu "
+         "prepares=%" PRIu64 " finalizes=%" PRIu64 " attempts=%" PRIu64
+         " retained_before=%" PRIu64 " retained_after=%" PRIu64
+         " vector_bytes=%zu\n",
+         (unsigned)(READER_SHAPE_EXACT_UNFILTERED | READER_SHAPE_EXACT_POINT),
+         construction_exact.step_code, construction_exact.rows,
+         construction_exact.after_finalize.prepares,
+         construction_exact.after_finalize.finalizes,
+         construction_exact.prepare_attempts,
+         construction_exact.retained_before, construction_exact.retained_after,
+         construction_exact.list.count > 0
+             ? construction_exact.list.rows[0].vector_bytes
+             : (size_t)0);
   printf("MEASURED_CONSTRUCTION_FAILURE mask=0x%02X step_code=%d rows=%zu "
          "prepares=%" PRIu64 " finalizes=%" PRIu64 " attempts=%" PRIu64
          " reader_executions_delta=%" PRIu64 " rows_equal=%d\n",
@@ -2011,14 +2424,38 @@ int main(int argc, char **argv) {
   CHECK(construction_all.step_code == SQLITE_DONE);
   CHECK(construction_all.rows == (size_t)SUCCESS_K);
   CHECK(knn_lists_identical(&normal_result.list, &construction_all.list));
-  CHECK(construction_all.after_finalize.prepares ==
-        construction_all.after_finalize.finalizes);
+  check_statement_balance("construction-all", ROUTE_UNCACHED, &construction_all);
   CHECK(construction_all.prepare_attempts >
         construction_all.after_finalize.prepares);
+  CHECK(construction_exact.step_code == SQLITE_DONE);
+  CHECK(construction_exact.rows == 1);
+  CHECK(construction_exact.list.count == 1);
+  CHECK(construction_exact.list.rows[0].vector_bytes ==
+        (size_t)DIMENSION * sizeof(float));
+  check_statement_balance("construction-exact", ROUTE_COLD,
+                          &construction_exact);
+  CHECK(construction_exact.prepare_attempts >
+        construction_exact.after_finalize.prepares);
   CHECK(knn_lists_identical(&normal_result.list,
                             &construction_identity.list));
+  check_statement_balance("construction-identity", ROUTE_UNCACHED,
+                          &construction_identity);
   CHECK(construction_identity.prepare_attempts >=
         construction_identity.after_finalize.prepares + 1);
+  /* This table's retained pool was already empty, so the bypass window is a
+   * pure per-query prepare/finalize pair: nothing is left behind. */
+  CHECK(construction_identity.after_finalize.prepares ==
+        construction_identity.after_finalize.finalizes);
+  CHECK(construction_clean.step_code == SQLITE_DONE);
+  CHECK(construction_clean.rows == (size_t)SUCCESS_K);
+  CHECK(knn_lists_identical(&normal_result.list, &construction_clean.list));
+  check_statement_balance("construction-clean", ROUTE_UNCACHED,
+                          &construction_clean);
+  CHECK(construction_clean.after_finalize.prepares ==
+        construction_clean.after_finalize.finalizes);
+  /* No failure bit survived the two construction windows. */
+  CHECK(construction_clean.prepare_attempts ==
+        construction_clean.after_finalize.prepares);
 
   /* --- partial admission: the scratch floor exceeds the whole owner remainder,
    * so admission closes on the first reader and no lower-priority shape may be
@@ -2036,51 +2473,83 @@ int main(int argc, char **argv) {
   CHECK(partial.rows == 0);
   CHECK((partial.step_code & 0xff) == SQLITE_TOOBIG);
   CHECK(strcmp(partial.message, PARTIAL_ADMISSION_MESSAGE) == 0);
+  check_statement_balance("partial-admission", ROUTE_COLD, &partial);
+  /* cache_bytes=71000 closes the review allowance entirely: the cap retains
+   * zero statements, so the window both starts and ends at the same gauge and
+   * prepares == finalizes exactly. */
+  CHECK(partial.retained_after == partial.retained_before);
   CHECK(partial.after_finalize.prepares == partial.after_finalize.finalizes);
-  /* Eight header prepares: metadata, generation, root node, retired count, root
-   * identity, root state, retired/code header probe, schema stamp, plus the one
-   * admission-closing reader try. Pinned so a new eager read cannot hide here. */
+  /* Nine setup/header prepares before the reader allowance closes (metadata,
+   * generation, root, retired count, identity/state probes, schema stamp, the
+   * cache-key pragmas) plus the one admission-closing reader try. Pinned so a
+   * new eager read cannot hide here. */
   CHECK(partial.prepare_attempts == (uint64_t)PARTIAL_ADMISSION_MAX_ATTEMPTS);
 
-  /* --- Phase-3 same-connection invalidation: a supported DML through the
-   * virtual table moves the connection's committed mutation stamp, so the entry
-   * the previous query committed can no longer describe the table. The next
-   * query must be a cold miss that still balances every prepared statement and
-   * every BLOB handle. --- */
+  /* --- Phase-4 same-connection invalidation: a supported DML through the
+   * virtual table arms the writer and evicts the retained pool. The next query
+   * must be a cold miss that still balances every prepared statement and every
+   * BLOB handle, and re-admits its own retained set. --- */
   invalidated_warm = measure_knn_rows(db, SUCCESS_TABLE, SUCCESS_K,
                                       SUCCESS_LOW_L, query_vector, DIMENSION);
   /* One counter window spans the DML and the query it invalidated, so the
-   * writer-retention statements the INSERT admits and the query's own re-arm
-   * must net out exactly. */
+   * writer-retention statements the INSERT admits, the statements it evicts and
+   * the query's own re-arm must net out exactly. retained_before is the gauge
+   * from before the INSERT, which is what makes the law span the whole window. */
+  invalidation_retained = test_api.query_stmt_retained();
   test_api.reset_counters();
+  invalidation_before = read_query_counters();
+  invalidation_statements = read_counters();
   insert_extra_row(db, SUCCESS_TABLE, SUCCESS_ROWS + 1, query_vector,
                    DIMENSION);
-  invalidated = measure_knn_window(db, SUCCESS_TABLE, SUCCESS_K, SUCCESS_LOW_L,
-                                   query_vector, DIMENSION, 0);
+  {
+    MeasureSpec spec;
+    memset(&spec, 0, sizeof(spec));
+    spec.k = SUCCESS_K;
+    spec.l = SUCCESS_LOW_L;
+    spec.vector = query_vector;
+    spec.dimension = DIMENSION;
+    spec.reset = 0;
+    spec.projected = 0;
+    spec.before = &invalidation_before;
+    spec.retained_known = 1;
+    spec.retained_before = invalidation_retained;
+    spec.statements_known = 1;
+    spec.statements_before = invalidation_statements;
+    invalidated = measure_knn_window(db, SUCCESS_TABLE, spec);
+  }
   printf("MEASURED_INVALIDATION warm_nav_bytes=%" PRIu64 " nav_hits=%" PRIu64
          " nav_misses=%" PRIu64 " nav_evictions=%" PRIu64 " setup=%" PRIu64
          " prepares=%" PRIu64 " finalizes=%" PRIu64 " blob_opens=%" PRIu64
-         " blob_closes=%" PRIu64 " rows_equal_warm=%d\n",
+         " blob_closes=%" PRIu64 " retained_before=%" PRIu64
+         " retained_after=%" PRIu64 " stmt_evictions=%" PRIu64
+         " step_code=%d extended_code=%d rows=%zu message=\"%s\""
+         " rows_equal_warm=%d\n",
          invalidated_warm.query.nav_bytes, invalidated.query.nav_hits,
          invalidated.query.nav_misses, invalidated.query.nav_evictions,
          invalidated.query.setup, invalidated.after_finalize.prepares,
          invalidated.after_finalize.finalizes, invalidated.query.blob_opens,
-         invalidated.query.blob_closes,
+         invalidated.query.blob_closes, invalidated.retained_before,
+         invalidated.retained_after, invalidated.query.stmt_evictions,
+         invalidated.step_code, invalidated.extended_code, invalidated.rows,
+         invalidated.message,
          knn_lists_identical(&invalidated_warm.list, &invalidated.list));
   CHECK(invalidated_warm.query.nav_bytes > 0);
   CHECK(invalidated.step_code == SQLITE_DONE);
   CHECK(invalidated.rows == (size_t)SUCCESS_K);
-  /* The committed write evicted the entry, so the next query misses exactly
-   * once and repopulates from the new generation state. */
+  /* The committed write evicted the navigation entry, so the next query misses
+   * exactly once and repopulates from the new generation state. */
   CHECK(invalidated.query.nav_misses == 1);
   CHECK(invalidated.query.nav_hits == 0);
   CHECK(invalidated.query.setup == 9);
   CHECK(invalidated.query.nav_bytes > 0);
-  /* Every statement the write prepared is finalized by the query that follows,
-   * so the write-then-read window balances and leaves no handle behind. */
-  CHECK(invalidated.after_finalize.prepares ==
-        invalidated.after_finalize.finalizes);
-  CHECK(invalidated.query.blob_opens == invalidated.query.blob_closes);
+  /* The INSERT evicted the retained slots (at least one eviction) and the query
+   * re-admitted its own set, all inside one conserved window. */
+  check_statement_balance("same-connection-invalidation", ROUTE_COLD,
+                          &invalidated);
+  CHECK(invalidated.query.stmt_evictions >= 1);
+  CHECK(invalidated.retained_before > 0);
+  CHECK(invalidated.retained_after > 0);
+  CHECK(invalidated.retained_after <= invalidated.retained_before);
   /* The staged row is not published, so the answer is unchanged bit for bit. */
   CHECK(knn_lists_identical(&invalidated_warm.list, &invalidated.list));
 
@@ -2094,28 +2563,49 @@ int main(int argc, char **argv) {
   {
     KnnMeasurement cross_warm;
     KnnMeasurement cross_invalidated;
+    QueryCounters cross_before;
+    Counters cross_statements;
+    uint64_t cross_retained;
     sqlite3 *other;
 
     cross_warm = measure_knn_rows(db, SUCCESS_TABLE, SUCCESS_K, SUCCESS_LOW_L,
                                   query_vector, DIMENSION);
+    cross_retained = test_api.query_stmt_retained();
     test_api.reset_counters();
+    cross_before = read_query_counters();
+    cross_statements = read_counters();
     other = open_host(extension, database);
     insert_extra_row(other, SUCCESS_TABLE, SUCCESS_ROWS + 2, query_vector,
                      DIMENSION);
     REQUIRE(sqlite3_close(other) == SQLITE_OK);
-    cross_invalidated = measure_knn_window(db, SUCCESS_TABLE, SUCCESS_K,
-                                           SUCCESS_LOW_L, query_vector,
-                                           DIMENSION, 0);
+    {
+      MeasureSpec spec;
+      memset(&spec, 0, sizeof(spec));
+      spec.k = SUCCESS_K;
+      spec.l = SUCCESS_LOW_L;
+      spec.vector = query_vector;
+      spec.dimension = DIMENSION;
+      spec.reset = 0;
+      spec.projected = 0;
+      spec.before = &cross_before;
+      spec.retained_known = 1;
+      spec.retained_before = cross_retained;
+      spec.statements_known = 1;
+      spec.statements_before = cross_statements;
+      cross_invalidated = measure_knn_window(db, SUCCESS_TABLE, spec);
+    }
     printf("MEASURED_CROSS_INVALIDATION warm_nav_bytes=%" PRIu64
            " nav_hits=%" PRIu64 " nav_misses=%" PRIu64
            " nav_evictions=%" PRIu64 " prepares=%" PRIu64
-           " finalizes=%" PRIu64 " blob_opens=%" PRIu64 " blob_closes=%" PRIu64
-           " rows=%zu\n",
+           " finalizes=%" PRIu64 " retained_before=%" PRIu64
+           " retained_after=%" PRIu64 " blob_opens=%" PRIu64
+           " blob_closes=%" PRIu64 " rows=%zu\n",
            cross_warm.query.nav_bytes, cross_invalidated.query.nav_hits,
            cross_invalidated.query.nav_misses,
            cross_invalidated.query.nav_evictions,
            cross_invalidated.after_finalize.prepares,
            cross_invalidated.after_finalize.finalizes,
+           cross_invalidated.retained_before, cross_invalidated.retained_after,
            cross_invalidated.query.blob_opens,
            cross_invalidated.query.blob_closes, cross_invalidated.rows);
     CHECK(cross_warm.query.nav_bytes > 0);
@@ -2126,10 +2616,12 @@ int main(int argc, char **argv) {
     CHECK(cross_invalidated.query.nav_misses == 1);
     CHECK(cross_invalidated.query.nav_hits == 0);
     CHECK(cross_invalidated.query.nav_evictions == 1);
-    CHECK(cross_invalidated.after_finalize.prepares ==
-          cross_invalidated.after_finalize.finalizes);
-    CHECK(cross_invalidated.query.blob_opens ==
-          cross_invalidated.query.blob_closes);
+    /* A cross-connection commit never touches this connection's retained pool,
+     * so the gauge is unchanged and the window still conserves every statement. */
+    check_statement_balance("cross-connection-invalidation", ROUTE_COLD,
+                            &cross_invalidated);
+    CHECK(cross_invalidated.retained_after == cross_invalidated.retained_before);
+    CHECK(cross_invalidated.retained_after > 0);
     /* The staged row is not published, so the answer is unchanged bit for bit. */
     CHECK(knn_lists_identical(&cross_warm.list, &cross_invalidated.list));
   }
@@ -2159,6 +2651,11 @@ int main(int argc, char **argv) {
     CHECK(bulk.blob == 0 && bulk.sql == 0);
     CHECK(bulk.rerank <= rerank_bound(1, STREAM_K, STREAM_L));
     CHECK(bulk.rerank > 0);
+    /* Format-6 per-query prepare/finalize: every statement prepared in the
+     * window is finalized in it and the fresh table retains nothing. */
+    CHECK(stream_probe_balanced(&bulk));
+    CHECK(bulk.retained_after == bulk.retained_before);
+    CHECK(bulk.statements_after.prepares == bulk.statements_after.finalizes);
     /* BlobStreaming: sweep a 16 KiB ladder bracketing the D10 code-surplus
      * band; the first admitted BlobStreaming budget is pinned for the SQL probe. */
     cache_bytes = 0;
@@ -2189,6 +2686,8 @@ int main(int argc, char **argv) {
     CHECK(streamed.rerank > 0);
     CHECK(streamed.opens > 0);
     CHECK(streamed.opens == streamed.closes);
+    CHECK(stream_probe_balanced(&streamed));
+    CHECK(streamed.retained_after == streamed.retained_before);
     CHECK(stream_probe_identical(&bulk, &streamed));
     if (streamed.ok && cache_bytes != 0) {
       sql_streamed = probe_stream_budget(db, cache_bytes, 1, 1);
@@ -2204,6 +2703,8 @@ int main(int argc, char **argv) {
       CHECK(sql_streamed.bulk == 0 && sql_streamed.blob == 0);
       CHECK(sql_streamed.rerank <= rerank_bound(1, STREAM_K, STREAM_L));
       CHECK(sql_streamed.opens == 0 && sql_streamed.closes == 0);
+      CHECK(stream_probe_balanced(&sql_streamed));
+      CHECK(sql_streamed.retained_after == sql_streamed.retained_before);
       CHECK(stream_probe_identical(&bulk, &sql_streamed));
     }
     /* Phase-3 parity: the same fixture without the bypass hook runs the default
@@ -2234,12 +2735,98 @@ int main(int argc, char **argv) {
       CHECK(cached_lazy.opens > 0);
       CHECK(cached_lazy.opens == cached_lazy.closes);
       CHECK(cached_lazy.rerank <= rerank_bound(1, STREAM_K, STREAM_L));
+      /* The default cached-lazy arm is the Phase-4 retained nature: its own
+       * query admits statements into the fresh table's pool. */
+      CHECK(stream_probe_balanced(&cached_lazy));
+      CHECK(cached_lazy.retained_after > cached_lazy.retained_before);
       CHECK(stream_probe_identical(&bulk, &cached_lazy));
     }
     execute(db, "DROP TABLE IF EXISTS cs");
   }
 
   REQUIRE(sqlite3_close(db) == SQLITE_OK);
+  /* Closing the only open connection dropped every DiskAnnTable, so the live
+   * gauge must be back at zero before the dedicated lifecycle probe. */
+  CHECK(test_api.query_stmt_retained() == 0);
+
+  /* --- Phase-4 C3.1 full un-reset connection lifecycle: reset the counters
+   * exactly once at connection open, then run the whole create -> populate ->
+   * publish -> cold query -> warm query -> close sequence without another reset.
+   * Every statement prepared on the way must be finalized, and the retained
+   * gauge must be zero after sqlite3_close(). --- */
+  {
+    char lifecycle_path[1024];
+    sqlite3 *life;
+    Counters total;
+    KnnMeasurement life_cold;
+    KnnMeasurement life_warm;
+    MeasureSpec spec;
+    FILE *reserved_life;
+    int written;
+
+    written = snprintf(lifecycle_path, sizeof(lifecycle_path), "%s.lifecycle",
+                       database);
+    REQUIRE(written > 0 && (size_t)written < sizeof(lifecycle_path));
+    (void)remove(lifecycle_path);
+    reserved_life = fopen(lifecycle_path, "wx");
+    REQUIRE(reserved_life != NULL);
+    REQUIRE(fclose(reserved_life) == 0);
+    life = open_host(extension, lifecycle_path);
+    test_api.reset_counters();
+    REQUIRE(test_api.query_stmt_retained() == 0);
+    create_and_publish(life, LIFECYCLE_TABLE, LIFECYCLE_OPTIONS,
+                       LIFECYCLE_ROWS, DIMENSION, NULL);
+    memset(&spec, 0, sizeof(spec));
+    spec.k = SUCCESS_K;
+    spec.l = SUCCESS_LOW_L;
+    spec.vector = query_vector;
+    spec.dimension = DIMENSION;
+    spec.reset = 0;
+    life_cold = measure_knn_window(life, LIFECYCLE_TABLE, spec);
+    life_warm = measure_knn_window(life, LIFECYCLE_TABLE, spec);
+    printf("C3_LIFECYCLE cold_rows=%zu cold_prepares=%" PRIu64
+           " cold_finalizes=%" PRIu64 " cold_retained=%" PRIu64
+           " warm_rows=%zu warm_prepares=%" PRIu64 " warm_finalizes=%" PRIu64
+           " warm_retained=%" PRIu64 "\n",
+           life_cold.rows, life_cold.after_finalize.prepares,
+           life_cold.after_finalize.finalizes, life_cold.retained_after,
+           life_warm.rows, life_warm.after_finalize.prepares,
+           life_warm.after_finalize.finalizes, life_warm.retained_after);
+    CHECK(life_cold.step_code == SQLITE_DONE);
+    CHECK(life_cold.rows == (size_t)SUCCESS_K);
+    CHECK(life_warm.step_code == SQLITE_DONE);
+    CHECK(life_warm.rows == (size_t)SUCCESS_K);
+    check_statement_balance("lifecycle-cold", ROUTE_COLD, &life_cold);
+    check_statement_balance("lifecycle-warm", ROUTE_WARM, &life_warm);
+    CHECK(life_warm.after_finalize.prepares ==
+          life_cold.after_finalize.prepares);
+    CHECK(life_warm.retained_after > 0);
+    REQUIRE(sqlite3_close(life) == SQLITE_OK);
+    total = read_counters();
+    lifecycle_prepares = total.prepares;
+    lifecycle_finalizes = total.finalizes;
+    lifecycle_retained = test_api.query_stmt_retained();
+    printf("C3_LIFECYCLE_BALANCE prepares=%" PRIu64 " finalizes=%" PRIu64
+           " retained_after_close=%" PRIu64 " balanced=%d\n",
+           total.prepares, total.finalizes, lifecycle_retained,
+           total.prepares == total.finalizes);
+    CHECK(total.prepares == total.finalizes);
+    CHECK(test_api.query_stmt_retained() == 0);
+    /* The CTest wrapper only removes the four allowed database artifacts, so the
+     * dedicated lifecycle file and its journal companions are deleted here. */
+    REQUIRE(remove(lifecycle_path) == 0);
+    {
+      char companion[1100];
+      static const char *const suffixes[] = {"-wal", "-shm", "-journal"};
+      for (size_t index = 0; index < sizeof(suffixes) / sizeof(suffixes[0]);
+           ++index) {
+        written = snprintf(companion, sizeof(companion), "%s%s", lifecycle_path,
+                           suffixes[index]);
+        REQUIRE(written > 0 && (size_t)written < sizeof(companion));
+        (void)remove(companion);
+      }
+    }
+  }
 
   printf("SUMMARY success_table=%s success_rows=%" PRIu64
          " quantizer=%" PRIu64 " code_rows=%" PRIu64 " total_units=%" PRIu64
@@ -2253,8 +2840,13 @@ int main(int argc, char **argv) {
          " forced_error_table=%s forced_error_rows=%" PRIu64
          " forced_error_code=%d forced_error_prepares=%" PRIu64
          " forced_error_finalizes=%" PRIu64
-         " prepares_eq_finalizes_l10=%d prepares_eq_finalizes_l100=%d"
-         " prepares_eq_finalizes_forced_error=%d"
+         " conservation_l10=%d conservation_l100=%d"
+         " conservation_forced_error=%d"
+         " warm_prepares_l10=%" PRIu64 " warm_retained_l10=%" PRIu64
+         " proj_warm_prepares=%" PRIu64 " proj_cold_projection=%" PRIu64
+         " none_proj_visits_l10=%" PRIu64
+         " lifecycle_prepares=%" PRIu64 " lifecycle_finalizes=%" PRIu64
+         " lifecycle_retained_after_close=%" PRIu64
          " normal_result_prepares=%" PRIu64
          " forced_demote_rows=%zu forced_demote_prepares=%" PRIu64
          " forced_demote_finalizes=%" PRIu64 " forced_demote_rows_equal=%d"
@@ -2287,11 +2879,18 @@ int main(int argc, char **argv) {
          none_cold_l10.query.rerank, none_cold_l10.query.code_bulk,
          FORCED_ERROR_TABLE, (uint64_t)error_population, forced.step_code,
          forced.after_finalize.prepares, forced.after_finalize.finalizes,
-         ok_cold_l10.after_finalize.prepares ==
-             ok_cold_l10.after_finalize.finalizes,
-         ok_cold_l100.after_finalize.prepares ==
-             ok_cold_l100.after_finalize.finalizes,
-         forced.after_finalize.prepares == forced.after_finalize.finalizes,
+         ok_cold_l10.after_finalize.prepares + ok_cold_l10.retained_before ==
+             ok_cold_l10.after_finalize.finalizes + ok_cold_l10.retained_after,
+         ok_cold_l100.after_finalize.prepares +
+                 ok_cold_l100.retained_before ==
+             ok_cold_l100.after_finalize.finalizes +
+                 ok_cold_l100.retained_after,
+         forced.after_finalize.prepares + forced.retained_before ==
+             forced.after_finalize.finalizes + forced.retained_after,
+         ok_warm_l10.after_finalize.prepares, ok_warm_l10.retained_after,
+         ok_proj_warm.after_finalize.prepares, ok_proj_cold.query.projection,
+         none_proj_cold.query.last_query_visits, lifecycle_prepares,
+         lifecycle_finalizes, lifecycle_retained,
          normal_result.after_finalize.prepares, demoted.rows,
          demoted.after_finalize.prepares, demoted.after_finalize.finalizes,
          knn_lists_identical(&normal_result.list, &demoted.list),
