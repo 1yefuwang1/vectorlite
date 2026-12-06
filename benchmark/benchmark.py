@@ -444,6 +444,9 @@ class MilvusLiteBackend(Backend):
         index_params.add_index(
             field_name="embedding",
             metric_type=distance_type.upper(),
+            # pymilvus 3 requires an explicit index type; AUTOINDEX preserves the
+            # backend-chosen default used with earlier client versions.
+            index_type="AUTOINDEX",
         )
         self._client.create_collection(
             collection_name=self._collection,
