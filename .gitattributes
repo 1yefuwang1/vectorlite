@@ -3,6 +3,9 @@
 # repository's line endings instead of the platform default.
 * text=auto eol=lf
 
+# Upstream crate notice payloads are copied byte-for-byte and hashed exactly.
+third_party/rust-runtime/crates/** -text -eol
+
 # Binary fixtures are never converted; keep this explicit for clarity.
 *.png -text
 *.jpg -text

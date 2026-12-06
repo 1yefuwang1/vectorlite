@@ -21,7 +21,7 @@
     "vectordb"
   ],
   "devDependencies": {
-    "better-sqlite3": "^11.1.2"
+    "better-sqlite3": "^13.2.0"
   },
   "optionalDependencies": {
     "@1yefuwang1/vectorlite-darwin-arm64": "0.3.0",

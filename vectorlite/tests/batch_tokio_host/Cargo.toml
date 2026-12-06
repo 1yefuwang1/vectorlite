@@ -9,4 +9,4 @@ publish = false
 [workspace]
 
 [dependencies]
-tokio = { version = "=1.53.2", default-features = false, features = ["rt", "rt-multi-thread"] }
+tokio = { version = "=1.54.1", default-features = false, features = ["rt", "rt-multi-thread"] }

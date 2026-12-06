@@ -1,11 +1,11 @@
 vectorlite_py>=0.2.0
-numpy>=2.4.4
+numpy>=2.5.5
 hnswlib>=0.8
-matplotlib>=3.10.9
-pandas>=3.0.2
-pytest>=8.0
-pytest-benchmark>=5.2.3
+matplotlib>=3.11.2
+pandas>=3.1.2
+pytest>=9.2.0
+pytest-benchmark>=5.3.1
 # milvus_lite extra is required for the optional MilvusLite backend
 # (BENCHMARK_MILVUS_LITE=1). Linux/macOS only.
-pymilvus[milvus_lite]>=2.6.12; sys_platform != "win32"
-pymilvus>=2.6.12; sys_platform == "win32"
+pymilvus[milvus_lite]>=3.0.4; sys_platform != "win32"
+pymilvus>=3.0.4; sys_platform == "win32"

@@ -10,7 +10,7 @@ import urllib.request
 import zipfile
 
 
-VERSION = "1.11.1"
+VERSION = "1.13.2"
 ASSETS = {"linux": "ninja-linux.zip", "darwin": "ninja-mac.zip", "win32": "ninja-win.zip"}
 
 

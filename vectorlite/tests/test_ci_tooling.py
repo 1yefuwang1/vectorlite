@@ -23,8 +23,8 @@ NODE24_ACTIONS = {
     "actions/download-artifact@v8",
     "actions/setup-node@v7",
     "jwlawson/actions-setup-cmake@v2",
-    "astral-sh/setup-uv@v8.2.0",
-    "benjlevesque/short-sha@v4.0",
+    "astral-sh/setup-uv@v10.4.2",
+    "benjlevesque/short-sha@v5.0",
     "peaceiris/actions-gh-pages@v4.1.0",
 }
 
@@ -100,7 +100,7 @@ def mock_ninja_archive(monkeypatch, module, platform, version):
     payload = buffer.getvalue()
 
     def download(url, timeout):
-        assert url == f"https://github.com/ninja-build/ninja/releases/download/v1.11.1/{module.ASSETS[platform]}"
+        assert url == f"https://github.com/ninja-build/ninja/releases/download/v1.13.2/{module.ASSETS[platform]}"
         assert timeout == 60
         return io.BytesIO(payload)
 
@@ -119,7 +119,7 @@ def test_ninja_installs_exact_upstream_binary_and_preserves_path(ninja_setup, mo
     module, github_path = ninja_setup
     mock_ninja_archive(monkeypatch, module, platform, module.VERSION)
     module.install_ninja(platform)
-    directory = github_path.parent / "runner" / "ninja-1.11.1"
+    directory = github_path.parent / "runner" / "ninja-1.13.2"
     filename = "ninja.exe" if platform == "win32" else "ninja"
     executable = directory / filename
     assert executable.read_bytes() == b"mock Ninja binary"
@@ -138,6 +138,6 @@ def test_ninja_rejects_unsupported_host_before_downloading(ninja_setup):
 def test_ninja_rejects_wrong_version_before_exporting_path(ninja_setup, monkeypatch):
     module, github_path = ninja_setup
     mock_ninja_archive(monkeypatch, module, "linux", "0.0.0")
-    with pytest.raises(RuntimeError, match="Expected Ninja 1.11.1"):
+    with pytest.raises(RuntimeError, match="Expected Ninja 1.13.2"):
         module.install_ninja("linux")
     assert github_path.read_text(encoding="utf-8") == "existing-path\n"

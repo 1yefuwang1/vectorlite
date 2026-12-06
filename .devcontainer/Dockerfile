@@ -6,7 +6,7 @@ RUN apt-get update && apt-get install -y \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/*
 
-ENV CMAKE_VERSION=3.29.2
+ENV CMAKE_VERSION=4.5.1
 RUN case "$(uname -m)" in \
         x86_64) cmake_arch=x86_64 ;; \
         aarch64) cmake_arch=aarch64 ;; \
