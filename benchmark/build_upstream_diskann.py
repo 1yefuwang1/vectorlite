@@ -82,8 +82,8 @@ def main() -> None:
         "[package]", 'name = "vectorlite-upstream-diskann-benchmark"', 'version = "0.1.0"',
         'edition = "2021"', "", "[workspace]", "", "[[bin]]", 'name = "upstream_diskann_benchmark"',
         f'path = {json.dumps(str(root / "benchmark/upstream_diskann/src/main.rs"))}', "", "[dependencies]",
-        *dependencies, 'anyhow = "=1.0.104"', 'serde_json = "=1.0.151"',
-        'tokio = { version = "=1.53.2", features = ["rt", "rt-multi-thread"] }', "",
+        *dependencies, 'anyhow = "=1.0.105"', 'serde_json = "=1.0.154"',
+        'tokio = { version = "=1.54.1", features = ["rt", "rt-multi-thread"] }', "",
         "[profile.release]", "opt-level = 3", "codegen-units = 1", 'panic = "abort"', "",
     ])
     manifest.write_text(contents)

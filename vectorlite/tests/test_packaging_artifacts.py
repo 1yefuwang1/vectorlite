@@ -235,8 +235,8 @@ def test_runtime_inventory_is_registry_only_and_retains_every_exact_notice():
         "x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc", "aarch64-apple-darwin",
     }
     packages = {package["name"]: package for package in manifest["packages"]}
-    assert len(packages) == 66
-    assert len(manifest["excluded_packages"]) == 18
+    assert len(packages) == 65
+    assert len(manifest["excluded_packages"]) == 17
     lock = tomllib.loads((ROOT / "Cargo.lock").read_text(encoding="utf-8"))
     checksums = {(package["name"], package["version"]): package.get("checksum") for package in lock["package"]}
     diskann_crates = {name for name in packages if name.startswith("diskann")}
@@ -269,7 +269,7 @@ def test_runtime_inventory_is_registry_only_and_retains_every_exact_notice():
     assert packages["zerocopy"]["declared_spdx"] == "BSD-2-Clause OR Apache-2.0 OR MIT"
     assert packages["rustix"]["declared_spdx"] == "Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT"
     assert packages["memchr"]["declared_spdx"] == "Unlicense OR MIT"
-    assert packages["windows_x86_64_msvc"]["targets"] == ["x86_64-pc-windows-msvc"]
+    assert packages["windows-sys"]["targets"] == ["x86_64-pc-windows-msvc"]
     assert packages["linux-raw-sys"]["targets"] == ["x86_64-unknown-linux-gnu"]
     assert packages["libm"]["declared_spdx"] == "MIT"
     libm_notice = (bundle / "crates/libm-0.2.16/SOURCE_NOTICES.txt").read_text()

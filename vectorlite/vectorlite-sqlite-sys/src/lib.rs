@@ -1,7 +1,7 @@
 //! Raw FFI bindings for the SQLite loadable-extension C API (`sqlite3ext.h`).
 //!
 //! Like `libsqlite3-sys`, the bindings are *pre-generated and committed* (see
-//! `src/bindings.rs`, produced by bindgen from SQLite 3.51.2). This means the
+//! `src/bindings.rs`, produced by bindgen from SQLite 3.54.1). This means the
 //! normal build needs **no libclang** and no network access. To refresh them
 //! after a SQLite header change, build with `--features regenerate` (which does
 //! require libclang). Generated bindings are used from Cargo's output directory;

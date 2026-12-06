@@ -9,10 +9,10 @@ Apache license and native Highway/hnswlib notices are packaged separately.
 Every selected crate is an **unmodified exact-version official crates.io
 dependency**. Cargo.lock records the registry archive checksums; there is no
 Cargo dependency patch, local path source, vendored DiskANN algorithm/provider
-source, fork, or private-helper copy. The current inventory has 66 selected
-external runtime crates (18 excluded build/dev/proc-macro/optional packages), is
+source, fork, or private-helper copy. The current inventory has 65 selected
+external runtime crates (17 excluded build/dev/proc-macro/optional packages), is
 based on Cargo.lock SHA-256
-0e729163e3fd7c377c32da9227caa00f595b0564e73cf0177093823297e103b4, and records
+236324cf4f89cc937d3575d3f9c99cc4dcb9981b00ad6e7a487b0bab880ac1d1, and records
 each crate's registry archive checksum plus its Cargo-observed VCS metadata
 (including the pinned upstream DiskANN revision where the archive carries
 .cargo_vcs_info.json).

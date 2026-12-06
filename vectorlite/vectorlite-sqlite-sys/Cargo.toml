@@ -14,5 +14,5 @@ regenerate = ["dep:bindgen"]
 abi-check = ["dep:cc"]
 
 [build-dependencies]
-bindgen = { version = "0.70", optional = true }
+bindgen = { version = "0.73", optional = true }
 cc = { version = "1", optional = true }
