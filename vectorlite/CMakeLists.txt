@@ -60,7 +60,13 @@ else()
 endif()
 
 set(VECTORLITE_RUST_TARGET "${_rust_target}" CACHE STRING "Cargo target triple")
-set(VECTORLITE_CARGO_TARGET_DIR "${CMAKE_CURRENT_BINARY_DIR}/cargo" CACHE PATH
+if(DEFINED ENV{VECTORLITE_CARGO_TARGET_DIR} AND
+   NOT "$ENV{VECTORLITE_CARGO_TARGET_DIR}" STREQUAL "")
+    set(_default_cargo_target_dir "$ENV{VECTORLITE_CARGO_TARGET_DIR}")
+else()
+    set(_default_cargo_target_dir "${CMAKE_CURRENT_BINARY_DIR}/cargo")
+endif()
+set(VECTORLITE_CARGO_TARGET_DIR "${_default_cargo_target_dir}" CACHE PATH
     "Cargo output directory for this CMake build")
 set(_cargo_profile "$<IF:$<CONFIG:Debug>,debug,release>")
 set(_cargo_artifact

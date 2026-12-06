@@ -135,6 +135,24 @@ jobs:
           rustup toolchain install stable --profile minimal --component clippy,rustfmt
           rustup target add --toolchain stable "$CARGO_BUILD_TARGET"
 
+      - name: Fingerprint the Rust toolchain
+        id: rust_abi
+        run: |
+          fingerprint=$(rustc -V | tr -cs 'A-Za-z0-9._-' '-')
+          echo "id=${fingerprint}" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Cargo registry and target directory
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            ${{ env.CARGO_TARGET_DIR }}
+          key: cargo-native-${{ matrix.os }}-${{ matrix.rust_target }}-${{ steps.rust_abi.outputs.id }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-native-${{ matrix.os }}-${{ matrix.rust_target }}-${{ steps.rust_abi.outputs.id }}-
+
       - name: rustfmt
         run: cargo fmt --all --check
 
@@ -184,8 +202,8 @@ jobs:
 
       - name: Python integration tests against the primary Rust extension
         run: |
-          uv pip install --python "$TEST_PYTHON" pytest numpy
-          PYTHONPATH=bindings/python "$TEST_PYTHON" -m pytest --import-mode=importlib bindings/python/vectorlite_py/test vectorlite/tests
+          uv pip install --python "$TEST_PYTHON" pytest pytest-xdist numpy
+          PYTHONPATH=bindings/python "$TEST_PYTHON" -m pytest --import-mode=importlib -n auto bindings/python/vectorlite_py/test vectorlite/tests
 
       - name: Archive native Rust extension
         uses: actions/upload-artifact@v7
@@ -223,14 +241,17 @@ jobs:
         include:
           - os: ubuntu-latest
             rust_target: x86_64-unknown-linux-gnu
+            vcpkg_triplet: x64-linux-release
             wheel_arch: x86_64
             node_package: vectorlite-linux-x64
           - os: windows-latest
             rust_target: x86_64-pc-windows-msvc
+            vcpkg_triplet: x64-windows-static-md-release
             wheel_arch: AMD64
             node_package: vectorlite-win32-x64
           - os: macos-15
             rust_target: aarch64-apple-darwin
+            vcpkg_triplet: arm64-osx
             wheel_arch: arm64
             node_package: vectorlite-darwin-arm64
             macos_target: '11.0'
@@ -260,20 +281,27 @@ jobs:
         id: vcpkg_abi
         shell: bash
         run: |
-          compiler=unknown
-          if command -v cc >/dev/null 2>&1; then
-            compiler=$(cc --version 2>&1 | head -1)
+          if [ "${RUNNER_OS:-}" = "Linux" ]; then
+            # Linux wheels compile inside cibuildwheel's pinned manylinux_2_28
+            # container (with x64-linux-release), not with the Ubuntu host cc.
+            raw="manylinux_2_28-cibw3.3.1-${{ matrix.vcpkg_triplet }}"
+          else
+            compiler=unknown
+            if command -v cc >/dev/null 2>&1; then
+              compiler=$(cc --version 2>&1 | head -1)
+            fi
+            raw="${ImageOS:-unknown}-${ImageVersion:-unknown}-${compiler}-${{ matrix.vcpkg_triplet }}"
           fi
           # Cache keys reject commas and cannot carry arbitrary punctuation, so keep
           # only [A-Za-z0-9._-]; the Windows runner's cc banner contains commas.
-          fingerprint=$(printf '%s' "${ImageOS:-unknown}-${ImageVersion:-unknown}-${compiler}" | tr -cs 'A-Za-z0-9._-' '-')
+          fingerprint=$(printf '%s' "$raw" | tr -cs 'A-Za-z0-9._-' '-')
           echo "id=${fingerprint}" >> "$GITHUB_OUTPUT"
 
       - name: Cache vcpkg binary packages
         uses: actions/cache@v6
         with:
           path: ${{ env.VCPKG_DEFAULT_BINARY_CACHE }}
-          key: vcpkg-wheel-${{ matrix.os }}-${{ matrix.wheel_arch }}-${{ steps.vcpkg_abi.outputs.id }}-${{ hashFiles('vcpkg.json', 'pyproject.toml', 'cmake/triplets/*.cmake') }}
+          key: vcpkg-wheel-v2-${{ matrix.os }}-${{ matrix.wheel_arch }}-${{ steps.vcpkg_abi.outputs.id }}-${{ hashFiles('vcpkg.json', 'pyproject.toml', 'cmake/triplets/*.cmake', 'scripts/install_rust.sh') }}
 
       # Used to host cibuildwheel
       - uses: actions/setup-python@v7
@@ -319,14 +347,57 @@ jobs:
           rustup toolchain install stable --profile minimal --component clippy,rustfmt
           rustup target add --toolchain stable "$CARGO_BUILD_TARGET"
 
+      - name: Prepare wheel Cargo cache directories and fingerprint Rust
+        id: wheel_rust_abi
+        run: |
+          fingerprint=$(rustc -V | tr -cs 'A-Za-z0-9._-' '-')
+          echo "id=${fingerprint}" >> "$GITHUB_OUTPUT"
+          if [ "${RUNNER_OS:-}" = "Linux" ]; then
+            wheel_cargo_cache="${RUNNER_TEMP}/vectorlite-wheel-cargo-cache"
+            mkdir -p "$wheel_cargo_cache/registry/index" "$wheel_cargo_cache/registry/cache" "$wheel_cargo_cache/git/db" "$wheel_cargo_cache/target"
+            printf 'WHEEL_CARGO_CACHE=%s\n' "$wheel_cargo_cache" >> "$GITHUB_ENV"
+          else
+            wheel_cargo_target="${RUNNER_TEMP}/vectorlite-wheel-cargo-target"
+            mkdir -p "$wheel_cargo_target"
+            printf 'VECTORLITE_CARGO_TARGET_DIR=%s\n' "$wheel_cargo_target" >> "$GITHUB_ENV"
+            printf 'VCPKG_TARGET_TRIPLET=%s\n' "${{ matrix.vcpkg_triplet }}" >> "$GITHUB_ENV"
+          fi
+
+      - name: Cache Cargo registry and target directory (Linux wheel container)
+        if: runner.os == 'Linux'
+        uses: actions/cache@v6
+        with:
+          path: |
+            ${{ env.WHEEL_CARGO_CACHE }}/registry/index
+            ${{ env.WHEEL_CARGO_CACHE }}/registry/cache
+            ${{ env.WHEEL_CARGO_CACHE }}/git/db
+            ${{ env.WHEEL_CARGO_CACHE }}/target
+          key: cargo-wheel-linux-manylinux_2_28-${{ steps.wheel_rust_abi.outputs.id }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-wheel-linux-manylinux_2_28-${{ steps.wheel_rust_abi.outputs.id }}-
+
+      - name: Cache Cargo registry and target directory (macOS/Windows wheel)
+        if: runner.os != 'Linux'
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            ${{ env.VECTORLITE_CARGO_TARGET_DIR }}
+          key: cargo-wheel-${{ matrix.os }}-${{ matrix.rust_target }}-${{ steps.wheel_rust_abi.outputs.id }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-wheel-${{ matrix.os }}-${{ matrix.rust_target }}-${{ steps.wheel_rust_abi.outputs.id }}-
+
       # scikit-build-core -> CMake -> Cargo builds the only extension implementation.
       # Linux's before-all hook installs Rust again inside each manylinux container;
       # the host toolchain installed above is used by Windows and macOS wheels.
       - name: Build wheels
         env:
-          # Persist Linux's cache through a bind without overriding the Rust env.
+          # Bind-mount Linux vcpkg + Cargo caches outside /project so cibuildwheel's
+          # project copy cannot disturb them and binary packages persist to actions/cache.
           CIBW_CONTAINER_ENGINE_LINUX: >-
-            docker; create_args: --volume="${{ env.VCPKG_DEFAULT_BINARY_CACHE }}:/project/vcpkg-binary-cache"
+            docker; create_args: --volume="${{ env.VCPKG_DEFAULT_BINARY_CACHE }}:/vcpkg-binary-cache" --volume="${{ env.WHEEL_CARGO_CACHE }}/registry:/opt/rust/cargo/registry" --volume="${{ env.WHEEL_CARGO_CACHE }}/git:/opt/rust/cargo/git" --volume="${{ env.WHEEL_CARGO_CACHE }}/target:/cargo-target"
         run: python -m cibuildwheel --output-dir wheelhouse
 
       - name: Check wheel notices and macOS binary deployment metadata
@@ -357,7 +428,7 @@ jobs:
 
       - name: Run both Python integration suites against each built wheel
         run: |
-          uv pip install --python "$TEST_PYTHON" pytest numpy
+          uv pip install --python "$TEST_PYTHON" pytest pytest-xdist numpy
           shopt -s nullglob
           wheels=(wheelhouse/*.whl)
           if [ "${#wheels[@]}" -eq 0 ]; then
@@ -369,7 +440,7 @@ jobs:
             uv pip install --python "$TEST_PYTHON" "$wheel" --reinstall
             # Preload and verify the installed wheel before pytest can import
             # the source package while collecting its nested binding tests.
-            "$TEST_PYTHON" scripts/run_wheel_tests.py
+            "$TEST_PYTHON" scripts/run_wheel_tests.py -n auto
           done
 
       - uses: actions/setup-node@v7

@@ -74,4 +74,4 @@ environment = {MACOSX_DEPLOYMENT_TARGET = "11.0"}
 archs = ["x86_64"]
 manylinux-x86_64-image = "manylinux_2_28"
 before-all = "sh {project}/scripts/install_rust.sh"
-environment = { CARGO_HOME = "/opt/rust/cargo", RUSTUP_HOME = "/opt/rust/rustup", RUSTUP_TOOLCHAIN = "stable", PATH = "/opt/rust/cargo/bin:$PATH", VCPKG_DEFAULT_BINARY_CACHE = "/project/vcpkg-binary-cache" }
+environment = { CARGO_HOME = "/opt/rust/cargo", RUSTUP_HOME = "/opt/rust/rustup", RUSTUP_TOOLCHAIN = "stable", PATH = "/opt/rust/cargo/bin:$PATH", VCPKG_DEFAULT_BINARY_CACHE = "/vcpkg-binary-cache", VCPKG_TARGET_TRIPLET = "x64-linux-release", VECTORLITE_CARGO_TARGET_DIR = "/cargo-target" }
