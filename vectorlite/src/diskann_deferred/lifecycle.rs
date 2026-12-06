@@ -58,9 +58,13 @@ pub(crate) fn restart(
     fence: u64,
     owner: Option<[u8; 16]>,
     force: bool,
+    params: DiskAnnBuildParams,
 ) -> Result<Job> {
     cancel(table, id, fence, owner, force, None)?;
-    jobs::prepare(table)
+    // Restart resolves its parameters exactly like `index_prepare`: omitted
+    // fields inherit the table declaration, never the cancelled job's overrides,
+    // so a failed aggressive attempt can always be recovered from.
+    jobs::prepare(table, params)
 }
 #[derive(Default, Debug)]
 pub(crate) struct CleanupResult {
@@ -142,26 +146,43 @@ fn generation_delete_sql(names: &StorageNames) -> String {
 pub(crate) fn cleanup_step(table: &DiskAnnTable, opts: StepOptions) -> Result<CleanupResult> {
     let m = jobs::metadata(table)?;
     let mut result = CleanupResult::default();
-    let per = cleanup_record_bytes(table.vector_bytes(), table.options().physical_degree())?;
-    if opts.max_bytes < per {
-        return Err(too_big("cleanup byte budget below one record"));
-    }
-    let mut remaining = (opts.max_records as usize).min(opts.max_bytes / per) as u64;
-    let mut s = table.connection().prepare(&format!(
-        "SELECT generation_id,job_id FROM {} WHERE state=2 ORDER BY generation_id LIMIT 1",
+    // Probe the next garbage generation BEFORE sizing the step, so a retired
+    // generation is reclaimed under its OWN physical degree rather than the
+    // table declaration's. One probe row, bounded by the LIMIT.
+    let mut probe = table.connection().prepare(&format!(
+        "SELECT generation_id FROM {} WHERE state=2 ORDER BY generation_id LIMIT 1",
         table.names().generations
     ))?;
-    let garbage = if s.step()? == Step::Row {
-        Some((
-            nonnegative(&s, 0, "garbage generation")?,
-            nonnegative(&s, 1, "garbage job")?,
-        ))
+    let probed = if probe.step()? == Step::Row {
+        Some(nonnegative(&probe, 0, "garbage generation")?)
     } else {
         None
     };
     // Always finish this bounded anchor, including the ROW case.
-    s.finish()?;
-    if let Some((generation, job)) = garbage {
+    probe.finish()?;
+    // A present row is re-read through the checked row reader: the probe only
+    // chose the id, so its persisted degree/state/config_hash are validated
+    // exactly like any other generation before any delete runs.
+    let garbage = match probed {
+        Some(id) => {
+            let g = table.read_generation(id)?;
+            if g.state != 2 {
+                return Err(corrupt("DiskANN garbage generation state changed"));
+            }
+            Some(g)
+        }
+        None => None,
+    };
+    let per = match garbage.as_ref() {
+        Some(g) => cleanup_record_bytes(table.vector_bytes(), g.build.physical_degree())?,
+        None => cleanup_record_bytes(table.vector_bytes(), table.options().physical_degree())?,
+    };
+    if opts.max_bytes < per {
+        return Err(too_big("cleanup byte budget below one record"));
+    }
+    let mut remaining = (opts.max_records as usize).min(opts.max_bytes / per) as u64;
+    if let Some(g) = garbage {
+        let (generation, job) = (g.generation_id, g.job_id);
         if m.published_generation == Some(generation)
             || m.candidate_generation == Some(generation)
             || m.active_job == Some(job)
@@ -302,6 +323,7 @@ pub(crate) fn cleanup_step(table: &DiskAnnTable, opts: StepOptions) -> Result<Cl
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::index_options::{DiskAnnBuildParams, DiskAnnOptions};
     fn metadata_fixture(
         published: Option<u64>,
         candidate: Option<u64>,
@@ -343,6 +365,7 @@ mod tests {
             config_hash: [0; 32],
             candidate_hash: None,
             failure_code: None,
+            build: DiskAnnBuildParams::from_options(&DiskAnnOptions::default()),
         }
     }
 

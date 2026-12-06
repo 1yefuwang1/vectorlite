@@ -1,4 +1,4 @@
-//! SQLite-authoritative deferred DiskANN canonical/version storage (Format6).
+//! SQLite-authoritative deferred DiskANN canonical/version storage (Format7).
 //! Mutations remain inside the ordinary two-row journal carrier. No constructor,
 //! graph traversal, runtime, background work, recovery write, or GC is performed
 //! by canonical DML or open. All names refer to the borrowed host connection.
@@ -7,14 +7,17 @@ use crate::core::{SearchFilter, SearchResult};
 use crate::diskann_core::{StoredVector, ValidatedVector, VectorValidationError};
 use crate::ffi;
 use crate::index_error::IndexError;
-use crate::index_options::DiskAnnOptions;
+use crate::index_options::{
+    DiskAnnBuildParams, DiskAnnOptions, QuantizationMode, MAX_ADJACENCY_BYTES, MAX_ALPHA_BITS,
+    MIN_ALPHA_BITS,
+};
 use crate::ops;
 use crate::sqlite::{qualified_name, quote_identifier, Connection, Statement, Step};
 use crate::vector_space::{DistanceType, NamedVectorSpace, VectorType};
 use std::cell::{Cell, RefCell, RefMut};
 use std::mem::size_of;
 type Result<T> = std::result::Result<T, IndexError>;
-pub(crate) const FORMAT_VERSION: i64 = 6;
+pub(crate) const FORMAT_VERSION: i64 = 7;
 pub(crate) const MAX_DESCRIPTOR_BYTES: usize = 16 * 1024;
 const MAX_ID: u64 = i64::MAX as u64;
 const MAX_INSERT_BATCH: usize = 32;
@@ -96,7 +99,6 @@ pub(crate) struct DiskAnnTable {
     options: DiskAnnOptions,
     descriptor: serde_json::Value,
     vector_bytes: usize,
-    adjacency_bytes: usize,
     /// Non-Send retained writer statements, finalized in Drop before the
     /// borrowed host connection can close.
     writer: RefCell<WriterStatements>,
@@ -194,6 +196,9 @@ pub(crate) enum QueryProjection {
 /// these fields in `knn()` and consumes them in `project_lazy_row()`.
 pub(crate) struct LazyProjection {
     pub(crate) generation_id: u64,
+    /// The exact build parameters this generation's graph was built with, so a
+    /// projection read re-derives the same adjacency bound as the query did.
+    pub(crate) build: DiskAnnBuildParams,
     pub(crate) source_revision: u64,
     pub(crate) total_count: u64,
     pub(crate) eligible_count: u64,
@@ -251,6 +256,8 @@ pub(crate) struct Generation {
     pub(crate) total_count: u64,
     pub(crate) eligible_count: u64,
     pub(crate) root_local_id: Option<u64>,
+    /// The exact build parameters this generation was built with (Format 7).
+    pub(crate) build: DiskAnnBuildParams,
 }
 /// Graph payloads retain native local IDs, including LIVE zero and frozen N.
 #[allow(dead_code)] // T5/T6 consume these checked operation-local records.
@@ -286,6 +293,8 @@ pub(crate) struct Job {
     pub(crate) config_hash: [u8; 32],
     pub(crate) candidate_hash: Option<[u8; 32]>,
     pub(crate) failure_code: Option<i64>,
+    /// The exact build parameters this job was prepared with (Format 7).
+    pub(crate) build: DiskAnnBuildParams,
 }
 fn optional_id(s: &Statement<'_>, column: usize, name: &str) -> Result<Option<u64>> {
     if s.column_is_null(column)? {
@@ -647,6 +656,12 @@ pub(crate) struct QueryStatements {
     admitted_cap: usize,
     /// Bytes of `QSLOT_META_ANCHOR` while it is checked out to a live cursor.
     leased_anchor_bytes: usize,
+    /// The published generation every retained reader was prepared for.
+    ///
+    /// `None` means no generation was ever recorded (or an eviction cleared it),
+    /// so the next generation switch always evicts instead of reusing a reader
+    /// whose SQL shape and adjacency bound belong to an older generation.
+    generation_id: Option<u64>,
 }
 
 impl QueryStatements {
@@ -656,7 +671,19 @@ impl QueryStatements {
             tier_b_epoch: 0,
             admitted_cap: 0,
             leased_anchor_bytes: 0,
+            generation_id: None,
         }
+    }
+    /// The published generation the retained readers currently describe.
+    pub(crate) fn generation_id(&self) -> Option<u64> {
+        self.generation_id
+    }
+    /// Records the generation this operation's retained readers were prepared for.
+    ///
+    /// `commit_query_statements` calls this once the snapshot is proved current,
+    /// so the next generation switch evicts instead of reusing them.
+    pub(crate) fn set_generation_id(&mut self, id: u64) {
+        self.generation_id = Some(id);
     }
     /// Removes one slot's statement for one use.
     ///
@@ -949,6 +976,7 @@ impl QueryStatements {
         }
         self.leased_anchor_bytes = 0;
         self.admitted_cap = 0;
+        self.generation_id = None;
         self.tier_b_epoch = self.tier_b_epoch.wrapping_add(1);
         if finalized >= 1 {
             crate::diskann_query::note_query_stmt_eviction();
@@ -984,7 +1012,9 @@ fn live_id_sql(table: &DiskAnnTable) -> String {
 }
 /// The one durable job projection read by scalar and retained callers alike.
 fn job_sql(table: &DiskAnnTable) -> String {
-    format!("SELECT generation_id,parent_generation,cutoff_revision,fence,owner_nonce IS NULL,{},phase,expected_count,scan_entry_id,captured_count,import_cursor,validation_cursor,cleanup_cursor,source_hash IS NULL,{}, {},candidate_hash IS NULL,{},failure_code,cutoff_entry_id,{} FROM {} WHERE job_id=?1",blob_projection("owner_nonce",16,true),blob_projection("source_hash",32,true),blob_projection("config_hash",32,true),blob_projection("candidate_hash",32,true),blob_projection("snapshot_chain",32,true),table.names.jobs)
+    // Columns 26..30 are the four Format-7 build parameters, projected through
+    // the pre-copy typeof guard so a tampered payload fails closed as SQL NULL.
+    format!("SELECT generation_id,parent_generation,cutoff_revision,fence,owner_nonce IS NULL,{},phase,expected_count,scan_entry_id,captured_count,import_cursor,validation_cursor,cleanup_cursor,source_hash IS NULL,{}, {},candidate_hash IS NULL,{},failure_code,cutoff_entry_id,{},{},{},{},{} FROM {} WHERE job_id=?1",blob_projection("owner_nonce",16,true),blob_projection("source_hash",32,true),blob_projection("config_hash",32,true),blob_projection("candidate_hash",32,true),blob_projection("snapshot_chain",32,true),int_projection("degree"),int_projection("build_list_size"),int_projection("alpha_bits"),int_projection("quantization"),table.names.jobs)
 }
 /// The one graph-node projection read by scalar and retained callers alike.
 fn graph_node_sql(table: &DiskAnnTable) -> String {
@@ -994,13 +1024,18 @@ fn graph_node_sql(table: &DiskAnnTable) -> String {
     format!(
         "SELECT entry_id,state,{},{},vector IS NULL FROM {} WHERE node_key=?1",
         blob_projection("vector", table.vector_bytes, true),
-        blob_projection("neighbors", table.adjacency_bytes, false),
+        // The adjacency bound is this generation's own `physical_degree * 4`,
+        // bound as `?2`: one retained slot then serves every generation while
+        // still enforcing a pre-copy length bound inside SQLite.
+        "CASE WHEN typeof(neighbors)='blob' THEN length(neighbors) ELSE -1 END,CASE WHEN typeof(neighbors)='blob' AND length(neighbors)<=?2 THEN neighbors ELSE NULL END",
         table.names.graph_nodes
     )
 }
 /// The one generation projection read by both scalar and retained callers.
 pub(crate) fn generation_sql(table: &DiskAnnTable) -> String {
-    format!("SELECT job_id,state,source_revision,{},{},total_count,eligible_count,root_local_id,source_hash IS NULL FROM {} WHERE generation_id=?1",blob_projection("source_hash",32,true),blob_projection("config_hash",32,true),table.names.generations)
+    // Columns 11..15 are the four Format-7 build parameters, projected through
+    // the pre-copy typeof guard so a tampered payload fails closed as SQL NULL.
+    format!("SELECT job_id,state,source_revision,{},{},total_count,eligible_count,root_local_id,source_hash IS NULL,{},{},{},{} FROM {} WHERE generation_id=?1",blob_projection("source_hash",32,true),blob_projection("config_hash",32,true),int_projection("degree"),int_projection("build_list_size"),int_projection("alpha_bits"),int_projection("quantization"),table.names.generations)
 }
 /// The one metadata projection read by both the anchor and retained readers.
 pub(crate) fn metadata_sql(table: &DiskAnnTable) -> String {
@@ -1077,9 +1112,10 @@ impl DiskAnnTable {
         if vector_bytes > i32::MAX as usize {
             return Err(too_big("DiskANN vector exceeds SQLite BLOB length limit"));
         }
-        // Format 6 stores four-byte `native_local_id` slots, so the whole-row
-        // adjacency cap is a quarter of the Format-5 (id, entry) pair list.
-        let adjacency_bytes = checked_product(options.physical_degree(), 4, "adjacency")?;
+        // Format 7 stores four-byte `native_local_id` slots. The whole-row
+        // adjacency cap is per generation (`Generation::build`), so the table
+        // itself carries no baked degree: the DDL ceiling is MAX_ADJACENCY_BYTES
+        // and every read enforces the exact `physical_degree * 4` bound.
         let descriptor = descriptor(&space, &options);
         let handle = Self {
             connection,
@@ -1088,7 +1124,6 @@ impl DiskAnnTable {
             options,
             descriptor,
             vector_bytes,
-            adjacency_bytes,
             writer: RefCell::new(WriterStatements::new()),
             query_stmts: RefCell::new(QueryStatements::new()),
             nav_cache: RefCell::new(None),
@@ -1166,6 +1201,19 @@ impl DiskAnnTable {
     /// a leased anchor held by an open cursor becomes unreusable at once.
     pub(crate) fn evict_query_statements(&self) -> bool {
         self.query_stmts.borrow_mut().evict()
+    }
+    /// Evicts the retained readers when they describe a different generation.
+    ///
+    /// One short borrow covers the whole decision, so a caller that just observed
+    /// a new `published_generation` can never hit a `RefCell` double borrow
+    /// between checking `generation_id()` and evicting. Returns whether an
+    /// eviction actually happened (which is exactly when the Tier-B epoch moved).
+    pub(crate) fn evict_query_statements_if_generation_ne(&self, id: u64) -> bool {
+        let mut pool = self.query_stmts.borrow_mut();
+        if pool.generation_id() == Some(id) {
+            return false;
+        }
+        pool.evict()
     }
     /// Returns one cursor's metadata anchor to the retained pool.
     ///
@@ -1413,6 +1461,7 @@ impl DiskAnnTable {
         Ok(metadata)
     }
     fn validate_generation_identities(&self, m: &Metadata) -> Result<()> {
+        let mut candidate: Option<Generation> = None;
         for (id, state) in [(m.published_generation, 1), (m.candidate_generation, 0)] {
             if let Some(id) = id {
                 let g = self.read_generation(id)?;
@@ -1426,6 +1475,8 @@ impl DiskAnnTable {
                     if let Some(root) = g.root_local_id {
                         self.read_graph_node(&g, root)?;
                     }
+                } else {
+                    candidate = Some(g);
                 }
             }
         }
@@ -1438,6 +1489,74 @@ impl DiskAnnTable {
             {
                 return Err(corrupt("DiskANN active job binding/cutoff mismatch"));
             }
+            // The candidate generation and its job must describe ONE build: the
+            // same digest and the same bit-exact parameters. Each row already
+            // proved its own columns hash to its own config_hash, so this closes
+            // the split-tamper window where both are individually consistent.
+            let g = candidate.ok_or_else(|| corrupt("DiskANN candidate generation is missing"))?;
+            if g.config_hash != j.config_hash || !g.build.same_bits(&j.build) {
+                return Err(corrupt("DiskANN candidate/job build config mismatch"));
+            }
+        }
+        Ok(())
+    }
+    /// Reads and validates one durable build-parameter row.
+    ///
+    /// Every column arrives through `int_projection`, so a non-INTEGER corrupt
+    /// payload is SQL NULL here and `nonnegative` fails closed before any bytes
+    /// are copied. The decoded parameters are then range-checked exactly like a
+    /// `CREATE VIRTUAL TABLE` declaration and re-validated against this table's
+    /// metric/dimension caps.
+    fn read_build_params(
+        &self,
+        s: &Statement<'_>,
+        degree_column: usize,
+        build_list_size_column: usize,
+        alpha_bits_column: usize,
+        quantization_column: usize,
+    ) -> Result<DiskAnnBuildParams> {
+        let degree = usize::try_from(nonnegative(s, degree_column, "build degree")?)
+            .map_err(|_| corrupt("DiskANN persisted build degree"))?;
+        let build_list_size =
+            usize::try_from(nonnegative(s, build_list_size_column, "build list size")?)
+                .map_err(|_| corrupt("DiskANN persisted build list size"))?;
+        let alpha_bits = u32::try_from(nonnegative(s, alpha_bits_column, "alpha bits")?)
+            .ok()
+            .filter(|bits| (MIN_ALPHA_BITS..=MAX_ALPHA_BITS).contains(bits))
+            .ok_or_else(|| corrupt("DiskANN persisted build alpha is out of range"))?;
+        let quantization = u8::try_from(nonnegative(s, quantization_column, "quantization tag")?)
+            .ok()
+            .and_then(QuantizationMode::from_tag)
+            .ok_or_else(|| corrupt("DiskANN persisted quantization tag is unknown"))?;
+        let build = DiskAnnBuildParams {
+            degree,
+            build_list_size,
+            alpha: f32::from_bits(alpha_bits),
+            quantization,
+        };
+        build
+            .validate(
+                self.options.max_visits,
+                self.space.dim,
+                self.space.distance_type == DistanceType::Cosine,
+            )
+            .map_err(|message| corrupt(format!("DiskANN persisted build parameters: {message}")))?;
+        Ok(build)
+    }
+    /// Proves one row's persisted parameters still hash to its `config_hash`.
+    ///
+    /// The digest is the same `BuildConfig::digest` the claim/build/import/
+    /// publish fence compares, so a split-tampered row can never be served or
+    /// continued even when each column individually looks valid.
+    fn bind_generation_build(
+        &self,
+        build: &DiskAnnBuildParams,
+        config_hash: &[u8; 32],
+    ) -> Result<()> {
+        if jobs::build_config_for(self, build).digest() != *config_hash {
+            return Err(corrupt(
+                "DiskANN persisted build parameters do not match config_hash",
+            ));
         }
         Ok(())
     }
@@ -1455,6 +1574,9 @@ impl DiskAnnTable {
         if s.step()? != Step::Row {
             return Err(corrupt("DiskANN referenced generation is missing"));
         }
+        // Columns 11..15: the generation's own Format-7 build parameters, read
+        // through the pre-copy typeof guard and range-checked before use.
+        let build = self.read_build_params(s, 11, 12, 13, 14)?;
         let g = Generation {
             generation_id: id,
             job_id: nonnegative(s, 0, "generation job")?,
@@ -1475,7 +1597,9 @@ impl DiskAnnTable {
             total_count: nonnegative(s, 7, "total count")?,
             eligible_count: nonnegative(s, 8, "eligible count")?,
             root_local_id: optional_id(s, 9, "frozen root")?,
+            build,
         };
+        self.bind_generation_build(&g.build, &g.config_hash)?;
         if g.job_id == 0
             || g.state > 2
             || (g.state == 1 && g.source_hash.is_none())
@@ -1504,12 +1628,27 @@ impl DiskAnnTable {
         // bounded integer cast the schema CHECK enforces.
         let local_id =
             u32::try_from(id).map_err(|_| corrupt("DiskANN local node ID exceeds generation"))?;
+        // The retained SLOT_GRAPH_NODE statement has one SQL text, so the
+        // generation's exact adjacency bound is a parameter (`?2`) instead of
+        // baked text: a higher-degree generation reuses the same slot safely.
+        let physical_degree = g.build.physical_degree();
+        let max_adjacency = checked_product(physical_degree, 4, "adjacency")?;
+        // The DDL ceiling is the fixed `MAX_ADJACENCY_BYTES`; a generation's own
+        // bound must never exceed it, or the table could store a row the shadow
+        // table's CHECK rejects. `DiskAnnBuildParams::validate` already caps the
+        // degree, so this is the fail-closed cross-check of that invariant.
+        if max_adjacency > MAX_ADJACENCY_BYTES {
+            return Err(corrupt(
+                "DiskANN generation adjacency exceeds MAX_ADJACENCY_BYTES",
+            ));
+        }
         self.with_writer(
             SLOT_GRAPH_NODE,
             || graph_node_sql(self),
             |s| {
                 s.bind_i64(1, pack_gen_key(g.generation_id, local_id)?)?;
-                self.graph_node_row(g, id, s)
+                s.bind_i64(2, checked_id(max_adjacency as u64)?)?;
+                self.graph_node_row(g, id, physical_degree, max_adjacency, s)
             },
         )
     }
@@ -1517,6 +1656,8 @@ impl DiskAnnTable {
         &self,
         g: &Generation,
         id: u64,
+        physical_degree: usize,
+        max_adjacency: usize,
         s: &mut Statement<'static>,
     ) -> Result<GraphNodeRecord> {
         if s.step()? != Step::Row {
@@ -1548,8 +1689,8 @@ impl DiskAnnTable {
         let root = u32::try_from(g.total_count)
             .map_err(|_| corrupt("DiskANN generation root exceeds the local ID range"))?;
         let neighbors = decode_u32_ids(
-            &bounded_blob(s, 4, 5, self.adjacency_bytes, false, "neighbors")?,
-            self.options.physical_degree(),
+            &bounded_blob(s, 4, 5, max_adjacency, false, "neighbors")?,
+            physical_degree,
             Some(local_id),
             root,
         )?;
@@ -1577,6 +1718,9 @@ impl DiskAnnTable {
         if s.step()? != Step::Row {
             return Err(corrupt("DiskANN active job is missing"));
         }
+        // Columns 26..30: the job's own Format-7 build parameters, read through
+        // the pre-copy typeof guard and range-checked before use.
+        let build = self.read_build_params(s, 26, 27, 28, 29)?;
         let j = Job {
             job_id: id,
             generation_id: nonnegative(s, 0, "job generation")?,
@@ -1632,11 +1776,13 @@ impl DiskAnnTable {
                 }
                 Some(s.column_i64(22)?)
             },
+            build,
         };
-        // Every graph node plus the one shared quantizer plan's maximum stored code
-        // rows bound both staged cursors; the 1-row overflow fallback only shrinks
-        // the real unit count below this trusted upper bound.
-        let max_units = import::max_units(self, j.expected_count)?;
+        self.bind_generation_build(&j.build, &j.config_hash)?;
+        // Every graph node plus this job's own quantizer plan's maximum stored
+        // code rows bound both staged cursors; a 1-row overflow fallback only
+        // shrinks the real unit count below this trusted upper bound.
+        let max_units = import::max_units_for(self, j.build.quantization, j.expected_count)?;
         if j.job_id == 0
             || j.generation_id == 0
             || j.generation_id > MAX_GENERATION_ID
@@ -2577,7 +2723,6 @@ mod nav_cache_lease_tests {
             options: DiskAnnOptions::default(),
             descriptor: serde_json::Value::Null,
             vector_bytes: 32,
-            adjacency_bytes: 32,
             writer: RefCell::new(WriterStatements::new()),
             query_stmts: RefCell::new(QueryStatements::new()),
             nav_cache: RefCell::new(None),
@@ -2724,7 +2869,6 @@ mod query_statement_tests {
             options: DiskAnnOptions::default(),
             descriptor: serde_json::Value::Null,
             vector_bytes: 32,
-            adjacency_bytes: 32,
             writer: RefCell::new(WriterStatements::new()),
             query_stmts: RefCell::new(QueryStatements::new()),
             nav_cache: RefCell::new(None),
@@ -2802,6 +2946,68 @@ mod query_statement_tests {
         #[cfg(debug_assertions)]
         assert_eq!(gauge(), before);
         assert!(!pool.evict(), "an empty pool reports no eviction");
+    }
+
+    #[test]
+    fn format7_projections_pin_build_parameters_and_the_adjacency_parameter() {
+        let table = stub();
+        // Both durable records project the four build parameters contiguously and
+        // in this order: the row readers address them by index.
+        let tail = ["degree", "build_list_size", "alpha_bits", "quantization"]
+            .map(int_projection)
+            .join(",");
+        let generations = generation_sql(&table);
+        assert!(generations.contains(&tail), "{generations}");
+        assert!(
+            generations.ends_with("FROM \"main\".\"v_diskann_generations\" WHERE generation_id=?1")
+        );
+        let jobs = job_sql(&table);
+        assert!(jobs.contains(&tail), "{jobs}");
+        assert!(jobs.ends_with("FROM \"main\".\"v_diskann_jobs\" WHERE job_id=?1"));
+        // One retained node slot serves every generation: the adjacency bound is
+        // bound as ?2 instead of appearing in the SQL text.
+        let node = graph_node_sql(&table);
+        assert!(
+            node.contains("CASE WHEN typeof(neighbors)='blob' THEN length(neighbors) ELSE -1 END")
+        );
+        assert!(node.contains("length(neighbors)<=?2"));
+        assert!(!node.contains(&format!("<={}", crate::index_options::MAX_ADJACENCY_BYTES)));
+        assert!(node.ends_with("FROM \"main\".\"v_diskann_graph_nodes\" WHERE node_key=?1"));
+    }
+    #[test]
+    fn generation_tracking_evicts_only_on_a_published_generation_switch() {
+        let _guard = gauge_lock();
+        let table = stub();
+        #[cfg(debug_assertions)]
+        let before = gauge();
+        {
+            let mut pool = table.query_statements();
+            pool.set_admitted_cap(usize::MAX);
+            assert_eq!(
+                pool.generation_id(),
+                None,
+                "a fresh pool names no generation"
+            );
+            assert!(pool.try_admit_within_cap(QSLOT_NODE_EXPAND, retained(120)));
+            pool.set_generation_id(7);
+            assert_eq!(pool.generation_id(), Some(7));
+        }
+        // The same generation keeps every retained reader exactly as it is.
+        assert!(!table.evict_query_statements_if_generation_ne(7));
+        assert_eq!(table.query_statements().aggregate(), 120);
+        #[cfg(debug_assertions)]
+        assert_eq!(gauge(), before + 1);
+        // A new published generation evicts them and forgets the id, so the
+        // next commit re-prepares with that generation's own bounds and shape.
+        assert!(table.evict_query_statements_if_generation_ne(8));
+        assert_eq!(table.query_statements().aggregate(), 0);
+        assert_eq!(table.query_statements().generation_id(), None);
+        assert_eq!(table.query_statements().admitted_cap(), 0);
+        // An already-empty pool reports no eviction, so the Debug counter and
+        // the Tier-B epoch are advanced only by a real finalize.
+        assert!(!table.evict_query_statements_if_generation_ne(8));
+        #[cfg(debug_assertions)]
+        assert_eq!(gauge(), before);
     }
 
     #[test]

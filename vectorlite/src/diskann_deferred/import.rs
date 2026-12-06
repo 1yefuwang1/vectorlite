@@ -10,6 +10,7 @@ use crate::diskann_worker::{
     CandidateHandle, CandidateManifest, CandidateSessions, CodeChunk, Format6CandidateChunk,
     Format6ChunkNode, WorkerError, WorkerErrorKind,
 };
+use crate::index_options::{physical_degree, QuantizationMode};
 
 fn worker_error(e: WorkerError) -> IndexError {
     let message = e.to_string();
@@ -43,9 +44,16 @@ fn node_units(population: u64) -> Result<u64> {
         .ok_or_else(|| too_big("DiskANN candidate node units"))
 }
 /// The single shared quantizer plan, mapped onto this module's SQL error surface.
-fn quantizer_plan(table: &DiskAnnTable, population: u64) -> Result<QuantizerPlan> {
+///
+/// The quantization mode is the job's own resolved parameter, not the table
+/// declaration: a maintenance override may change it per generation.
+fn quantizer_plan(
+    table: &DiskAnnTable,
+    quantization: QuantizationMode,
+    population: u64,
+) -> Result<QuantizerPlan> {
     resolve_quantizer_plan(
-        table.options().quantization,
+        quantization,
         table.space().dim,
         match table.space().distance_type {
             DistanceType::Cosine => BuildMetric::CosineNormalized,
@@ -67,8 +75,12 @@ fn quantizer_plan(table: &DiskAnnTable, population: u64) -> Result<QuantizerPlan
 /// 'job_row' and 'publish' both re-derive this bound through the one shared
 /// resolver, so neither a durable cursor nor a candidate-provided unit count can
 /// exceed what the resolver can actually store.
-pub(crate) fn max_units(table: &DiskAnnTable, population: u64) -> Result<u64> {
-    let plan = quantizer_plan(table, population)?;
+pub(crate) fn max_units_for(
+    table: &DiskAnnTable,
+    quantization: QuantizationMode,
+    population: u64,
+) -> Result<u64> {
+    let plan = quantizer_plan(table, quantization, population)?;
     node_units(population)?
         .checked_add(u64::from(plan.max_code_row_count))
         .ok_or_else(|| too_big("DiskANN candidate unit bound"))
@@ -217,9 +229,9 @@ fn early_exhaustion(input: &CandidateInput) -> bool {
     input.is_empty() && input.cursor() < input.manifest.total_units()
 }
 fn candidate_record_bytes(degree: usize, dimension: usize) -> Result<usize> {
-    let physical = (degree as f32 * 1.3) as usize;
-    // Format 6 adjacency is four bytes per 'native_local_id' slot.
-    checked_product(physical, 4, "candidate adjacency")?
+    // Format 7 adjacency is four bytes per 'native_local_id' slot, and the
+    // physical degree has exactly ONE shared definition in 'index_options'.
+    checked_product(physical_degree(degree), 4, "candidate adjacency")?
         .checked_add(checked_product(dimension, 4, "candidate vector")?)
         .and_then(|n| n.checked_add(96))
         .ok_or_else(|| too_big("candidate chunk bytes"))
@@ -251,8 +263,8 @@ fn verify(table: &DiskAnnTable, input: &CandidateInput) -> Result<Job> {
     let j = jobs::bound(table, &input.binding)?;
     let m = &input.manifest;
     let nodes = node_units(j.expected_count)?;
-    let config = jobs::build_config(table);
-    let plan = quantizer_plan(table, j.expected_count)?;
+    let config = jobs::build_config_for(table, &j.build);
+    let plan = quantizer_plan(table, j.build.quantization, j.expected_count)?;
     if u64::from(m.population) != j.expected_count
         || u64::from(m.node_count) != nodes
         || m.root.map(u64::from)
@@ -396,10 +408,11 @@ fn encode_adjacency(node: &Format6ChunkNode, maximum: usize, root: u32) -> Resul
     }
     encode_u32_ids(&node.neighbors, maximum, Some(node.local_id), root)
 }
-fn adjacency(table: &DiskAnnTable, j: &Job, node: &Format6ChunkNode) -> Result<Vec<u8>> {
+/// Encodes one node's adjacency under THIS job's physical degree.
+fn adjacency(j: &Job, node: &Format6ChunkNode) -> Result<Vec<u8>> {
     let root = u32::try_from(j.expected_count)
         .map_err(|_| corrupt("DiskANN generation root exceeds the local ID range"))?;
-    encode_adjacency(node, table.options().physical_degree(), root)
+    encode_adjacency(node, j.build.physical_degree(), root)
 }
 fn advance(
     table: &DiskAnnTable,
@@ -467,7 +480,7 @@ pub(crate) fn import_step(table: &DiskAnnTable, input: &CandidateInput) -> Resul
                     return Err(corrupt("DiskANN import order"));
                 }
                 let mapped_row = map_node(table, &j, node, &mut mapped)?;
-                let adj = adjacency(table, &j, node)?;
+                let adj = adjacency(&j, node)?;
                 if let Some((entry, rowid)) = mapped_row {
                     let statement = live.begin(table.connection())?;
                     statement.bind_i64(1, pack_gen_key(j.generation_id, node.local_id)?)?;
@@ -548,7 +561,7 @@ pub(crate) fn validate_step(table: &DiskAnnTable, input: &CandidateInput) -> Res
     let mut next = j.validation_cursor;
     // One statement for the whole bounded chunk, prepared at most once per call.
     let mut mapped_statement = jobs::LoopStatement::new(map_sql(table.names()));
-    let max_adj = checked_product(table.options().physical_degree(), 4, "validation adjacency")?;
+    let max_adj = checked_product(j.build.physical_degree(), 4, "validation adjacency")?;
     let mut rows = jobs::LoopStatement::new(node_validate_sql(
         table.names(),
         max_adj,
@@ -563,7 +576,7 @@ pub(crate) fn validate_step(table: &DiskAnnTable, input: &CandidateInput) -> Res
                     return Err(corrupt("DiskANN validation order"));
                 }
                 let mapped = map_node(table, &j, node, &mut mapped_statement)?;
-                let expected = adjacency(table, &j, node)?;
+                let expected = adjacency(&j, node)?;
                 let s = rows.begin(table.connection())?;
                 s.bind_i64(1, pack_gen_key(j.generation_id, node.local_id)?)?;
                 if s.step()? != Step::Row {
@@ -726,12 +739,16 @@ pub(crate) fn publish(
     total_units: u64,
 ) -> Result<Job> {
     let j = jobs::bound(table, b)?;
-    let bound = max_units(table, j.expected_count)?;
+    let bound = max_units_for(table, j.build.quantization, j.expected_count)?;
     if !publish_ready(&j, candidate_hash, total_units, bound) {
         return Err(jobs::stale(
             "publication requires fully validated candidate",
         ));
     }
+    // Defense in depth before ANY state mutation: a job that was prepared when
+    // the budget admitted it may still be unservable if the runtime cache_bytes
+    // shrank. Failing here preserves the prior serving publication intact.
+    crate::diskann_query::admit_override_query_budget(table, &j.build)?;
     assert_retired_count(table, j.generation_id)?;
     if let Some(old) = j.parent_generation {
         let mut s = table.connection().prepare(&format!(
@@ -774,7 +791,7 @@ pub(crate) fn publish(
 mod tests {
     use super::*;
     use crate::diskann_worker::{Digest32, RebuildCause};
-    use crate::index_options::QuantizationMode;
+    use crate::index_options::{DiskAnnBuildParams, DiskAnnOptions, QuantizationMode};
 
     /// Renders one 'VALUES' row the way SQLite sees it: '?N' takes the parameter
     /// bound for this iteration, 'NULL' is SQL NULL and an integer stays literal.
@@ -1217,6 +1234,7 @@ mod tests {
             config_hash: [2; 32],
             candidate_hash: candidate,
             failure_code: None,
+            build: DiskAnnBuildParams::from_options(&DiskAnnOptions::default()),
         };
         // 4 graph nodes + 3 code rows is the exact validated count, and 4 + 3 <= 7.
         assert!(publish_ready(&job(VALIDATED, 7, 7, Some(hash)), hash, 7, 7));

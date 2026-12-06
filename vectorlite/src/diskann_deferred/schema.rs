@@ -1,4 +1,4 @@
-//! Format6 durable layouts. No triggers, foreign keys, or recovery on open.
+//! Format7 durable layouts. No triggers, foreign keys, or recovery on open.
 use super::*;
 
 pub(super) struct Layout {
@@ -12,7 +12,7 @@ pub(super) struct Layout {
 
 pub(super) const LAYOUTS: &[Layout] = &[
  Layout { suffix:"diskann_meta", without_rowid:false, unique:&[],
- definition:"singleton INTEGER PRIMARY KEY CHECK(singleton=1),format_version INTEGER NOT NULL CHECK(format_version=6),instance_id BLOB NOT NULL CHECK(length(instance_id)=16),descriptor BLOB NOT NULL,revision INTEGER NOT NULL CHECK(revision>=0),next_entry_id INTEGER NOT NULL CHECK(next_entry_id>=1),next_job_id INTEGER NOT NULL CHECK(next_job_id>=1),next_generation_id INTEGER NOT NULL CHECK(next_generation_id>=1),canonical_count INTEGER NOT NULL CHECK(canonical_count>=0),retired_count INTEGER NOT NULL CHECK(retired_count>=0),published_generation INTEGER CHECK(published_generation>=1),candidate_generation INTEGER CHECK(candidate_generation>=1),active_job INTEGER CHECK(active_job>=1),next_fence INTEGER NOT NULL CHECK(next_fence>=1),cleanup_entry_id INTEGER NOT NULL CHECK(cleanup_entry_id>=0 AND cleanup_entry_id<next_entry_id)",
+ definition:"singleton INTEGER PRIMARY KEY CHECK(singleton=1),format_version INTEGER NOT NULL CHECK(format_version=7),instance_id BLOB NOT NULL CHECK(length(instance_id)=16),descriptor BLOB NOT NULL,revision INTEGER NOT NULL CHECK(revision>=0),next_entry_id INTEGER NOT NULL CHECK(next_entry_id>=1),next_job_id INTEGER NOT NULL CHECK(next_job_id>=1),next_generation_id INTEGER NOT NULL CHECK(next_generation_id>=1),canonical_count INTEGER NOT NULL CHECK(canonical_count>=0),retired_count INTEGER NOT NULL CHECK(retired_count>=0),published_generation INTEGER CHECK(published_generation>=1),candidate_generation INTEGER CHECK(candidate_generation>=1),active_job INTEGER CHECK(active_job>=1),next_fence INTEGER NOT NULL CHECK(next_fence>=1),cleanup_entry_id INTEGER NOT NULL CHECK(cleanup_entry_id>=0 AND cleanup_entry_id<next_entry_id)",
  columns:&[("singleton","INTEGER",0,1),("format_version","INTEGER",1,0),("instance_id","BLOB",1,0),("descriptor","BLOB",1,0),("revision","INTEGER",1,0),("next_entry_id","INTEGER",1,0),("next_job_id","INTEGER",1,0),("next_generation_id","INTEGER",1,0),("canonical_count","INTEGER",1,0),("retired_count","INTEGER",1,0),("published_generation","INTEGER",0,0),("candidate_generation","INTEGER",0,0),("active_job","INTEGER",0,0),("next_fence","INTEGER",1,0),("cleanup_entry_id","INTEGER",1,0)] },
  Layout {suffix:"diskann_entries",without_rowid:false,unique:&[],
  definition:"entry_id INTEGER PRIMARY KEY CHECK(entry_id>=1),public_rowid INTEGER NOT NULL CHECK(public_rowid>=0),created_revision INTEGER NOT NULL CHECK(created_revision>=1),retired_revision INTEGER CHECK(retired_revision>created_revision),vector BLOB NOT NULL CHECK(length(vector)={vector_bytes})",
@@ -21,10 +21,10 @@ pub(super) const LAYOUTS: &[Layout] = &[
  definition:"public_rowid INTEGER PRIMARY KEY CHECK(public_rowid>=0),entry_id INTEGER NOT NULL UNIQUE CHECK(entry_id>=1)",
  columns:&[("public_rowid","INTEGER",0,1),("entry_id","INTEGER",1,0)]},
  Layout {suffix:"diskann_generations",without_rowid:false,unique:&[],
- definition:"generation_id INTEGER PRIMARY KEY CHECK(generation_id>=1 AND generation_id<=2147483647),job_id INTEGER NOT NULL CHECK(job_id>=1),state INTEGER NOT NULL CHECK(state IN (0,1,2)),source_revision INTEGER NOT NULL CHECK(source_revision>=0),source_hash BLOB CHECK(source_hash IS NULL OR length(source_hash)=32),config_hash BLOB NOT NULL CHECK(length(config_hash)=32),total_count INTEGER NOT NULL CHECK(total_count>=0 AND total_count<=4294967294),eligible_count INTEGER NOT NULL CHECK(eligible_count>=0 AND eligible_count<=total_count),root_local_id INTEGER,CHECK(state!=1 OR source_hash IS NOT NULL),CHECK((total_count=0 AND root_local_id IS NULL) OR (total_count>0 AND root_local_id=total_count))",
- columns:&[("generation_id","INTEGER",0,1),("job_id","INTEGER",1,0),("state","INTEGER",1,0),("source_revision","INTEGER",1,0),("source_hash","BLOB",0,0),("config_hash","BLOB",1,0),("total_count","INTEGER",1,0),("eligible_count","INTEGER",1,0),("root_local_id","INTEGER",0,0)]},
+ definition:"generation_id INTEGER PRIMARY KEY CHECK(generation_id>=1 AND generation_id<=2147483647),job_id INTEGER NOT NULL CHECK(job_id>=1),state INTEGER NOT NULL CHECK(state IN (0,1,2)),source_revision INTEGER NOT NULL CHECK(source_revision>=0),source_hash BLOB CHECK(source_hash IS NULL OR length(source_hash)=32),config_hash BLOB NOT NULL CHECK(length(config_hash)=32),total_count INTEGER NOT NULL CHECK(total_count>=0 AND total_count<=4294967294),eligible_count INTEGER NOT NULL CHECK(eligible_count>=0 AND eligible_count<=total_count),root_local_id INTEGER,degree INTEGER NOT NULL CHECK(degree>=2 AND degree<=10000),build_list_size INTEGER NOT NULL CHECK(build_list_size>=1 AND build_list_size<=4294967295),alpha_bits INTEGER NOT NULL CHECK(alpha_bits>=1065353216 AND alpha_bits<=2139095039),quantization INTEGER NOT NULL CHECK(quantization BETWEEN 0 AND 4),CHECK(state!=1 OR source_hash IS NOT NULL),CHECK((total_count=0 AND root_local_id IS NULL) OR (total_count>0 AND root_local_id=total_count))",
+ columns:&[("generation_id","INTEGER",0,1),("job_id","INTEGER",1,0),("state","INTEGER",1,0),("source_revision","INTEGER",1,0),("source_hash","BLOB",0,0),("config_hash","BLOB",1,0),("total_count","INTEGER",1,0),("eligible_count","INTEGER",1,0),("root_local_id","INTEGER",0,0),("degree","INTEGER",1,0),("build_list_size","INTEGER",1,0),("alpha_bits","INTEGER",1,0),("quantization","INTEGER",1,0)]},
  Layout {suffix:"diskann_graph_nodes",without_rowid:false,unique:&[&["generation_id","entry_id"]],
- definition:"node_key INTEGER PRIMARY KEY CHECK(node_key>=4294967296),generation_id INTEGER NOT NULL CHECK(generation_id>=1 AND generation_id<=2147483647),native_local_id INTEGER NOT NULL CHECK(native_local_id>=0 AND native_local_id<=4294967294),entry_id INTEGER CHECK(entry_id>=1),public_rowid INTEGER CHECK(public_rowid>=0),state INTEGER NOT NULL CHECK(state IN (0,2)),neighbors BLOB NOT NULL CHECK(typeof(neighbors)='blob' AND length(neighbors)<={adjacency_bytes} AND length(neighbors)%4=0),vector BLOB CHECK(vector IS NULL OR (typeof(vector)='blob' AND length(vector)={vector_bytes})),UNIQUE(generation_id,entry_id),CHECK(node_key=(generation_id*4294967296)+native_local_id),CHECK((state=0 AND entry_id IS NOT NULL AND public_rowid IS NOT NULL AND vector IS NULL) OR (state=2 AND entry_id IS NULL AND public_rowid IS NULL AND typeof(vector)='blob' AND length(vector)={vector_bytes}))",
+ definition:"node_key INTEGER PRIMARY KEY CHECK(node_key>=4294967296),generation_id INTEGER NOT NULL CHECK(generation_id>=1 AND generation_id<=2147483647),native_local_id INTEGER NOT NULL CHECK(native_local_id>=0 AND native_local_id<=4294967294),entry_id INTEGER CHECK(entry_id>=1),public_rowid INTEGER CHECK(public_rowid>=0),state INTEGER NOT NULL CHECK(state IN (0,2)),neighbors BLOB NOT NULL CHECK(typeof(neighbors)='blob' AND length(neighbors)<=52000 AND length(neighbors)%4=0),vector BLOB CHECK(vector IS NULL OR (typeof(vector)='blob' AND length(vector)={vector_bytes})),UNIQUE(generation_id,entry_id),CHECK(node_key=(generation_id*4294967296)+native_local_id),CHECK((state=0 AND entry_id IS NOT NULL AND public_rowid IS NOT NULL AND vector IS NULL) OR (state=2 AND entry_id IS NULL AND public_rowid IS NULL AND typeof(vector)='blob' AND length(vector)={vector_bytes}))",
  columns:&[("node_key","INTEGER",0,1),("generation_id","INTEGER",1,0),("native_local_id","INTEGER",1,0),("entry_id","INTEGER",0,0),("public_rowid","INTEGER",0,0),("state","INTEGER",1,0),("neighbors","BLOB",1,0),("vector","BLOB",0,0)]},
  Layout {suffix:"diskann_generation_codes",without_rowid:false,unique:&[],
  definition:"slab_key INTEGER PRIMARY KEY CHECK(slab_key>=4294967296),generation_id INTEGER NOT NULL CHECK(generation_id>=1 AND generation_id<=2147483647),slab_id INTEGER NOT NULL CHECK(slab_id>=0 AND slab_id<=4294967295),payload BLOB NOT NULL CHECK(typeof(payload)='blob' AND length(payload)>0 AND length(payload)<=3840),CHECK(slab_key=(generation_id*4294967296)+slab_id)",
@@ -33,8 +33,8 @@ pub(super) const LAYOUTS: &[Layout] = &[
  definition:"generation_id INTEGER NOT NULL CHECK(generation_id>=1 AND generation_id<=2147483647),entry_id INTEGER NOT NULL CHECK(entry_id>=1),native_local_id INTEGER NOT NULL CHECK(native_local_id>=0 AND native_local_id<=4294967294),PRIMARY KEY(generation_id,entry_id)",
  columns:&[("generation_id","INTEGER",1,1),("entry_id","INTEGER",1,2),("native_local_id","INTEGER",1,0)]},
  Layout {suffix:"diskann_jobs",without_rowid:false,unique:&[],
- definition:"job_id INTEGER PRIMARY KEY CHECK(job_id>=1),generation_id INTEGER NOT NULL CHECK(generation_id>=1 AND generation_id<=2147483647),parent_generation INTEGER CHECK(parent_generation>=1),cutoff_revision INTEGER NOT NULL CHECK(cutoff_revision>=0),fence INTEGER NOT NULL CHECK(fence>=1),owner_nonce BLOB CHECK(owner_nonce IS NULL OR length(owner_nonce)=16),phase INTEGER NOT NULL CHECK(phase BETWEEN 0 AND 6),expected_count INTEGER NOT NULL CHECK(expected_count>=0 AND expected_count<=4294967294),scan_entry_id INTEGER NOT NULL CHECK(scan_entry_id>=0),captured_count INTEGER NOT NULL CHECK(captured_count>=0 AND captured_count<=expected_count),import_cursor INTEGER NOT NULL CHECK(import_cursor>=0),validation_cursor INTEGER NOT NULL CHECK(validation_cursor>=0),cleanup_cursor INTEGER NOT NULL CHECK(cleanup_cursor>=0),source_hash BLOB CHECK(source_hash IS NULL OR length(source_hash)=32),config_hash BLOB NOT NULL CHECK(length(config_hash)=32),candidate_hash BLOB CHECK(candidate_hash IS NULL OR length(candidate_hash)=32),failure_code INTEGER,cutoff_entry_id INTEGER NOT NULL CHECK(cutoff_entry_id>=0),snapshot_chain BLOB NOT NULL CHECK(typeof(snapshot_chain)='blob' AND length(snapshot_chain)=32),CHECK(scan_entry_id<=cutoff_entry_id AND expected_count<=cutoff_entry_id)",
- columns:&[("job_id","INTEGER",0,1),("generation_id","INTEGER",1,0),("parent_generation","INTEGER",0,0),("cutoff_revision","INTEGER",1,0),("fence","INTEGER",1,0),("owner_nonce","BLOB",0,0),("phase","INTEGER",1,0),("expected_count","INTEGER",1,0),("scan_entry_id","INTEGER",1,0),("captured_count","INTEGER",1,0),("import_cursor","INTEGER",1,0),("validation_cursor","INTEGER",1,0),("cleanup_cursor","INTEGER",1,0),("source_hash","BLOB",0,0),("config_hash","BLOB",1,0),("candidate_hash","BLOB",0,0),("failure_code","INTEGER",0,0),("cutoff_entry_id","INTEGER",1,0),("snapshot_chain","BLOB",1,0)]},
+ definition:"job_id INTEGER PRIMARY KEY CHECK(job_id>=1),generation_id INTEGER NOT NULL CHECK(generation_id>=1 AND generation_id<=2147483647),parent_generation INTEGER CHECK(parent_generation>=1),cutoff_revision INTEGER NOT NULL CHECK(cutoff_revision>=0),fence INTEGER NOT NULL CHECK(fence>=1),owner_nonce BLOB CHECK(owner_nonce IS NULL OR length(owner_nonce)=16),phase INTEGER NOT NULL CHECK(phase BETWEEN 0 AND 6),expected_count INTEGER NOT NULL CHECK(expected_count>=0 AND expected_count<=4294967294),scan_entry_id INTEGER NOT NULL CHECK(scan_entry_id>=0),captured_count INTEGER NOT NULL CHECK(captured_count>=0 AND captured_count<=expected_count),import_cursor INTEGER NOT NULL CHECK(import_cursor>=0),validation_cursor INTEGER NOT NULL CHECK(validation_cursor>=0),cleanup_cursor INTEGER NOT NULL CHECK(cleanup_cursor>=0),source_hash BLOB CHECK(source_hash IS NULL OR length(source_hash)=32),config_hash BLOB NOT NULL CHECK(length(config_hash)=32),candidate_hash BLOB CHECK(candidate_hash IS NULL OR length(candidate_hash)=32),failure_code INTEGER,cutoff_entry_id INTEGER NOT NULL CHECK(cutoff_entry_id>=0),snapshot_chain BLOB NOT NULL CHECK(typeof(snapshot_chain)='blob' AND length(snapshot_chain)=32),degree INTEGER NOT NULL CHECK(degree>=2 AND degree<=10000),build_list_size INTEGER NOT NULL CHECK(build_list_size>=1 AND build_list_size<=4294967295),alpha_bits INTEGER NOT NULL CHECK(alpha_bits>=1065353216 AND alpha_bits<=2139095039),quantization INTEGER NOT NULL CHECK(quantization BETWEEN 0 AND 4),CHECK(scan_entry_id<=cutoff_entry_id AND expected_count<=cutoff_entry_id)",
+ columns:&[("job_id","INTEGER",0,1),("generation_id","INTEGER",1,0),("parent_generation","INTEGER",0,0),("cutoff_revision","INTEGER",1,0),("fence","INTEGER",1,0),("owner_nonce","BLOB",0,0),("phase","INTEGER",1,0),("expected_count","INTEGER",1,0),("scan_entry_id","INTEGER",1,0),("captured_count","INTEGER",1,0),("import_cursor","INTEGER",1,0),("validation_cursor","INTEGER",1,0),("cleanup_cursor","INTEGER",1,0),("source_hash","BLOB",0,0),("config_hash","BLOB",1,0),("candidate_hash","BLOB",0,0),("failure_code","INTEGER",0,0),("cutoff_entry_id","INTEGER",1,0),("snapshot_chain","BLOB",1,0),("degree","INTEGER",1,0),("build_list_size","INTEGER",1,0),("alpha_bits","INTEGER",1,0),("quantization","INTEGER",1,0)]},
  Layout {suffix:"diskann_snapshot_map",without_rowid:true,unique:&[&["job_id","ordinal"],&["job_id","entry_id"]],
  definition:"job_id INTEGER NOT NULL CHECK(job_id>=1),ordinal INTEGER NOT NULL CHECK(ordinal>=0 AND ordinal<=4294967293),entry_id INTEGER NOT NULL CHECK(entry_id>=1),public_rowid INTEGER NOT NULL CHECK(public_rowid>=0),PRIMARY KEY(job_id,ordinal),UNIQUE(job_id,entry_id)",
  columns:&[("job_id","INTEGER",1,1),("ordinal","INTEGER",1,2),("entry_id","INTEGER",1,0),("public_rowid","INTEGER",1,0)]},
@@ -48,8 +48,7 @@ impl DiskAnnTable {
         for layout in LAYOUTS {
             let definition = layout
                 .definition
-                .replace("{vector_bytes}", &self.vector_bytes.to_string())
-                .replace("{adjacency_bytes}", &self.adjacency_bytes.to_string());
+                .replace("{vector_bytes}", &self.vector_bytes.to_string());
             self.connection.execute(&format!(
                 "CREATE TABLE {} ({}){}",
                 self.names.qualified(layout.suffix)?,
@@ -186,7 +185,7 @@ mod tests {
         assert_eq!(LAYOUTS.len(), 10);
         for (index, layout) in LAYOUTS.iter().enumerate() {
             assert!(!LAYOUTS[..index].iter().any(|l| l.suffix == layout.suffix));
-            assert!(layout.columns.len() <= 19);
+            assert!(layout.columns.len() <= 23);
             assert!(layout.unique.len() <= 2);
             for names in layout.unique {
                 assert!(names.len() <= 2);
@@ -245,9 +244,13 @@ mod tests {
             .contains("CHECK(node_key=(generation_id*4294967296)+native_local_id)"));
         assert!(graph.definition.contains("length(neighbors)%4=0"));
         // Four-byte neighbor slots: 32 neighbors is 128 B, not a 512 B pair list.
-        assert!(graph
-            .definition
-            .contains("length(neighbors)<={adjacency_bytes}"));
+        // The DDL ceiling is the FIXED MAX_ADJACENCY_BYTES cap, not the table's
+        // declared degree, so a maintenance override may later raise the degree.
+        assert!(graph.definition.contains("length(neighbors)<=52000"));
+        assert!(graph.definition.contains(&format!(
+            "length(neighbors)<={}",
+            crate::index_options::MAX_ADJACENCY_BYTES
+        )));
         // The vector column stays ROOT-ONLY: live rows carry no payload, so the
         // frozen root alone owns the inline blob.
         assert_eq!(graph.columns[7], ("vector", "BLOB", 0, 0));
@@ -317,9 +320,13 @@ mod tests {
                 "{suffix} must reject the zero generation id"
             );
         }
-        // The metadata row records the Format-6 version exactly once.
+        // The metadata row records the Format-7 version exactly once.
         let meta = LAYOUTS.iter().find(|l| l.suffix == "diskann_meta").unwrap();
-        assert!(meta.definition.contains("CHECK(format_version=6)"));
+        assert_eq!(FORMAT_VERSION, 7);
+        assert!(meta.definition.contains("CHECK(format_version=7)"));
+        assert!(meta
+            .definition
+            .contains(&format!("CHECK(format_version={FORMAT_VERSION})")));
     }
     #[test]
     fn immutable_original_labels_and_native_root_n_are_explicit() {
@@ -360,12 +367,39 @@ mod refinement_tests {
         assert!(meta.definition.contains("cleanup_entry_id<next_entry_id"));
         let jobs = LAYOUTS.iter().find(|l| l.suffix == "diskann_jobs").unwrap();
         assert_eq!(
-            &jobs.columns[17..],
+            &jobs.columns[17..19],
             &[
                 ("cutoff_entry_id", "INTEGER", 1, 0),
                 ("snapshot_chain", "BLOB", 1, 0)
             ]
         );
+        // Format 7 appends the four INTEGER build-parameter columns to BOTH
+        // durable build records so a maintenance override is persisted, never
+        // re-derived from the table declaration.
+        let build_columns = [
+            ("degree", "INTEGER", 1, 0),
+            ("build_list_size", "INTEGER", 1, 0),
+            ("alpha_bits", "INTEGER", 1, 0),
+            ("quantization", "INTEGER", 1, 0),
+        ];
+        assert_eq!(jobs.columns.len(), 23);
+        assert_eq!(&jobs.columns[19..], &build_columns);
+        let generations = LAYOUTS
+            .iter()
+            .find(|l| l.suffix == "diskann_generations")
+            .unwrap();
+        assert_eq!(generations.columns.len(), 13);
+        assert_eq!(&generations.columns[9..], &build_columns);
+        for layout in [jobs, generations] {
+            for check in [
+                "degree INTEGER NOT NULL CHECK(degree>=2 AND degree<=10000)",
+                "build_list_size INTEGER NOT NULL CHECK(build_list_size>=1 AND build_list_size<=4294967295)",
+                "alpha_bits INTEGER NOT NULL CHECK(alpha_bits>=1065353216 AND alpha_bits<=2139095039)",
+                "quantization INTEGER NOT NULL CHECK(quantization BETWEEN 0 AND 4)",
+            ] {
+                assert!(layout.definition.contains(check), "{}", layout.suffix);
+            }
+        }
         assert!(jobs.definition.contains("scan_entry_id<=cutoff_entry_id"));
         assert!(jobs.definition.contains("expected_count<=cutoff_entry_id"));
         assert!(jobs

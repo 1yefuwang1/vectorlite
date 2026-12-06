@@ -144,20 +144,39 @@ pub(crate) fn job(table: &DiskAnnTable, id: u64) -> Result<Job> {
     finish?;
     Ok(j)
 }
-pub(crate) fn build_config(table: &DiskAnnTable) -> BuildConfig {
+/// The native build configuration one generation is built with.
+///
+/// Only table-level facts (dimension, metric) come from the declaration; the
+/// four build parameters come from the resolved per-job override, so the digest
+/// this returns is the job's exact `config_hash`.
+pub(crate) fn build_config_for(table: &DiskAnnTable, params: &DiskAnnBuildParams) -> BuildConfig {
     BuildConfig {
         dimension: table.space().dim,
         metric: match table.space().distance_type {
             DistanceType::Cosine => BuildMetric::CosineNormalized,
             _ => BuildMetric::L2Squared,
         },
-        max_degree: table.options().degree,
-        construction_l: table.options().build_list_size,
-        alpha: table.options().alpha,
+        max_degree: params.degree,
+        construction_l: params.build_list_size,
+        alpha: params.alpha,
         seed: 42,
         workers: 1,
-        quantization: table.options().quantization,
+        quantization: params.quantization,
     }
+}
+/// Validates one resolved override and checks it is still query-admissible.
+///
+/// Both checks are fail-closed and side-effect free: the caller runs this before
+/// any SQL mutation, and `prepare` runs it again inside the carrier.
+pub(crate) fn validate_params(table: &DiskAnnTable, params: &DiskAnnBuildParams) -> Result<()> {
+    params
+        .validate(
+            table.options().max_visits,
+            table.space().dim,
+            table.space().distance_type == DistanceType::Cosine,
+        )
+        .map_err(|message| IndexError::new(format!("DiskANN build parameters: {message}")))?;
+    crate::diskann_query::admit_override_query_budget(table, params)
 }
 /// Persist only a public digest output, never SHA implementation-private state.
 pub(crate) fn chain_header(config: [u8; 32], revision: u64, cutoff: u64, count: u64) -> [u8; 32] {
@@ -196,7 +215,10 @@ fn generation_allocator(next_generation_id: u64) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn prepare(table: &DiskAnnTable) -> Result<Job> {
+pub(crate) fn prepare(table: &DiskAnnTable, params: DiskAnnBuildParams) -> Result<Job> {
+    // The override is re-validated here, inside the carrier, so no caller can
+    // allocate a job whose graph could never be built or served.
+    validate_params(table, &params)?;
     let m = metadata(table)?;
     if m.active_job.is_some() {
         return Err(stale("active job must be cancelled first"));
@@ -209,9 +231,11 @@ pub(crate) fn prepare(table: &DiskAnnTable) -> Result<Job> {
     let next_gen = checked_increment(m.next_generation_id, "generation allocator")?;
     let next_fence = checked_increment(m.next_fence, "fence allocator")?;
     let cutoff = m.next_entry_id - 1;
-    let config = build_config(table).digest();
+    let config = build_config_for(table, &params).digest();
+    let alpha_bits = i64::from(params.alpha.to_bits());
+    let quantization = i64::from(params.quantization.tag());
     let chain = chain_header(config, m.revision, cutoff, m.canonical_count);
-    let mut g = table.connection().prepare(&format!("INSERT INTO {}(generation_id,job_id,state,source_revision,source_hash,config_hash,total_count,eligible_count,root_local_id) VALUES(?1,?2,0,?3,NULL,?4,?5,0,?6)",table.names().generations))?;
+    let mut g = table.connection().prepare(&format!("INSERT INTO {}(generation_id,job_id,state,source_revision,source_hash,config_hash,total_count,eligible_count,root_local_id,degree,build_list_size,alpha_bits,quantization) VALUES(?1,?2,0,?3,NULL,?4,?5,0,?6,?7,?8,?9,?10)",table.names().generations))?;
     g.bind_i64(1, checked_id(m.next_generation_id)?)?;
     g.bind_i64(2, checked_id(m.next_job_id)?)?;
     g.bind_i64(3, checked_id(m.revision)?)?;
@@ -222,9 +246,13 @@ pub(crate) fn prepare(table: &DiskAnnTable) -> Result<Job> {
     } else {
         g.bind_i64(6, checked_id(m.canonical_count)?)?;
     }
+    g.bind_i64(7, checked_id(params.degree as u64)?)?;
+    g.bind_i64(8, checked_id(params.build_list_size as u64)?)?;
+    g.bind_i64(9, alpha_bits)?;
+    g.bind_i64(10, quantization)?;
     done(g)?;
     changed(table, "generation allocation")?;
-    let mut j = table.connection().prepare(&format!("INSERT INTO {}(job_id,generation_id,parent_generation,cutoff_revision,fence,owner_nonce,phase,expected_count,scan_entry_id,captured_count,import_cursor,validation_cursor,cleanup_cursor,source_hash,config_hash,candidate_hash,failure_code,cutoff_entry_id,snapshot_chain) VALUES(?1,?2,?3,?4,?5,NULL,0,?6,0,0,0,0,0,NULL,?7,NULL,NULL,?8,?9)",table.names().jobs))?;
+    let mut j = table.connection().prepare(&format!("INSERT INTO {}(job_id,generation_id,parent_generation,cutoff_revision,fence,owner_nonce,phase,expected_count,scan_entry_id,captured_count,import_cursor,validation_cursor,cleanup_cursor,source_hash,config_hash,candidate_hash,failure_code,cutoff_entry_id,snapshot_chain,degree,build_list_size,alpha_bits,quantization) VALUES(?1,?2,?3,?4,?5,NULL,0,?6,0,0,0,0,0,NULL,?7,NULL,NULL,?8,?9,?10,?11,?12,?13)",table.names().jobs))?;
     j.bind_i64(1, checked_id(m.next_job_id)?)?;
     j.bind_i64(2, checked_id(m.next_generation_id)?)?;
     if let Some(p) = m.published_generation {
@@ -238,6 +266,10 @@ pub(crate) fn prepare(table: &DiskAnnTable) -> Result<Job> {
     j.bind_blob(7, &config)?;
     j.bind_i64(8, checked_id(cutoff)?)?;
     j.bind_blob(9, &chain)?;
+    j.bind_i64(10, checked_id(params.degree as u64)?)?;
+    j.bind_i64(11, checked_id(params.build_list_size as u64)?)?;
+    j.bind_i64(12, alpha_bits)?;
+    j.bind_i64(13, quantization)?;
     done(j)?;
     changed(table, "job allocation")?;
     let mut s=table.connection().prepare(&format!("UPDATE {} SET next_job_id=?1,next_generation_id=?2,next_fence=?3,active_job=?4,candidate_generation=?5 WHERE singleton=1 AND active_job IS NULL AND next_job_id=?4 AND next_generation_id=?5",table.names().meta))?;
@@ -276,7 +308,7 @@ pub(crate) fn bound(table: &DiskAnnTable, b: &BuildBinding) -> Result<Job> {
         || j.owner_nonce != Some(b.owner_nonce)
         || j.source_hash != Some(b.source_hash)
         || j.config_hash != b.config_hash
-        || build_config(table).digest() != b.config_hash
+        || build_config_for(table, &j.build).digest() != b.config_hash
     {
         return Err(stale("owner/fence/generation/source/config mismatch"));
     }
@@ -285,6 +317,7 @@ pub(crate) fn bound(table: &DiskAnnTable, b: &BuildBinding) -> Result<Job> {
         || g.job_id != j.job_id
         || g.source_hash != j.source_hash
         || g.config_hash != j.config_hash
+        || !g.build.same_bits(&j.build)
         || g.total_count != j.expected_count
         || g.source_revision != j.cutoff_revision
     {
@@ -402,6 +435,21 @@ pub(crate) fn claim_build(
         // Replays within the same session are resolved by CandidateSessions; lost RAM
         // requires cancel/restart, never reset/rebuild into a partly imported generation.
     } else if j.phase == SEALED && j.owner_nonce.is_none() {
+        // BEFORE claiming ownership, prove the candidate generation and this job
+        // describe the same build. A split-tampered pair (each row individually
+        // consistent with its own config_hash) must never acquire an owner or
+        // advance to BUILDING, so the check runs before any mutation.
+        let g = table.read_generation(j.generation_id)?;
+        if g.state != 0
+            || g.job_id != j.job_id
+            || g.source_hash != j.source_hash
+            || g.config_hash != j.config_hash
+            || !g.build.same_bits(&j.build)
+            || g.total_count != j.expected_count
+            || g.source_revision != j.cutoff_revision
+        {
+            return Err(corrupt("DiskANN candidate generation binding"));
+        }
         let mut s=table.connection().prepare(&format!("UPDATE {} SET owner_nonce=?1,phase=2 WHERE job_id=?2 AND fence=?3 AND phase=1 AND owner_nonce IS NULL",table.names().jobs))?;
         s.bind_blob(1, &owner_nonce)?;
         s.bind_i64(2, checked_id(id)?)?;
@@ -504,7 +552,7 @@ pub(crate) fn materialize_snapshot(
         vectors,
         nodes,
         source_hash: chain,
-        config: build_config(table),
+        config: build_config_for(table, &j.build),
     })
 }
 
