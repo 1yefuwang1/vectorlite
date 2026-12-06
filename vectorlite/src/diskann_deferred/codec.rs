@@ -61,6 +61,18 @@ pub(crate) fn blob_projection(column: &str, maximum: usize, exact: bool) -> Stri
     )
 }
 
+/// Pre-copy projection for one persisted INTEGER build-parameter column.
+///
+/// SQLite's typeof/CASE pair is the same shape `blob_projection` uses: on an
+/// INTEGER-affinity column the Column opcode carries OPFLAG_TYPEOFARG (P5=128),
+/// so a tampered oversized TEXT/BLOB payload projects as SQL NULL without ever
+/// being copied. `nonnegative` then fails closed with SQLITE_CORRUPT instead of
+/// SQLite materializing the value (SQLITE_TOOBIG).
+pub(crate) fn int_projection(column: &str) -> String {
+    // Identifiers here are fixed implementation column names, never user input.
+    format!("CASE WHEN typeof({column})='integer' THEN {column} ELSE NULL END")
+}
+
 pub(crate) fn bounded_blob(
     statement: &Statement<'_>,
     length_column: usize,
@@ -378,6 +390,15 @@ mod tests {
         let neighbors = blob_projection("neighbors", 328, false);
         assert!(neighbors.contains("length(neighbors)<=328"));
         assert!(neighbors.ends_with("THEN neighbors ELSE NULL END"));
+        // A build-parameter column keeps SQLite on the typeof-only path (P5=128)
+        // so a corrupt payload is never copied: it projects as SQL NULL.
+        for column in ["degree", "build_list_size", "alpha_bits", "quantization"] {
+            let projection = int_projection(column);
+            assert_eq!(
+                projection,
+                format!("CASE WHEN typeof({column})='integer' THEN {column} ELSE NULL END")
+            );
+        }
     }
 
     #[test]
@@ -576,7 +597,8 @@ mod tests {
         assert!(validate_descriptor(b"not-json", &expected).is_err());
         assert!(validate_descriptor(&vec![b' '; MAX_DESCRIPTOR_BYTES + 1], &expected).is_err());
         assert_eq!(expected["adapter_version"], "0.60");
-        assert_eq!(expected["format_version"], 6);
+        assert_eq!(FORMAT_VERSION, 7);
+        assert_eq!(expected["format_version"], 7);
         assert_eq!(expected["quantization_layout"], "v2-tagless");
         assert_eq!(expected["options"]["quantization"], "auto");
         // The quantization policy is descriptor-authoritative: a table declared
@@ -614,6 +636,15 @@ mod tests {
         obsolete = expected.clone();
         obsolete["format_version"] = serde_json::json!(2);
         assert!(validate_descriptor(&serde_json::to_vec(&obsolete).unwrap(), &expected).is_err());
+        // The unreleased Format 6 layout is rejected fail-closed: its descriptor
+        // carries format_version 6 and no per-generation build parameters.
+        for version in [5, 6] {
+            obsolete = expected.clone();
+            obsolete["format_version"] = serde_json::json!(version);
+            let error = validate_descriptor(&serde_json::to_vec(&obsolete).unwrap(), &expected)
+                .expect_err("an older layout version must fail closed");
+            assert_eq!(error.code, ffi::SQLITE_CORRUPT as i32);
+        }
         obsolete = expected.clone();
         obsolete["maintenance"] = serde_json::json!("drop-deleted-neighbors");
         assert!(validate_descriptor(&serde_json::to_vec(&obsolete).unwrap(), &expected).is_err());

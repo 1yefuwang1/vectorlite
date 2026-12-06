@@ -12,6 +12,7 @@ use crate::diskann_worker::{
 };
 use crate::ffi::{self, Value};
 use crate::index_error::IndexError;
+use crate::index_options::{DiskAnnBuildParams, QuantizationMode};
 use crate::sqlite::{quote_identifier, Connection, Step};
 use serde::de::{self, MapAccess, Visitor};
 use serde::Deserialize;
@@ -113,6 +114,62 @@ impl Object {
             .and_then(Json::as_str)
             .ok_or_else(|| invalid("candidate_token must be TEXT JSON string"))
     }
+    /// Resolves one maintenance override against the declaration defaults.
+    ///
+    /// Omitted keys inherit the `CREATE VIRTUAL TABLE` options, so `{}` stays
+    /// bit-identical to the pre-override behaviour. This only enforces JSON
+    /// *types*; `DiskAnnBuildParams::validate` enforces every inclusive range.
+    fn build_params(&self, table: &DiskAnnTable, path: &str) -> Result<DiskAnnBuildParams> {
+        let mut params = DiskAnnBuildParams::from_options(table.options());
+        if self.0.contains_key("degree") {
+            params.degree =
+                usize::try_from(self.integer("degree", None)?).map_err(|_| too_big("degree"))?;
+        }
+        if self.0.contains_key("build_list_size") {
+            params.build_list_size = usize::try_from(self.integer("build_list_size", None)?)
+                .map_err(|_| too_big("build_list_size"))?;
+        }
+        if let Some(alpha) = self.alpha(path)? {
+            params.alpha = alpha;
+        }
+        if self.0.contains_key("quantization") {
+            params.quantization = self.quantization()?;
+        }
+        Ok(params)
+    }
+    /// Parses `alpha` from its raw JSON number lexeme.
+    ///
+    /// `serde_json` without `arbitrary_precision` first parses a number into an
+    /// `f64`, which double-rounds `f32` midpoints. Reading the exact lexeme and
+    /// calling `str::parse::<f32>` matches `DiskAnnOptions::parse` bit for bit.
+    fn alpha(&self, path: &str) -> Result<Option<f32>> {
+        match self.0.get("alpha") {
+            None => Ok(None),
+            Some(Json::Number(_)) => {
+                let lexeme =
+                    alpha_lexeme(path).ok_or_else(|| invalid("alpha must be a JSON number"))?;
+                let alpha = lexeme
+                    .parse::<f32>()
+                    .map_err(|_| invalid("Cannot parse DiskANN alpha"))?;
+                if !alpha.is_finite() || alpha < 1.0 {
+                    return Err(invalid("DiskANN alpha must be finite and at least 1"));
+                }
+                Ok(Some(alpha))
+            }
+            Some(_) => Err(invalid("alpha must be a JSON number")),
+        }
+    }
+    /// Parses `quantization` from its strict JSON string spelling.
+    fn quantization(&self) -> Result<QuantizationMode> {
+        let value = self
+            .0
+            .get("quantization")
+            .and_then(Json::as_str)
+            .ok_or_else(|| invalid("quantization must be a TEXT JSON string"))?;
+        QuantizationMode::parse(value).ok_or_else(|| {
+            invalid("Cannot parse DiskANN quantization (expected auto, none, sq8, sq4 or pq)")
+        })
+    }
     fn force(&self) -> Result<bool> {
         match self.0.get("force") {
             None => Ok(false),
@@ -131,6 +188,163 @@ impl Object {
         jobs::StepOptions::new(records, bytes)
     }
 }
+
+/// Recovers the exact JSON number lexeme of a top-level `alpha` value.
+///
+/// `Object::parse` already proved strict JSON syntax, unique keys and the key
+/// allow-list, so this walk only has to locate one top-level key/value pair
+/// without being confused by sibling strings, escapes or nested containers.
+fn alpha_lexeme(path: &str) -> Option<String> {
+    let bytes = path.as_bytes();
+    let mut index = skip_json_space(bytes, 0);
+    if bytes.get(index) != Some(&b'{') {
+        return None;
+    }
+    index = skip_json_space(bytes, index + 1);
+    loop {
+        if bytes.get(index) != Some(&b'"') {
+            return None;
+        }
+        let key_start = index;
+        index = skip_json_string(bytes, key_start)?;
+        // Unescape exactly like `Object::parse`, so `{"\u0061lpha": 1.2}` matches
+        // `"alpha"` in both places and neither can see a key the other misses.
+        let key: String = serde_json::from_str(&path[key_start..index]).ok()?;
+        index = skip_json_space(bytes, index);
+        if bytes.get(index) != Some(&b':') {
+            return None;
+        }
+        index = skip_json_space(bytes, index + 1);
+        let value_start = index;
+        index = skip_json_value(bytes, value_start)?;
+        if key == "alpha" {
+            let lexeme = &path[value_start..index];
+            return is_json_number(lexeme).then(|| lexeme.to_owned());
+        }
+        index = skip_json_space(bytes, index);
+        match bytes.get(index)? {
+            b',' => index = skip_json_space(bytes, index + 1),
+            _ => return None,
+        }
+    }
+}
+
+fn skip_json_space(bytes: &[u8], mut index: usize) -> usize {
+    while bytes
+        .get(index)
+        .is_some_and(|byte| matches!(byte, b' ' | b'\t' | b'\n' | b'\r'))
+    {
+        index += 1;
+    }
+    index
+}
+
+/// Skips one JSON string token, returning the index just past its closing quote.
+///
+/// A backslash consumes exactly one further byte; the four hex digits of a
+/// `\uXXXX` escape are then scanned as ordinary bytes, and no JSON escape
+/// introduces a `"` or `\` among them. UTF-8 continuation bytes are never
+/// ASCII, so byte-wise scanning cannot split a multi-byte character.
+fn skip_json_string(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut index = start + 1;
+    loop {
+        match *bytes.get(index)? {
+            b'"' => return Some(index + 1),
+            b'\\' => index += 2,
+            _ => index += 1,
+        }
+    }
+}
+
+/// Skips one JSON value, whichever of the six JSON forms it takes.
+fn skip_json_value(bytes: &[u8], start: usize) -> Option<usize> {
+    match *bytes.get(start)? {
+        b'"' => skip_json_string(bytes, start),
+        b'{' | b'[' => skip_json_container(bytes, start),
+        // number / true / false / null: a run of non-structural bytes.
+        _ => {
+            let mut index = start;
+            while let Some(&byte) = bytes.get(index) {
+                if matches!(byte, b',' | b'}' | b']' | b' ' | b'\t' | b'\n' | b'\r') {
+                    break;
+                }
+                index += 1;
+            }
+            (index > start).then_some(index)
+        }
+    }
+}
+
+/// Skips a balanced `{...}`/`[...]` value with an explicit bracket stack.
+///
+/// The walk starts ON the opening bracket, which pushes the first stack entry,
+/// so nesting is tracked for objects inside arrays and vice versa.
+fn skip_json_container(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut stack: Vec<u8> = Vec::new();
+    let mut index = start;
+    while let Some(&byte) = bytes.get(index) {
+        match byte {
+            b'"' => index = skip_json_string(bytes, index)?,
+            open @ (b'{' | b'[') => {
+                stack.push(open);
+                index += 1;
+            }
+            close @ (b'}' | b']') => {
+                let opened = stack.pop()?;
+                if (opened == b'{') != (close == b'}') {
+                    return None;
+                }
+                index += 1;
+                if stack.is_empty() {
+                    return Some(index);
+                }
+            }
+            _ => index += 1,
+        }
+    }
+    None
+}
+
+/// Strict RFC 8259 number grammar, so only a real number lexeme is parsed.
+fn is_json_number(lexeme: &str) -> bool {
+    let bytes = lexeme.as_bytes();
+    let mut index = 0;
+    if bytes.get(index) == Some(&b'-') {
+        index += 1;
+    }
+    let integer = index;
+    while bytes.get(index).is_some_and(u8::is_ascii_digit) {
+        index += 1;
+    }
+    if index == integer || (index - integer > 1 && bytes[integer] == b'0') {
+        return false;
+    }
+    if bytes.get(index) == Some(&b'.') {
+        index += 1;
+        let fraction = index;
+        while bytes.get(index).is_some_and(u8::is_ascii_digit) {
+            index += 1;
+        }
+        if index == fraction {
+            return false;
+        }
+    }
+    if matches!(bytes.get(index), Some(b'e' | b'E')) {
+        index += 1;
+        if matches!(bytes.get(index), Some(b'+' | b'-')) {
+            index += 1;
+        }
+        let exponent = index;
+        while bytes.get(index).is_some_and(u8::is_ascii_digit) {
+            index += 1;
+        }
+        if index == exponent {
+            return false;
+        }
+    }
+    index == bytes.len()
+}
+
 fn binding(
     table: &DiskAnnTable,
     registration: &Registration,
@@ -233,7 +447,8 @@ fn job_json(j: &Job) -> Json {
     "cutoff_entry_id":j.cutoff_entry_id,"expected_count":j.expected_count,"captured_count":j.captured_count,
     "scan_entry_id":j.scan_entry_id,"import_cursor":j.import_cursor,"validation_cursor":j.validation_cursor,"cleanup_cursor":j.cleanup_cursor,
     "source_hash":j.source_hash.map(|h|hex(&h)),"config_hash":hex(&j.config_hash),"candidate_hash":j.candidate_hash.map(|h|hex(&h)),
-    "snapshot_chain":hex(&j.snapshot_chain),"failure_code":j.failure_code})
+    "snapshot_chain":hex(&j.snapshot_chain),"failure_code":j.failure_code,
+    "degree":j.build.degree,"build_list_size":j.build.build_list_size,"alpha":j.build.alpha,"quantization":j.build.quantization.as_str()})
 }
 fn status(table: &DiskAnnTable) -> Result<String> {
     let (_, anchor) = table.read_metadata()?;
@@ -256,6 +471,7 @@ fn status(table: &DiskAnnTable) -> Result<String> {
             "pending_count":m.canonical_count-eligible,"eligible_count":eligible,"retired_count":m.retired_count,"revision":m.revision,
             "published_generation":m.published_generation,"published_count":published.as_ref().map_or(0,|g|g.total_count),
             "published_source_count":published.as_ref().map_or(0,|g|g.total_count),"published_source_hash":published.as_ref().and_then(|g|g.source_hash).map(|h|hex(&h)),
+            "published_config":published.as_ref().map(|g|json!({"degree":g.build.degree,"build_list_size":g.build.build_list_size,"alpha":g.build.alpha,"quantization":g.build.quantization.as_str()})),
             "candidate_generation":m.candidate_generation,"active_job":m.active_job,"current_job":current_job.as_ref().map(job_json),
             "phase":current_job.as_ref().map(|j|j.phase),"fence":current_job.as_ref().map(|j|j.fence),"failure":current_job.as_ref().and_then(|j|j.failure_code),
             "cleanup_entry_id":m.cleanup_entry_id}).to_string())
@@ -332,7 +548,7 @@ fn build(
         memory_budget_bytes: budget,
         external_reservation_bytes: external,
     };
-    let config = jobs::build_config(&table);
+    let config = jobs::build_config_for(&table, &j.build);
     native::admit(n, &config, limits).map_err(native_error)?;
     let sessions = registration.sessions(Some(budget as u64))?;
     let materialized = guard.materialize(|readers| {
@@ -414,7 +630,8 @@ pub(crate) struct PreparedAction {
     fence: u64,
 }
 enum ActionKind {
-    Prepare,
+    /// Resolved, validated build parameters for the new job.
+    Prepare(DiskAnnBuildParams),
     Snapshot(jobs::StepOptions),
     Claim,
     Import(import::CandidateInput),
@@ -422,7 +639,8 @@ enum ActionKind {
     /// Binding, candidate topology digest and the trusted imported unit count.
     Publish(jobs::BuildBinding, [u8; 32], u64),
     Cancel(bool),
-    Restart(bool),
+    /// Force flag plus the freshly resolved build parameters.
+    Restart(bool, DiskAnnBuildParams),
     Cleanup(jobs::StepOptions),
 }
 pub(crate) enum ActionEffect {
@@ -459,8 +677,12 @@ pub(crate) fn prepare_action(
     operation: &str,
     path: &str,
 ) -> Result<PreparedAction> {
+    // Build-parameter overrides are accepted ONLY on the three operations that
+    // allocate a new job; `index_cancel` stays strictly job_id/fence/force so a
+    // cancellation can never be misparsed as a retune.
+    let build_params = ["degree", "build_list_size", "alpha", "quantization"];
     let allowed: &[&str] = match operation {
-        "index_prepare" | "consolidate" => &[],
+        "index_prepare" | "consolidate" => &build_params,
         // NOTE: the accepted control names are mirrored by
         // `is_maintenance_operation` below; keep the two lists identical.
         "index_snapshot_step" => &["job_id", "fence", "max_records", "max_bytes"],
@@ -473,7 +695,16 @@ pub(crate) fn prepare_action(
             "max_bytes",
         ],
         "index_publish" => &["job_id", "fence", "candidate_token"],
-        "index_cancel" | "index_restart" => &["job_id", "fence", "force"],
+        "index_cancel" => &["job_id", "fence", "force"],
+        "index_restart" => &[
+            "job_id",
+            "fence",
+            "force",
+            "degree",
+            "build_list_size",
+            "alpha",
+            "quantization",
+        ],
         "index_cleanup_step" => &["max_records", "max_bytes"],
         _ => return Err(invalid("unknown DiskANN control operation")),
     };
@@ -496,7 +727,13 @@ pub(crate) fn prepare_action(
         return Err(jobs::stale("prepared action fence"));
     }
     let kind = match operation {
-        "index_prepare" | "consolidate" => ActionKind::Prepare,
+        // Both the range validation and the query-budget gate run here, before
+        // `atomic_write`: an unserviceable override never opens a carrier.
+        "index_prepare" | "consolidate" => {
+            let params = obj.build_params(table, path)?;
+            jobs::validate_params(table, &params)?;
+            ActionKind::Prepare(params)
+        }
         "index_snapshot_step" => ActionKind::Snapshot(obj.steps(table)?),
         "index_claim_build" => ActionKind::Claim,
         "index_import_step" | "index_validate_step" | "index_publish" => {
@@ -529,7 +766,11 @@ pub(crate) fn prepare_action(
             }
         }
         "index_cancel" => ActionKind::Cancel(obj.force()?),
-        "index_restart" => ActionKind::Restart(obj.force()?),
+        "index_restart" => {
+            let params = obj.build_params(table, path)?;
+            jobs::validate_params(table, &params)?;
+            ActionKind::Restart(obj.force()?, params)
+        }
         "index_cleanup_step" => ActionKind::Cleanup(obj.steps(table)?),
         _ => unreachable!(),
     };
@@ -551,8 +792,8 @@ pub(crate) fn execute_action(
     }
     let owner = Some(registration.owner);
     match &a.kind {
-        ActionKind::Prepare => {
-            jobs::prepare(table)?;
+        ActionKind::Prepare(params) => {
+            jobs::prepare(table, *params)?;
         }
         ActionKind::Snapshot(opts) => {
             fence_check(table, a.job, a.fence, registration)?;
@@ -587,7 +828,7 @@ pub(crate) fn execute_action(
             )?;
             return Ok(ActionEffect::Forget);
         }
-        ActionKind::Restart(force) => {
+        ActionKind::Restart(force, params) => {
             let j = jobs::active(table, a.job)?;
             lifecycle::restart(
                 table,
@@ -595,6 +836,7 @@ pub(crate) fn execute_action(
                 a.fence,
                 if j.owner_nonce.is_none() { None } else { owner },
                 *force,
+                *params,
             )?;
             return Ok(ActionEffect::Forget);
         }
@@ -723,6 +965,133 @@ mod tests {
             native_error(BuildError::InvalidInput("bad".into())).code,
             ffi::SQLITE_ERROR as i32
         );
+    }
+    #[test]
+    fn alpha_lexeme_survives_sibling_strings_nesting_and_escaped_keys() {
+        // The raw lexeme, never a re-serialized f64.
+        assert_eq!(alpha_lexeme(r#"{"alpha":1.2}"#).as_deref(), Some("1.2"));
+        assert_eq!(
+            alpha_lexeme(r#"{ "alpha" : 1e-3 }"#).as_deref(),
+            Some("1e-3")
+        );
+        assert_eq!(alpha_lexeme(r#"{"alpha":-2}"#).as_deref(), Some("-2"));
+        // A sibling STRING that spells a key name never confuses the walk.
+        assert_eq!(
+            alpha_lexeme(r#"{"quantization":"alpha","alpha":1.2}"#).as_deref(),
+            Some("1.2")
+        );
+        assert_eq!(
+            alpha_lexeme(r#"{"quantization":"\"alpha\":9","alpha":1.2}"#).as_deref(),
+            Some("1.2")
+        );
+        // Nested objects/arrays (including escaped quotes and braces inside them)
+        // are skipped as one value, so no inner key can be mistaken for a sibling.
+        assert_eq!(
+            alpha_lexeme(r#"{"job_id":{"a":[{"b":"}"}]},"alpha":1.25}"#).as_deref(),
+            Some("1.25")
+        );
+        assert_eq!(
+            alpha_lexeme(r#"{"job_id":[1,[2,{"x":"]],"}]],"alpha":2.5}"#).as_deref(),
+            Some("2.5")
+        );
+        // An escaped key unescapes exactly like Object::parse unescapes it.
+        assert_eq!(
+            alpha_lexeme(r#"{"\u0061lpha":1.5}"#).as_deref(),
+            Some("1.5")
+        );
+        // Only a real top-level number token is ever reported.
+        assert_eq!(alpha_lexeme(r#"{"alpha":"1.2"}"#), None);
+        assert_eq!(alpha_lexeme(r#"{"alpha":true}"#), None);
+        assert_eq!(alpha_lexeme(r#"{"alpha":null}"#), None);
+        assert_eq!(alpha_lexeme(r#"{"alpha":[1.2]}"#), None);
+        assert_eq!(alpha_lexeme(r#"{"other":1}"#), None);
+        assert_eq!(alpha_lexeme(r#"{"nested":{"alpha":1.2}}"#), None);
+        assert_eq!(alpha_lexeme("[]"), None);
+        assert_eq!(alpha_lexeme(""), None);
+    }
+
+    #[test]
+    fn json_alpha_matches_options_parse_bit_for_bit_on_f32_midpoints() {
+        // These two decimal spellings straddle the exact f32 midpoint between 1.0
+        // and its successor. Anything that parses through f64 first can collapse
+        // them, so each must match DiskAnnOptions::parse bit for bit.
+        for text in [
+            "1.00000005960464477539062499",
+            "1.00000005960464477539062501",
+        ] {
+            let json = format!("{{\"alpha\":{text}}}");
+            let obj = Object::parse(&json, &["alpha"]).unwrap();
+            let alpha = obj.alpha(&json).unwrap().expect("alpha is present");
+            let options =
+                crate::index_options::DiskAnnOptions::parse(&format!("diskann(alpha={text})"))
+                    .unwrap();
+            assert_eq!(alpha.to_bits(), options.alpha.to_bits(), "{text}");
+        }
+        // The two spellings really are different f32 values, so the parity above
+        // is not a coincidence of both rounding the same way.
+        let low = "1.00000005960464477539062499".parse::<f32>().unwrap();
+        let high = "1.00000005960464477539062501".parse::<f32>().unwrap();
+        assert_ne!(low.to_bits(), high.to_bits());
+        assert_eq!(low, 1.0);
+    }
+
+    #[test]
+    fn build_parameter_overrides_reject_wrong_json_types_only() {
+        // Integers reject booleans, strings, negatives and fractional numbers.
+        for bad in ["true", "1.0", "\"1\"", "-1", "null", "[]"] {
+            let text = format!("{{\"degree\":{bad}}}");
+            assert!(
+                Object::parse(&text, &["degree"])
+                    .unwrap()
+                    .integer("degree", None)
+                    .is_err(),
+                "{bad}"
+            );
+        }
+        assert_eq!(
+            Object::parse("{\"degree\":64}", &["degree"])
+                .unwrap()
+                .integer("degree", None)
+                .unwrap(),
+            64
+        );
+        // quantization is a strict JSON string with an exact lowercase spelling.
+        for bad in ["1", "true", "null", "[]", "{}", "\"SQ8\"", "\"hnsw\""] {
+            let text = format!("{{\"quantization\":{bad}}}");
+            assert!(
+                Object::parse(&text, &["quantization"])
+                    .unwrap()
+                    .quantization()
+                    .is_err(),
+                "{bad}"
+            );
+        }
+        assert_eq!(
+            Object::parse("{\"quantization\":\"sq4\"}", &["quantization"])
+                .unwrap()
+                .quantization()
+                .unwrap(),
+            QuantizationMode::Sq4
+        );
+        // alpha is a finite number >= 1.0, never a string, boolean or null.
+        for bad in ["\"1.2\"", "true", "null", "[]"] {
+            let text = format!("{{\"alpha\":{bad}}}");
+            assert!(
+                Object::parse(&text, &["alpha"])
+                    .unwrap()
+                    .alpha(&text)
+                    .is_err(),
+                "{bad}"
+            );
+        }
+        let low = "{\"alpha\":0.5}";
+        assert!(Object::parse(low, &["alpha"]).unwrap().alpha(low).is_err());
+        // The build-parameter keys stay unknown on index_cancel.
+        let cancel = ["job_id", "fence", "force"];
+        for key in ["degree", "build_list_size", "alpha", "quantization"] {
+            let text = format!("{{\"{key}\":1}}");
+            assert!(Object::parse(&text, &cancel).is_err(), "{key}");
+        }
     }
     #[test]
     fn strict_json_types_keys_and_duplicates() {

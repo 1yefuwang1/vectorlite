@@ -181,7 +181,19 @@ enum {
   OPTIONS_BYTES = 2048,
   /* Cache-bytes ladder that brackets the D10 code-surplus band for the
    * 256 x 128 streaming fixture (16 KiB steps around the transition). */
-  STREAM_LADDER = 12
+  STREAM_LADDER = 12,
+  /* T5 cross-generation WAL fixture: 128 rows in 16 dimensions is enough for
+   * the real graph route while every publish stays cheap. */
+  WAL_ROWS = 128,
+  WAL_DIMENSION = 16,
+  WAL_K = 8,
+  WAL_L = 10,
+  /* T5 oversized-payload tamper fixture and its tight SQLite length limit. */
+  TAMPER_ROWS = 32,
+  TAMPER_K = 1,
+  TAMPER_L = 4,
+  TAMPER_PAYLOAD_BYTES = 2 * 1024 * 1024,
+  TAMPER_LENGTH_LIMIT = 8192
 };
 
 static const uint64_t BUILD_BUDGET_BYTES = 536870912ULL;
@@ -227,6 +239,23 @@ static const char LIFECYCLE_OPTIONS[] =
 static const char STREAM_OPTIONS_BASE[] =
     "degree=16, build_list_size=32, search_list_size=8, max_visits=65536, "
     "quantization=sq8, cache_bytes=";
+/* T5 cross-generation WAL fixture: table defaults stay untouched while two
+ * maintenance publishes override the serving build parameters. */
+static const char WAL_TABLE[] = "cw";
+static const char WAL_OPTIONS[] =
+    "degree=16, build_list_size=32, search_list_size=16, max_visits=65536, "
+    "cache_bytes=67108864, quantization=auto";
+static const char WAL_GEN1_PARAMS[] =
+    "{\"degree\":8,\"build_list_size\":24,\"quantization\":\"sq4\"}";
+static const char WAL_GEN2_PARAMS[] =
+    "{\"degree\":32,\"build_list_size\":48,\"quantization\":\"none\"}";
+static const char WAL_GEN3_PARAMS[] =
+    "{\"degree\":16,\"build_list_size\":32,\"quantization\":\"sq8\"}";
+/* T5 oversized build-parameter tamper fixture. */
+static const char TAMPER_TABLE[] = "ct";
+static const char TAMPER_OPTIONS[] =
+    "degree=4, build_list_size=8, search_list_size=8, max_visits=65536, "
+    "cache_bytes=67108864, quantization=auto";
 /* HEAD's exact core workspace rejection for the partial-admission fixture. */
 static const char PARTIAL_ADMISSION_MESSAGE[] =
     "DiskANN algorithm scratch exceeds workspace limit";
@@ -308,6 +337,7 @@ static TestApi test_api;
 static float query_vector[DIMENSION];
 static float stream_query_vector[STREAM_DIMENSION];
 static float sq4_query_vector[SQ4_DIMENSION];
+static float wal_query_vector[WAL_DIMENSION];
 static int checks = 0;
 static int failures = 0;
 
@@ -356,6 +386,70 @@ static char *query_text(sqlite3 *db, const char *sql) {
   REQUIRE(sqlite3_step(statement) == SQLITE_DONE);
   REQUIRE(sqlite3_finalize(statement) == SQLITE_OK);
   return text;
+}
+
+/* --- dedicated fixture databases ----------------------------------------- */
+
+/* The managed CTest wrapper accepts only the four base artifacts, so every
+ * derived fixture database removes itself and its journal companions. */
+static void remove_database_files(const char *path) {
+  static const char *const suffixes[] = {"", "-wal", "-shm", "-journal"};
+  char companion[1100];
+  for (size_t index = 0; index < sizeof(suffixes) / sizeof(suffixes[0]);
+       ++index) {
+    int written = snprintf(companion, sizeof(companion), "%s%s", path,
+                           suffixes[index]);
+    REQUIRE(written > 0 && (size_t)written < sizeof(companion));
+    (void)remove(companion);
+  }
+}
+
+static void reserve_database_file(const char *path) {
+  FILE *reserved;
+  remove_database_files(path);
+  reserved = fopen(path, "wx");
+  REQUIRE(reserved != NULL);
+  REQUIRE(fclose(reserved) == 0);
+}
+
+/* One public statement measured without aborting, so a corruption fixture can
+ * assert the exact primary and extended failure code. */
+typedef struct ErrorProbe {
+  int prepare_code;
+  int step_code;
+  int primary_code;
+  int extended_code;
+  int finalize_code;
+  size_t rows;
+  char message[256];
+} ErrorProbe;
+
+static ErrorProbe probe_sql_error(sqlite3 *db, const char *sql,
+                                  const float *vector, int dimension) {
+  ErrorProbe probe;
+  sqlite3_stmt *statement = NULL;
+  int rc;
+  memset(&probe, 0, sizeof(probe));
+  probe.prepare_code = sqlite3_prepare_v2(db, sql, -1, &statement, NULL);
+  if (probe.prepare_code != SQLITE_OK) {
+    probe.step_code = probe.prepare_code;
+    probe.primary_code = sqlite3_errcode(db);
+    probe.extended_code = sqlite3_extended_errcode(db);
+    snprintf(probe.message, sizeof(probe.message), "%s", sqlite3_errmsg(db));
+    return probe;
+  }
+  if (vector != NULL) {
+    REQUIRE(sqlite3_bind_blob(statement, 1, vector,
+                              (int)((size_t)dimension * sizeof(float)),
+                              SQLITE_STATIC) == SQLITE_OK);
+  }
+  while ((rc = sqlite3_step(statement)) == SQLITE_ROW) ++probe.rows;
+  probe.step_code = rc;
+  probe.primary_code = sqlite3_errcode(db);
+  probe.extended_code = sqlite3_extended_errcode(db);
+  snprintf(probe.message, sizeof(probe.message), "%s", sqlite3_errmsg(db));
+  probe.finalize_code = sqlite3_finalize(statement);
+  return probe;
 }
 
 /* --- Debug-only symbol resolution ---------------------------------------- */
@@ -663,6 +757,10 @@ static QueryCounters counter_delta(QueryCounters before, QueryCounters after) {
 
 static int trace_counting;
 static uint64_t trace_statements;
+/* The per-generation adjacency bound baked into a NodeExpand/graph-node SQL
+ * text during the current measured window (0 when none carried a literal). */
+static int trace_node_bound_seen;
+static uint64_t trace_node_bound_bytes;
 
 /* Counts every statement SQLite starts executing while a measured query runs.
  * The host's own public KNN statement is the only non-extension execution and is
@@ -677,6 +775,23 @@ static int trace_callback(unsigned type, void *unused, void *statement,
   if (type == SQLITE_TRACE_STMT && trace_counting) {
     if (sql == NULL || strncmp(sql, "SELECT rowid", 12) != 0) {
       ++trace_statements;
+    }
+    if (sql != NULL) {
+      const char *bound = strstr(sql, "length(neighbors)<=");
+      if (bound != NULL) {
+        uint64_t value = 0;
+        int digits = 0;
+        bound += strlen("length(neighbors)<=");
+        while (*bound >= '0' && *bound <= '9') {
+          value = value * 10 + (uint64_t)(*bound - '0');
+          ++bound;
+          ++digits;
+        }
+        if (digits > 0) {
+          trace_node_bound_seen = 1;
+          trace_node_bound_bytes = value;
+        }
+      }
     }
   }
   return 0;
@@ -852,8 +967,11 @@ typedef struct Candidate {
   uint64_t effective_quantizer;
 } Candidate;
 
-static Candidate publish_index(sqlite3 *db, const char *table,
-                               int64_t expected_rows) {
+/* Runs the bounded public lifecycle with one JSON build-parameter override.
+ * An empty object inherits the table declaration exactly like before. */
+static Candidate publish_index_params(sqlite3 *db, const char *table,
+                                      const char *params,
+                                      int64_t expected_rows) {
   char options[OPTIONS_BYTES];
   char token[256];
   char sql[512];
@@ -865,7 +983,7 @@ static Candidate publish_index(sqlite3 *db, const char *table,
 
   memset(&candidate, 0, sizeof(candidate));
   REQUIRE(sqlite3_get_autocommit(db) != 0);
-  control(db, table, "index_prepare", "{}");
+  control(db, table, "index_prepare", params);
   for (steps = 0;; ++steps) {
     REQUIRE(steps < MAX_LIFECYCLE_STEPS);
     job = read_job(db, table);
@@ -1128,6 +1246,29 @@ static int projected_vectors_identical(const KnnList *expected,
   return 1;
 }
 
+/* Captures one already-projected row from an open host cursor with explicit
+ * column indexes, so a host may select distance before embedding. */
+static void capture_projected_row_columns(sqlite3_stmt *statement,
+                                          int rowid_column, int distance_column,
+                                          int vector_column, int dimension,
+                                          KnnList *list) {
+  KnnResult *result;
+  const void *blob;
+  int bytes;
+  REQUIRE(list->count < RESULT_SLOTS);
+  result = &list->rows[list->count];
+  result->rowid = sqlite3_column_int64(statement, rowid_column);
+  bytes = sqlite3_column_bytes(statement, vector_column);
+  REQUIRE(bytes == dimension * (int)sizeof(float));
+  REQUIRE(bytes > 0 && (size_t)bytes <= PROJECTED_VECTOR_BYTES);
+  blob = sqlite3_column_blob(statement, vector_column);
+  REQUIRE(blob != NULL);
+  memcpy(result->vector, blob, (size_t)bytes);
+  result->vector_bytes = (size_t)bytes;
+  result->distance = sqlite3_column_double(statement, distance_column);
+  ++list->count;
+}
+
 typedef struct KnnMeasurement {
   int k;
   int l;
@@ -1142,6 +1283,10 @@ typedef struct KnnMeasurement {
   uint64_t retained_before;
   uint64_t retained_after;
   uint64_t prepare_attempts;
+  /* Per-generation adjacency byte bound observed on this window's NodeExpand
+   * (or graph-node) SQL text, and whether one was seen at all. */
+  int node_bound_seen;
+  uint64_t node_bound_bytes;
   uint64_t last_search_l;
   uint64_t reader_executions_delta;
   QueryCounters query;
@@ -1210,6 +1355,8 @@ static KnnMeasurement measure_knn_window(sqlite3 *db, const char *table,
                                     ? spec.retained_before
                                     : test_api.query_stmt_retained();
   trace_statements = 0;
+  trace_node_bound_seen = 0;
+  trace_node_bound_bytes = 0;
   trace_counting = 1;
   REQUIRE(sqlite3_trace_v2(db, SQLITE_TRACE_STMT, trace_callback, NULL) ==
           SQLITE_OK);
@@ -1247,6 +1394,8 @@ static KnnMeasurement measure_knn_window(sqlite3 *db, const char *table,
   REQUIRE(sqlite3_trace_v2(db, 0, NULL, NULL) == SQLITE_OK);
   measurement.after_finalize = read_counters();
   measurement.retained_after = test_api.query_stmt_retained();
+  measurement.node_bound_seen = trace_node_bound_seen;
+  measurement.node_bound_bytes = trace_node_bound_bytes;
   measurement.prepare_attempts = test_api.prepare_attempts();
   measurement.last_search_l = test_api.last_search_l();
   measurement.reader_executions_delta =
@@ -1652,9 +1801,10 @@ static void check_c3_exact_identity(const char *label,
 
 /* --- test body ------------------------------------------------------------ */
 
-static int64_t create_and_publish(sqlite3 *db, const char *table,
-                                  const char *options, int64_t rows,
-                                  int dimension, Candidate *candidate) {
+static int64_t create_and_publish_params(sqlite3 *db, const char *table,
+                                         const char *options, int64_t rows,
+                                         int dimension, const char *params,
+                                         Candidate *candidate) {
   char ddl[768];
   int written = snprintf(
       ddl, sizeof(ddl),
@@ -1666,9 +1816,16 @@ static int64_t create_and_publish(sqlite3 *db, const char *table,
   execute(db, ddl);
   populate(db, table, rows, dimension);
   REQUIRE(status_u64(db, table, "\"pending_count\":") == (uint64_t)rows);
-  Candidate created = publish_index(db, table, rows);
+  Candidate created = publish_index_params(db, table, params, rows);
   if (candidate != NULL) *candidate = created;
   return (int64_t)created.population;
+}
+
+static int64_t create_and_publish(sqlite3 *db, const char *table,
+                                  const char *options, int64_t rows,
+                                  int dimension, Candidate *candidate) {
+  return create_and_publish_params(db, table, options, rows, dimension, "{}",
+                                   candidate);
 }
 
 /* --- streaming code-store fixtures --------------------------------------- */
@@ -1784,6 +1941,495 @@ static int stream_probe_identical(const StreamProbe *expected,
   return knn_lists_identical(&expected->list, &actual->list);
 }
 
+/* --- T5 cross-generation WAL publish and pinned-cursor gauge test --------- */
+
+/* One file-backed WAL database with a reader connection and a writer/maintainer
+ * connection. Gen 1 is built with an SQ4 override, a lazy-projection cursor is
+ * pinned across the Gen 2 (quantization=none, raised degree) publish, and the
+ * reader then proves the generation switch evicts the stale Gen-1 statement
+ * pool and navigation entry, re-prepares Slot 0/Slot 1 with Gen 2's bounds and
+ * two-table NodeScore shape, converges to 0-prepare warm hits, switches back to
+ * a quantized generation, and closes with an exactly conserved global gauge. */
+static void test_cross_generation_wal(const char *extension,
+                                      const char *database) {
+  char path[1024];
+  char sql[512];
+  Candidate gen1;
+  Candidate gen2;
+  Candidate gen3;
+  sqlite3 *reader;
+  sqlite3 *writer;
+  sqlite3_stmt *cursor = NULL;
+  KnnMeasurement gen1_cold;
+  KnnMeasurement gen1_warm;
+  KnnMeasurement gen1_projected;
+  KnnMeasurement gen2_first;
+  KnnMeasurement gen2_second;
+  KnnMeasurement gen2_third;
+  KnnMeasurement gen3_first;
+  KnnMeasurement gen3_second;
+  KnnMeasurement gen3_third;
+  KnnList pinned;
+  Counters pinned_before;
+  Counters pinned_after;
+  Counters close_before;
+  Counters close_after;
+  uint64_t pinned_retained_before;
+  uint64_t pinned_retained_after;
+  uint64_t close_retained_before;
+  uint64_t close_retained_after;
+  int64_t population;
+  int pinned_step_code;
+  int pinned_finalize_code;
+  int written;
+  int rc;
+
+  memset(&pinned, 0, sizeof(pinned));
+  written = snprintf(path, sizeof(path), "%s.wal", database);
+  REQUIRE(written > 0 && (size_t)written < sizeof(path));
+  reserve_database_file(path);
+  reader = open_host(extension, path);
+  writer = open_host(extension, path);
+  /* WAL is what lets the writer publish while the reader's lazy-projection
+   * cursor keeps its snapshot anchor open. Loading the extension reads the
+   * database header on each connection, so both explicitly switch (and then
+   * observe) the same persistent WAL mode. */
+  execute(writer, "PRAGMA journal_mode=WAL");
+  execute(reader, "PRAGMA journal_mode=WAL");
+  {
+    char *mode = query_text(writer, "PRAGMA journal_mode");
+    REQUIRE(strcmp(mode, "wal") == 0);
+    sqlite3_free(mode);
+    mode = query_text(reader, "PRAGMA journal_mode");
+    REQUIRE(strcmp(mode, "wal") == 0);
+    sqlite3_free(mode);
+  }
+  test_api.reset_counters();
+  REQUIRE(test_api.query_stmt_retained() == 0);
+
+  /* --- Gen 1: the writer builds and publishes an SQ4 graph. --- */
+  population = create_and_publish_params(writer, WAL_TABLE, WAL_OPTIONS,
+                                         WAL_ROWS, WAL_DIMENSION,
+                                         WAL_GEN1_PARAMS, &gen1);
+  REQUIRE(population == WAL_ROWS);
+  REQUIRE(gen1.effective_quantizer == 3);
+  {
+    char *json = status_json(writer, WAL_TABLE);
+    CHECK(strstr(json, "\"published_config\":{") != NULL);
+    CHECK(strstr(json, "\"degree\":8") != NULL);
+    CHECK(strstr(json, "\"build_list_size\":24") != NULL);
+    CHECK(strstr(json, "\"quantization\":\"sq4\"") != NULL);
+    sqlite3_free(json);
+  }
+  printf("WAL_GEN1 table=%s rows=%" PRIu64
+         " degree=8 build_list_size=24 quantization=sq4\n",
+         WAL_TABLE, (uint64_t)population);
+
+  /* Prime the reader's lazy vtab xConnect (the table was created by the other
+   * connection) so the measured cold window starts on an already-open table
+   * and the one-shot schema validation never skews its statement counts. */
+  {
+    char prime_sql[128];
+    sqlite3_stmt *prime = NULL;
+    int prime_rc;
+    written = snprintf(prime_sql, sizeof(prime_sql),
+                       "SELECT rowid FROM %s WHERE rowid=-1", WAL_TABLE);
+    REQUIRE(written > 0 && (size_t)written < sizeof(prime_sql));
+    REQUIRE(sqlite3_prepare_v2(reader, prime_sql, -1, &prime, NULL) ==
+            SQLITE_OK);
+    while ((prime_rc = sqlite3_step(prime)) == SQLITE_ROW) {
+    }
+    REQUIRE(prime_rc == SQLITE_DONE);
+    REQUIRE(sqlite3_finalize(prime) == SQLITE_OK);
+  }
+
+  /* --- Gen 1 on the reader: cold + warm quantized windows. The warm window
+   * proves the retained pool and the three-table RerankPoint Slot-1 form. --- */
+  gen1_cold = measure_knn_rows(reader, WAL_TABLE, WAL_K, WAL_L,
+                               wal_query_vector, WAL_DIMENSION);
+  gen1_warm = measure_knn_rows(reader, WAL_TABLE, WAL_K, WAL_L,
+                               wal_query_vector, WAL_DIMENSION);
+  check_c3_quantized_identity("wal-gen1-cold", &gen1_cold, 3, ROUTE_COLD);
+  check_c3_quantized_identity("wal-gen1-warm", &gen1_warm, 3, ROUTE_WARM);
+  CHECK(gen1_cold.rows == (size_t)WAL_K);
+  CHECK(gen1_warm.rows == (size_t)WAL_K);
+  /* degree=8 -> physical degree 10 -> a 40-byte adjacency bound. */
+  CHECK(gen1_cold.node_bound_seen == 1);
+  CHECK(gen1_cold.node_bound_bytes == 40);
+  CHECK(knn_lists_identical(&gen1_cold.list, &gen1_warm.list));
+  gen1_projected = measure_knn_projected(reader, WAL_TABLE, WAL_K, WAL_L,
+                                         wal_query_vector, WAL_DIMENSION);
+  CHECK(gen1_projected.step_code == SQLITE_DONE);
+  CHECK(gen1_projected.rows == (size_t)WAL_K);
+  CHECK(gen1_projected.query.projection == (uint64_t)WAL_K);
+  CHECK(knn_lists_identical(&gen1_cold.list, &gen1_projected.list));
+  check_statement_balance("wal-gen1-projected", ROUTE_WARM, &gen1_projected);
+  printf("WAL_GEN1_QUERY cold_prepares=%" PRIu64 " warm_prepares=%" PRIu64
+         " warm_rerank_point=%" PRIu64 " warm_node_score=%" PRIu64
+         " warm_retained=%" PRIu64 " projected_rows=%zu projection=%" PRIu64
+         " cold_node_bound=%" PRIu64 "\n",
+         gen1_cold.after_finalize.prepares, gen1_warm.after_finalize.prepares,
+         gen1_warm.query.point_rerank_point, gen1_warm.query.point_node_score,
+         gen1_warm.retained_after, gen1_projected.rows,
+         gen1_projected.query.projection, gen1_cold.node_bound_bytes);
+
+  /* --- Pin a lazy-projection cursor on Gen 1: step exactly one row and keep
+   * the cursor (and its snapshot anchor) open across the Gen 2 publish. The
+   * host asks for distance before embedding here, so xColumn must resolve the
+   * lazy COL_VECTOR projection independently of the column order. --- */
+  written = snprintf(sql, sizeof(sql),
+                     "SELECT rowid, distance, embedding FROM %s WHERE "
+                     "knn_search(embedding, knn_param(?1,%d,"
+                     "'{\"search_list_size\":%d}'))",
+                     WAL_TABLE, WAL_K, WAL_L);
+  REQUIRE(written > 0 && (size_t)written < sizeof(sql));
+  test_api.reset_counters();
+  pinned_before = read_counters();
+  pinned_retained_before = test_api.query_stmt_retained();
+  REQUIRE(sqlite3_prepare_v2(reader, sql, -1, &cursor, NULL) == SQLITE_OK);
+  REQUIRE(sqlite3_bind_blob(cursor, 1, wal_query_vector,
+                            (int)((size_t)WAL_DIMENSION * sizeof(float)),
+                            SQLITE_STATIC) == SQLITE_OK);
+  REQUIRE(sqlite3_step(cursor) == SQLITE_ROW);
+  capture_projected_row_columns(cursor, 0, 1, 2, WAL_DIMENSION, &pinned);
+
+  /* --- Gen 2: the writer publishes quantization=none at degree=32 while the
+   * reader's cursor still holds its Gen-1 snapshot anchor. --- */
+  gen2 = publish_index_params(writer, WAL_TABLE, WAL_GEN2_PARAMS, WAL_ROWS);
+  REQUIRE(gen2.population == (uint64_t)WAL_ROWS);
+  population = (int64_t)gen2.population;
+  REQUIRE(gen2.effective_quantizer == 0);
+  REQUIRE(gen2.code_row_count == 0);
+  {
+    char *json = status_json(writer, WAL_TABLE);
+    CHECK(strstr(json, "\"degree\":32") != NULL);
+    CHECK(strstr(json, "\"build_list_size\":48") != NULL);
+    CHECK(strstr(json, "\"quantization\":\"none\"") != NULL);
+    sqlite3_free(json);
+  }
+  printf("WAL_GEN2 table=%s rows=%" PRIu64
+         " degree=32 build_list_size=48 quantization=none\n",
+         WAL_TABLE, (uint64_t)population);
+
+  /* --- Drain the pinned cursor: the remaining rows must still project their
+   * Gen-1 canonical vectors byte for byte. --- */
+  while ((rc = sqlite3_step(cursor)) == SQLITE_ROW) {
+    capture_projected_row_columns(cursor, 0, 1, 2, WAL_DIMENSION, &pinned);
+  }
+  pinned_step_code = rc;
+  pinned_finalize_code = sqlite3_finalize(cursor);
+  pinned_after = read_counters();
+  pinned_retained_after = test_api.query_stmt_retained();
+  printf("WAL_PINNED rows=%zu step_code=%d finalize_code=%d prepares=%" PRIu64
+         " finalizes=%" PRIu64 " retained_before=%" PRIu64
+         " retained_after=%" PRIu64 " rows_equal_gen1=%d"
+         " vectors_equal_gen1=%d\n",
+         pinned.count, pinned_step_code, pinned_finalize_code,
+         pinned_after.prepares - pinned_before.prepares,
+         pinned_after.finalizes - pinned_before.finalizes,
+         pinned_retained_before, pinned_retained_after,
+         knn_lists_identical(&gen1_projected.list, &pinned),
+         projected_vectors_identical(&gen1_projected.list, &pinned));
+  CHECK(pinned.count == (size_t)WAL_K);
+  CHECK(pinned_step_code == SQLITE_DONE);
+  CHECK(pinned_finalize_code == SQLITE_OK);
+  CHECK(pinned_retained_before > 0);
+  CHECK(knn_lists_identical(&gen1_projected.list, &pinned));
+  CHECK(projected_vectors_identical(&gen1_projected.list, &pinned));
+  /* Exact conservation across the pinned window, which also spans the writer's
+   * entire Gen-2 publication on the other connection. */
+  CHECK(pinned_after.prepares - pinned_before.prepares +
+            pinned_retained_before ==
+        pinned_after.finalizes - pinned_before.finalizes +
+            pinned_retained_after);
+
+  /* --- Query 1 on Gen 2 observes the generation change: the stale Gen-1
+   * QueryStatements and navigation entry are evicted, Slot 0 re-prepares with
+   * Gen-2's adjacency bound and Slot 1 re-prepares as the two-table NodeScore
+   * form (never the three-table RerankPoint form). --- */
+  gen2_first = measure_knn_rows(reader, WAL_TABLE, WAL_K, WAL_L,
+                                wal_query_vector, WAL_DIMENSION);
+  check_c3_exact_identity("wal-gen2-q1", &gen2_first, ROUTE_COLD);
+  CHECK(gen2_first.rows == (size_t)WAL_K);
+  CHECK(gen2_first.query.stmt_evictions >= 1);
+  CHECK(gen2_first.query.nav_evictions == 1);
+  CHECK(gen2_first.query.point_node_score == 1);
+  CHECK(gen2_first.query.point_rerank_point == 0);
+  /* Slot 0 re-prepared with Gen-2's degree: 32 -> physical degree 41 -> 164. */
+  CHECK(gen2_first.node_bound_seen == 1);
+  CHECK(gen2_first.node_bound_bytes == 164);
+
+  /* Query 2 finalizes nothing and re-admits the generation's metadata anchor
+   * that Query 1's stale epoch lease had to release at close. */
+  gen2_second = measure_knn_rows(reader, WAL_TABLE, WAL_K, WAL_L,
+                                 wal_query_vector, WAL_DIMENSION);
+  check_statement_balance("wal-gen2-q2", ROUTE_WARM, &gen2_second);
+  CHECK(gen2_second.step_code == SQLITE_DONE);
+  CHECK(gen2_second.rows == (size_t)WAL_K);
+  CHECK(knn_lists_identical(&gen2_first.list, &gen2_second.list));
+  CHECK(gen2_second.query.nav_hits == 1);
+  CHECK(gen2_second.after_finalize.prepares >= 1);
+  CHECK(gen2_second.query.stmt_misses >= 1);
+  CHECK(gen2_second.retained_after > gen2_second.retained_before);
+  CHECK(gen2_second.query.point_node_score == 1);
+  CHECK(gen2_second.query.point_rerank_point == 0);
+
+  /* Query 3 on Gen 2 is the 0-prepare retained warm hit. */
+  gen2_third = measure_knn_rows(reader, WAL_TABLE, WAL_K, WAL_L,
+                                wal_query_vector, WAL_DIMENSION);
+  check_c3_exact_identity("wal-gen2-q3", &gen2_third, ROUTE_WARM);
+  CHECK(gen2_third.rows == (size_t)WAL_K);
+  CHECK(knn_lists_identical(&gen2_first.list, &gen2_third.list));
+  printf("WAL_GEN2_QUERY q1_prepares=%" PRIu64 " q2_prepares=%" PRIu64
+         " q3_prepares=%" PRIu64 " q1_evictions=%" PRIu64
+         " q1_nav_evictions=%" PRIu64 " q1_node_score=%" PRIu64
+         " q1_rerank_point=%" PRIu64 " q2_retained_before=%" PRIu64
+         " q2_retained_after=%" PRIu64 " q3_retained=%" PRIu64 "\n",
+         gen2_first.after_finalize.prepares, gen2_second.after_finalize.prepares,
+         gen2_third.after_finalize.prepares, gen2_first.query.stmt_evictions,
+         gen2_first.query.nav_evictions, gen2_first.query.point_node_score,
+         gen2_first.query.point_rerank_point, gen2_second.retained_before,
+         gen2_second.retained_after, gen2_third.retained_after);
+  printf("WAL_GEN2_BOUND node_expand_adjacency_bytes=%" PRIu64 "\n",
+         gen2_first.node_bound_bytes);
+
+  /* --- Gen 3: switch back to a quantized graph at the declared degree. --- */
+  gen3 = publish_index_params(writer, WAL_TABLE, WAL_GEN3_PARAMS, WAL_ROWS);
+  REQUIRE(gen3.population == (uint64_t)WAL_ROWS);
+  population = (int64_t)gen3.population;
+  REQUIRE(gen3.effective_quantizer == 1);
+  {
+    char *json = status_json(writer, WAL_TABLE);
+    CHECK(strstr(json, "\"degree\":16") != NULL);
+    CHECK(strstr(json, "\"build_list_size\":32") != NULL);
+    CHECK(strstr(json, "\"quantization\":\"sq8\"") != NULL);
+    sqlite3_free(json);
+  }
+  printf("WAL_GEN3 table=%s rows=%" PRIu64
+         " degree=16 build_list_size=32 quantization=sq8\n",
+         WAL_TABLE, (uint64_t)population);
+
+  gen3_first = measure_knn_rows(reader, WAL_TABLE, WAL_K, WAL_L,
+                                wal_query_vector, WAL_DIMENSION);
+  check_c3_quantized_identity("wal-gen3-q1", &gen3_first, 1, ROUTE_COLD);
+  CHECK(gen3_first.rows == (size_t)WAL_K);
+  CHECK(gen3_first.query.stmt_evictions >= 1);
+  CHECK(gen3_first.query.nav_evictions == 1);
+  CHECK(gen3_first.query.point_rerank_point == 1);
+  CHECK(gen3_first.query.point_node_score == 0);
+  /* Slot 0 switches back to the quantized generation: 16 -> 20 -> 80. */
+  CHECK(gen3_first.node_bound_seen == 1);
+  CHECK(gen3_first.node_bound_bytes == 80);
+
+  gen3_second = measure_knn_rows(reader, WAL_TABLE, WAL_K, WAL_L,
+                                 wal_query_vector, WAL_DIMENSION);
+  check_statement_balance("wal-gen3-q2", ROUTE_WARM, &gen3_second);
+  CHECK(gen3_second.step_code == SQLITE_DONE);
+  CHECK(gen3_second.rows == (size_t)WAL_K);
+  CHECK(knn_lists_identical(&gen3_first.list, &gen3_second.list));
+  CHECK(gen3_second.query.nav_hits == 1);
+  CHECK(gen3_second.after_finalize.prepares >= 1);
+  CHECK(gen3_second.retained_after > gen3_second.retained_before);
+  CHECK(gen3_second.query.point_rerank_point == 1);
+  CHECK(gen3_second.query.point_node_score == 0);
+
+  gen3_third = measure_knn_rows(reader, WAL_TABLE, WAL_K, WAL_L,
+                                wal_query_vector, WAL_DIMENSION);
+  check_c3_quantized_identity("wal-gen3-q3", &gen3_third, 1, ROUTE_WARM);
+  CHECK(gen3_third.rows == (size_t)WAL_K);
+  CHECK(knn_lists_identical(&gen3_first.list, &gen3_third.list));
+  printf("WAL_GEN3_QUERY q1_prepares=%" PRIu64 " q2_prepares=%" PRIu64
+         " q3_prepares=%" PRIu64 " q1_evictions=%" PRIu64
+         " q1_nav_evictions=%" PRIu64 " q1_rerank_point=%" PRIu64
+         " q1_node_score=%" PRIu64 " q3_retained=%" PRIu64 "\n",
+         gen3_first.after_finalize.prepares, gen3_second.after_finalize.prepares,
+         gen3_third.after_finalize.prepares, gen3_first.query.stmt_evictions,
+         gen3_first.query.nav_evictions, gen3_first.query.point_rerank_point,
+         gen3_first.query.point_node_score, gen3_third.retained_after);
+  printf("WAL_GEN3_BOUND node_expand_adjacency_bytes=%" PRIu64 "\n",
+         gen3_first.node_bound_bytes);
+
+  /* --- Closing both connections must finalize every retained statement and
+   * leave the global gauge exactly at zero. --- */
+  close_retained_before = test_api.query_stmt_retained();
+  close_before = read_counters();
+  REQUIRE(sqlite3_close(reader) == SQLITE_OK);
+  REQUIRE(sqlite3_close(writer) == SQLITE_OK);
+  close_after = read_counters();
+  close_retained_after = test_api.query_stmt_retained();
+  printf("WAL_CLOSE_GAUGE prepares=%" PRIu64 " finalizes=%" PRIu64
+         " retained_before=%" PRIu64 " retained_after=%" PRIu64
+         " balanced=%d\n",
+         close_after.prepares - close_before.prepares,
+         close_after.finalizes - close_before.finalizes, close_retained_before,
+         close_retained_after,
+         close_after.prepares - close_before.prepares + close_retained_before ==
+             close_after.finalizes - close_before.finalizes +
+                 close_retained_after);
+  CHECK(close_after.prepares - close_before.prepares + close_retained_before ==
+        close_after.finalizes - close_before.finalizes + close_retained_after);
+  CHECK(close_retained_after == 0);
+  remove_database_files(path);
+}
+
+/* --- T5 oversized build-parameter payload tamper test -------------------- */
+
+static void tamper_generation_column(sqlite3 *db, const char *table,
+                                     const char *column, const char *payload,
+                                     int payload_bytes) {
+  char sql[512];
+  sqlite3_stmt *statement = NULL;
+  int written = snprintf(sql, sizeof(sql),
+                         "UPDATE %s_diskann_generations SET %s=?1 "
+                         "WHERE generation_id=1",
+                         table, column);
+  REQUIRE(written > 0 && (size_t)written < sizeof(sql));
+  REQUIRE(sqlite3_prepare_v2(db, sql, -1, &statement, NULL) == SQLITE_OK);
+  REQUIRE(sqlite3_bind_text(statement, 1, payload, payload_bytes,
+                            SQLITE_STATIC) == SQLITE_OK);
+  REQUIRE(sqlite3_step(statement) == SQLITE_DONE);
+  REQUIRE(sqlite3_finalize(statement) == SQLITE_OK);
+}
+
+static void restore_generation_column(sqlite3 *db, const char *table,
+                                      const char *column, int64_t value) {
+  char sql[512];
+  sqlite3_stmt *statement = NULL;
+  int written = snprintf(sql, sizeof(sql),
+                         "UPDATE %s_diskann_generations SET %s=?1 "
+                         "WHERE generation_id=1",
+                         table, column);
+  REQUIRE(written > 0 && (size_t)written < sizeof(sql));
+  REQUIRE(sqlite3_prepare_v2(db, sql, -1, &statement, NULL) == SQLITE_OK);
+  REQUIRE(sqlite3_bind_int64(statement, 1, value) == SQLITE_OK);
+  REQUIRE(sqlite3_step(statement) == SQLITE_DONE);
+  REQUIRE(sqlite3_finalize(statement) == SQLITE_OK);
+}
+
+/* T5.5: a Format-7 generation whose degree, build_list_size, alpha_bits or
+ * quantization column stores an oversized TEXT payload must fail closed as
+ * SQLITE_CORRUPT, never SQLITE_TOOBIG, even when the reading connection lowers
+ * SQLITE_LIMIT_LENGTH to 8 KiB. The four INTEGER-affinity columns are read
+ * through the typeof pre-copy projection, so SQLite never materializes the
+ * 2 MiB value and Rust rejects the SQL NULL projection as corruption. */
+static void test_oversized_build_param_tamper(const char *extension,
+                                              const char *database) {
+  static const char *const columns[] = {"degree", "build_list_size",
+                                        "alpha_bits", "quantization"};
+  char path[1024];
+  char sql[512];
+  char type_sql[256];
+  char *payload;
+  int64_t original[4];
+  sqlite3 *db;
+  sqlite3 *raw;
+  size_t index;
+  int written;
+
+  written = snprintf(path, sizeof(path), "%s.tamper", database);
+  REQUIRE(written > 0 && (size_t)written < sizeof(path));
+  reserve_database_file(path);
+  db = open_host(extension, path);
+  create_and_publish(db, TAMPER_TABLE, TAMPER_OPTIONS, TAMPER_ROWS, DIMENSION,
+                     NULL);
+  written = snprintf(sql, sizeof(sql),
+                     "SELECT degree,build_list_size,alpha_bits,quantization "
+                     "FROM %s_diskann_generations WHERE generation_id=1",
+                     TAMPER_TABLE);
+  REQUIRE(written > 0 && (size_t)written < sizeof(sql));
+  {
+    sqlite3_stmt *statement = NULL;
+    REQUIRE(sqlite3_prepare_v2(db, sql, -1, &statement, NULL) == SQLITE_OK);
+    REQUIRE(sqlite3_step(statement) == SQLITE_ROW);
+    for (index = 0; index < 4; ++index) {
+      REQUIRE(sqlite3_column_type(statement, (int)index) == SQLITE_INTEGER);
+      original[index] = sqlite3_column_int64(statement, (int)index);
+    }
+    REQUIRE(sqlite3_step(statement) == SQLITE_DONE);
+    REQUIRE(sqlite3_finalize(statement) == SQLITE_OK);
+  }
+  REQUIRE(sqlite3_close(db) == SQLITE_OK);
+
+  payload = (char *)malloc((size_t)TAMPER_PAYLOAD_BYTES);
+  REQUIRE(payload != NULL);
+  memset(payload, 'A', (size_t)TAMPER_PAYLOAD_BYTES);
+
+  for (index = 0; index < sizeof(columns) / sizeof(columns[0]); ++index) {
+    ErrorProbe status_probe;
+    ErrorProbe knn_probe;
+    char *type;
+
+    /* The tamper runs on a plain SQLite handle at the default length limit.
+     * INTEGER affinity leaves a non-numeric 2 MiB TEXT payload as TEXT, and
+     * ignore_check_constraints bypasses the range CHECK constraints. */
+    REQUIRE(sqlite3_open(path, &raw) == SQLITE_OK);
+    REQUIRE(sqlite3_extended_result_codes(raw, 1) == SQLITE_OK);
+    execute(raw, "PRAGMA ignore_check_constraints=ON");
+    tamper_generation_column(raw, TAMPER_TABLE, columns[index], payload,
+                             TAMPER_PAYLOAD_BYTES);
+    written = snprintf(type_sql, sizeof(type_sql),
+                       "SELECT typeof(%s) FROM %s_diskann_generations "
+                       "WHERE generation_id=1",
+                       columns[index], TAMPER_TABLE);
+    REQUIRE(written > 0 && (size_t)written < sizeof(type_sql));
+    type = query_text(raw, type_sql);
+    REQUIRE(strcmp(type, "text") == 0);
+    sqlite3_free(type);
+    REQUIRE(sqlite3_close(raw) == SQLITE_OK);
+
+    /* Reopen with the tight length limit before any table read. */
+    db = open_host(extension, path);
+    REQUIRE(sqlite3_limit(db, SQLITE_LIMIT_LENGTH, TAMPER_LENGTH_LIMIT) >
+            TAMPER_LENGTH_LIMIT);
+    written = snprintf(sql, sizeof(sql),
+                       "SELECT vectorlite_index_status('main','%s')",
+                       TAMPER_TABLE);
+    REQUIRE(written > 0 && (size_t)written < sizeof(sql));
+    status_probe = probe_sql_error(db, sql, NULL, 0);
+    knn_sql(sql, sizeof(sql), TAMPER_TABLE, TAMPER_K, TAMPER_L);
+    knn_probe = probe_sql_error(db, sql, query_vector, DIMENSION);
+    printf("TAMPER column=%s limit=%d status_step=%d status_primary=%d "
+           "status_extended=%d status_rows=%zu knn_step=%d knn_primary=%d "
+           "knn_extended=%d knn_rows=%zu message=\"%s\"\n",
+           columns[index], TAMPER_LENGTH_LIMIT, status_probe.step_code,
+           status_probe.primary_code, status_probe.extended_code,
+           status_probe.rows, knn_probe.step_code, knn_probe.primary_code,
+           knn_probe.extended_code, knn_probe.rows, knn_probe.message);
+    CHECK((status_probe.step_code & 0xff) == SQLITE_CORRUPT);
+    CHECK(status_probe.primary_code == SQLITE_CORRUPT);
+    CHECK(status_probe.extended_code == SQLITE_CORRUPT);
+    CHECK(status_probe.rows == 0);
+    CHECK((status_probe.step_code & 0xff) != SQLITE_TOOBIG);
+    CHECK((knn_probe.step_code & 0xff) == SQLITE_CORRUPT);
+    CHECK(knn_probe.primary_code == SQLITE_CORRUPT);
+    CHECK(knn_probe.extended_code == SQLITE_CORRUPT);
+    CHECK(knn_probe.rows == 0);
+    CHECK((knn_probe.step_code & 0xff) != SQLITE_TOOBIG);
+    REQUIRE(sqlite3_close(db) == SQLITE_OK);
+
+    /* Restore the legitimate value so the next column is tested alone. */
+    REQUIRE(sqlite3_open(path, &raw) == SQLITE_OK);
+    execute(raw, "PRAGMA ignore_check_constraints=ON");
+    restore_generation_column(raw, TAMPER_TABLE, columns[index],
+                              original[index]);
+    REQUIRE(sqlite3_close(raw) == SQLITE_OK);
+  }
+  free(payload);
+
+  /* Every restored column serves again, proving the failure was the payload. */
+  db = open_host(extension, path);
+  knn_sql(sql, sizeof(sql), TAMPER_TABLE, TAMPER_K, TAMPER_L);
+  {
+    ErrorProbe healthy = probe_sql_error(db, sql, query_vector, DIMENSION);
+    printf("TAMPER_RESTORED step_code=%d rows=%zu\n", healthy.step_code,
+           healthy.rows);
+    CHECK(healthy.step_code == SQLITE_DONE);
+    CHECK(healthy.rows == 1);
+  }
+  REQUIRE(sqlite3_close(db) == SQLITE_OK);
+  remove_database_files(path);
+}
+
 /* --- main ----------------------------------------------------------------- */
 
 int main(int argc, char **argv) {
@@ -1861,6 +2507,9 @@ int main(int argc, char **argv) {
   }
   for (int index = 0; index < SQ4_DIMENSION; ++index) {
     sq4_query_vector[index] = (float)cos((double)index * 0.0625);
+  }
+  for (int index = 0; index < WAL_DIMENSION; ++index) {
+    wal_query_vector[index] = (float)cos((double)index * 0.125);
   }
 
   db = open_host(extension, database);
@@ -2827,6 +3476,12 @@ int main(int argc, char **argv) {
       }
     }
   }
+
+  /* --- T5 cross-generation WAL publish, pinned-cursor gauge conservation and
+   * oversized build-parameter tamper fixtures. Each owns and removes its own
+   * file-backed database and journal companions. --- */
+  test_cross_generation_wal(extension, database);
+  test_oversized_build_param_tamper(extension, database);
 
   printf("SUMMARY success_table=%s success_rows=%" PRIu64
          " quantizer=%" PRIu64 " code_rows=%" PRIu64 " total_units=%" PRIu64

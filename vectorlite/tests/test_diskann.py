@@ -1763,16 +1763,16 @@ os._exit(73)
         reopened.close()
 
 
-def test_diskann_format6_round_trip_reopen_query_and_literal(extension_path, tmp_path):
-    """T1 defect class: a Format-6 database reopens and queries successfully.
+def test_diskann_format7_round_trip_reopen_query_and_literal(extension_path, tmp_path):
+    """T1 defect class: a Format-7 database reopens and queries successfully.
 
-    The stored meta literal is exactly 6 and the status JSON reports format 6.
+    The stored meta literal is exactly 7 and the status JSON reports format 7.
     A close/reopen of the same file must answer the same KNN query, prove a clean
     integrity check, and reject a literal that no longer matches the compiled
-    Format-6 layouts instead of silently misreading it. A literal-mismatch
+    Format-7 layouts instead of silently misreading it. A literal-mismatch
     regression therefore fails this test rather than passing through.
     """
-    path = tmp_path / "format6-round-trip.db"
+    path = tmp_path / "format7-round-trip.db"
     connection = _open(extension_path, path)
     try:
         _create(connection)
@@ -1783,8 +1783,8 @@ def test_diskann_format6_round_trip_reopen_query_and_literal(extension_path, tmp
         connection.close()
     reopened = _open(extension_path, path, readonly=True)
     try:
-        assert reopened.execute("SELECT format_version FROM v_diskann_meta").fetchone() == (6,)
-        assert _status(reopened)["format"] == 6
+        assert reopened.execute("SELECT format_version FROM v_diskann_meta").fetchone() == (7,)
+        assert _status(reopened)["format"] == 7
         assert _knn(reopened, query=[4.0, 2.0], k=1) == [(42, 0.0)]
         assert reopened.execute("PRAGMA integrity_check").fetchone() == ("ok",)
     finally:
@@ -1792,7 +1792,7 @@ def test_diskann_format6_round_trip_reopen_query_and_literal(extension_path, tmp
     raw = sqlite3.connect(path, isolation_level=None)
     try:
         raw.execute("PRAGMA ignore_check_constraints=ON")
-        raw.execute("UPDATE v_diskann_meta SET format_version=5")
+        raw.execute("UPDATE v_diskann_meta SET format_version=6")
     finally:
         raw.close()
     mismatched = _open(extension_path, path)
@@ -1803,14 +1803,14 @@ def test_diskann_format6_round_trip_reopen_query_and_literal(extension_path, tmp
         mismatched.close()
 
 
-@pytest.mark.parametrize("legacy", [1, 4, 5])
+@pytest.mark.parametrize("legacy", [1, 2, 3, 4, 5, 6])
 def test_diskann_legacy_format_connects_fail_closed_before_mutation(extension_path, tmp_path, legacy):
-    """C1/C3: Format 1..5 stores are rejected on connect with SQLITE_CORRUPT.
+    """C1/C3: Format 1..6 stores are rejected on connect with SQLITE_CORRUPT.
 
-    Format 5 never shipped and no migration exists, so a stale store must fail
-    closed before any shadow row is written: the reopen raises the verifier's
-    corruption error, the connection reports SQLITE_CORRUPT, and total_changes
-    stays at zero (no repair/backfill mutation is attempted).
+    Formats 1..6 never shipped as migration sources and no migration exists, so a
+    stale store must fail closed before any shadow row is written: the reopen
+    raises the verifier's corruption error, the connection reports SQLITE_CORRUPT,
+    and total_changes stays at zero (no repair/backfill mutation is attempted).
     """
     path = tmp_path / f"legacy-format-{legacy}.db"
     connection = _open(extension_path, path)

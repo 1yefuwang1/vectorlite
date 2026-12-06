@@ -34,6 +34,55 @@ def blob(values):
     return np.asarray(values, dtype="<f4").tobytes()
 
 
+# Format 7 persists the four build parameters on every generation/job row and
+# requires each row's config_hash to be the exact BuildConfig digest for them.
+QUANTIZATION_TAGS = {"auto": 0, "none": 1, "sq8": 2, "sq4": 3, "pq": 4}
+DIGEST_PREFIX = b"vectorlite/native-oneshot/0.60.0/config/v2"
+DIGEST_SUFFIX = b"saturate=true/slack=1.3/occlusion=750/backedges=R/frozen=1/prefetch=default"
+
+
+def build_config_digest(dimension, metric, degree, build_list_size, alpha, quantization):
+    """Mirrors BuildConfig::digest() in vectorlite/src/diskann_build.rs."""
+    return hashlib.sha256(
+        b"".join(
+            (
+                DIGEST_PREFIX,
+                struct.pack("<Q", dimension),
+                struct.pack("<B", 1 if metric == "cosine" else 0),
+                b"quantization=" + quantization.encode(),
+                struct.pack("<Q", degree),
+                struct.pack("<Q", build_list_size),
+                struct.pack("<I", struct.unpack("<I", struct.pack("<f", alpha))[0]),
+                struct.pack("<Q", 42),
+                struct.pack("<Q", 1),
+                DIGEST_SUFFIX,
+            )
+        )
+    ).digest()
+
+
+def build_param_values(db, schema="main"):
+    """The declared table's four Format-7 build-parameter columns and config_hash."""
+    descriptor = json.loads(
+        db.execute(f'SELECT descriptor FROM "{schema}".v_diskann_meta').fetchone()[0]
+    )
+    options = descriptor["options"]
+    build = (
+        options["degree"],
+        options["build_list_size"],
+        struct.unpack("<I", struct.pack("<f", options["alpha"]))[0],
+        QUANTIZATION_TAGS[options["quantization"]],
+    )
+    return build, build_config_digest(
+        descriptor["dimension"],
+        descriptor["metric"],
+        options["degree"],
+        options["build_list_size"],
+        options["alpha"],
+        options["quantization"],
+    )
+
+
 def open_db(path=":memory:", readonly=False):
     library = artifact()
     assert library.is_file(), f"build or install the extension first: {library}"
@@ -139,9 +188,11 @@ def inject_csr(db, entries=None, adjacency=None, root=None, generation=1, publis
     retired = retired_entries(db, entries, schema)
     eligible = n - len(retired)
     payloads = [slots(entries, ids) for ids in adjacency]
-    # Opaque nonzero fixture hashes, not production digest validation evidence.
+    # Opaque nonzero source/candidate fixture hashes; config_hash is the exact
+    # Format-7 BuildConfig digest of the generation's four build parameters.
     digest = bytes(range(32))
-    db.execute(f'INSERT INTO {prefix}generations(generation_id,job_id,state,source_revision,source_hash,config_hash,total_count,eligible_count,root_local_id) VALUES(?,?,?,?,?,?,?,?,?)', (generation, generation, 1 if published else 0, revision, digest, digest[::-1], n, eligible, n if n else None))
+    build, config_hash = build_param_values(db, schema)
+    db.execute(f'INSERT INTO {prefix}generations(generation_id,job_id,state,source_revision,source_hash,config_hash,total_count,eligible_count,root_local_id,degree,build_list_size,alpha_bits,quantization) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)', (generation, generation, 1 if published else 0, revision, digest, config_hash, n, eligible, n if n else None, *build))
     for i, (entry, rowid, _vector) in enumerate(entries):
         # Lean row shape: the live node stores SQL NULL and keeps its canonical
         # payload in diskann_entries (D1/D10 payload authority).
@@ -161,7 +212,7 @@ def inject_csr(db, entries=None, adjacency=None, root=None, generation=1, publis
         cutoff_entry = db.execute(f'SELECT next_entry_id-1 FROM {prefix}meta').fetchone()[0]
         parent = db.execute(f'SELECT published_generation FROM {prefix}meta').fetchone()[0]
         total_units = n + (1 if n else 0)
-        db.execute(f'INSERT INTO {prefix}jobs(job_id,generation_id,parent_generation,cutoff_revision,fence,owner_nonce,phase,expected_count,scan_entry_id,captured_count,import_cursor,validation_cursor,cleanup_cursor,source_hash,config_hash,candidate_hash,failure_code,cutoff_entry_id,snapshot_chain) VALUES(?,?,?,?,?,NULL,3,?,?,?,?,0,0,?,?,NULL,NULL,?,?)', (generation, generation, parent, revision, generation, n, cutoff_entry, n, total_units, digest, digest[::-1], cutoff_entry, digest))
+        db.execute(f'INSERT INTO {prefix}jobs(job_id,generation_id,parent_generation,cutoff_revision,fence,owner_nonce,phase,expected_count,scan_entry_id,captured_count,import_cursor,validation_cursor,cleanup_cursor,source_hash,config_hash,candidate_hash,failure_code,cutoff_entry_id,snapshot_chain,degree,build_list_size,alpha_bits,quantization) VALUES(?,?,?,?,?,NULL,3,?,?,?,?,0,0,?,?,NULL,NULL,?,?,?,?,?,?)', (generation, generation, parent, revision, generation, n, cutoff_entry, n, total_units, digest, config_hash, cutoff_entry, digest, *build))
         db.execute(f'UPDATE {prefix}meta SET candidate_generation=?,active_job=?,next_fence=max(next_fence,?)', (generation, generation, generation + 1))
     return entries
 
@@ -3783,7 +3834,7 @@ def test_quantization_mode_parsing_and_stored_artifact_shape(mode, kind, rows, e
         candidate = _publish_fixture(db, rows=rows, dim=8, quantization=mode)
         descriptor = _descriptor(db)
         assert descriptor["options"]["quantization"] == mode
-        assert descriptor["format_version"] == 6
+        assert descriptor["format_version"] == 7
         stored = _code_rows(db)
         if kind is None:
             assert stored == []
@@ -8682,3 +8733,427 @@ def test_tight_cache_budget_retains_only_tier_a_readers(mode):
             db.close()
     if _debug_query_stmt_retained() is not None:
         assert _debug_query_stmt_retained() == 0
+
+
+# --- T5: per-maintenance tunable build parameters -------------------------
+#
+# The helpers below drive real public fenced jobs with explicit build-parameter
+# overrides. No candidate is synthesized by editing shadows and no canonical row
+# is dropped or re-ingested: every generation is built from the same table.
+
+CROSS_GENERATION_PARAMS = (
+    {"degree": 32, "build_list_size": 64, "alpha": 1.2, "quantization": "sq4"},
+    {"degree": 64, "build_list_size": 100, "alpha": 1.3, "quantization": "none"},
+    {"degree": 48, "build_list_size": 80, "alpha": 1.1, "quantization": "sq8"},
+    {"degree": 16, "build_list_size": 40, "alpha": 1.2, "quantization": "pq"},
+)
+
+CROSS_GENERATION_DIM = 16
+CROSS_GENERATION_ROWS = 120
+
+
+def _t5_f32(value):
+    """The exact float32 a decimal option token yields."""
+    return struct.unpack("<f", struct.pack("<f", float(value)))[0]
+
+
+def _t5_vectors(rows=CROSS_GENERATION_ROWS, dim=CROSS_GENERATION_DIM, offset=0.0):
+    return [
+        [(rowid % 13) * 0.25 + offset, rowid * 0.5 + offset] + [offset] * (dim - 2)
+        for rowid in range(rows)
+    ]
+
+
+def _t5_publish(
+    db,
+    overrides,
+    *,
+    name="v",
+    schema="main",
+    budget=134217728,
+    max_bytes=65536,
+):
+    """Publishes one generation with explicit build params through public SQL."""
+    _control(db, "index_prepare", overrides, name=name, schema=schema)
+    prepared = _status(db, name, schema)["current_job"]
+    assert prepared["phase"] == 0, prepared
+    job = prepared
+    for _ in range(10000):
+        if job["phase"] == 1:
+            break
+        assert job["phase"] == 0, job
+        _control(
+            db,
+            "index_snapshot_step",
+            {
+                "job_id": job["job_id"],
+                "fence": job["fence"],
+                "max_records": 256,
+                "max_bytes": max_bytes,
+            },
+            name=name,
+            schema=schema,
+        )
+        job = _status(db, name, schema)["current_job"]
+    else:
+        pytest.fail("snapshot capture did not finish")
+    sealed = job
+    base = {"job_id": job["job_id"], "fence": job["fence"]}
+    _control(db, "index_claim_build", base, name=name, schema=schema)
+    candidate = json.loads(
+        db.execute(
+            "SELECT vectorlite_index_build(?,?,?)",
+            (
+                schema,
+                name,
+                json.dumps({**base, "memory_budget_bytes": budget, "workers": 1}),
+            ),
+        ).fetchone()[0]
+    )
+    opts = {
+        **base,
+        "candidate_token": candidate["candidate_token"],
+        "max_records": 256,
+        "max_bytes": max_bytes,
+    }
+    for phase, operation in ((2, "index_import_step"), (3, "index_validate_step")):
+        for _ in range(10000):
+            if _status(db, name, schema)["current_job"]["phase"] != phase:
+                break
+            _control(db, operation, opts, name=name, schema=schema)
+        else:
+            pytest.fail(f"{operation} did not complete")
+    _control(
+        db,
+        "index_publish",
+        {
+            "job_id": job["job_id"],
+            "fence": job["fence"],
+            "candidate_token": candidate["candidate_token"],
+        },
+        name=name,
+        schema=schema,
+    )
+    assert _status(db, name, schema)["current_job"] is None
+    return prepared, sealed, candidate
+
+
+def _t5_expected_config(params):
+    return {
+        "degree": params["degree"],
+        "build_list_size": params["build_list_size"],
+        "alpha": _t5_f32(params["alpha"]),
+        "quantization": params["quantization"],
+    }
+
+
+def _t5_canonical_bits(db, rowid, vector, schema="main"):
+    """Exact float32 distance of one served rowid from its canonical bytes."""
+    stored = np.frombuffer(
+        _committed_vector_bytes(db, int(rowid), schema), dtype="<f4"
+    ).astype(np.float64)
+    query = np.asarray(vector, dtype=np.float64)
+    return struct.pack("<f", float(np.float32(np.sum((stored - query) ** 2))))
+
+
+def _t5_assert_served(db, vector, vectors, k=10, l=40, schema="main"):
+    """Both column lists agree, are canonical, and project the same bytes."""
+    plain = query(db, vector=vector, k=k, l=l, project=False, schema=schema)
+    projected = query(db, vector=vector, k=k, l=l, project=True, schema=schema)
+    assert len(plain) == k, plain
+    _assert_zero_ulp_against_plain(plain, projected)
+    assert [int(row[0]) for row in plain] == [int(row[0]) for row in projected]
+    for row in projected:
+        rowid = int(row[0])
+        served = bytes(row[1])
+        # The canonical version is never re-ingested, so the served projection
+        # stays byte-identical to the committed entry AND to the fixture vector.
+        assert served == _committed_vector_bytes(db, rowid, schema), rowid
+        assert served == blob(vectors[rowid]), rowid
+        assert struct.pack("<f", row[2]) == _t5_canonical_bits(
+            db, rowid, vector, schema
+        ), rowid
+    # The known-nearest row is exact on every generation.
+    assert int(plain[0][0]) == 0, plain
+    assert struct.pack("<f", plain[0][1]) == struct.pack("<f", 0.0), plain
+    return plain
+
+
+def test_cross_generation_build_parameter_transitions_preserve_canonical_rows():
+    """T5.1: one live table transitions across four generations of parameters.
+
+    Gen1 (degree=32, sq4) -> Gen2 (degree=64, none) -> Gen3 (degree=48, sq8) ->
+    Gen4 (degree=16 down, pq) without dropping the table or re-ingesting a
+    canonical vector. Every publish must report the exact flat parameters on
+    current_job and the exact published_config, and every generation must serve
+    canonical top-1 and lazy-projection answers from unchanged canonical bytes.
+    """
+    db = open_db()
+    try:
+        create(
+            db,
+            dim=CROSS_GENERATION_DIM,
+            metric="l2",
+            options="degree=32,build_list_size=100,search_list_size=8,max_visits=65536",
+        )
+        assert _status(db)["published_config"] is None
+        vectors = _t5_vectors()
+        for rowid, vector in enumerate(vectors):
+            insert(db, rowid, vector)
+        probe = [0.0] * CROSS_GENERATION_DIM
+        hashes = []
+        for index, params in enumerate(CROSS_GENERATION_PARAMS, start=1):
+            prepared, sealed, candidate = _t5_publish(db, params)
+            expected = _t5_expected_config(params)
+            # During the job the flat parameters are the resolved override.
+            for job in (prepared, sealed):
+                assert job["phase"] in (0, 1), job
+                assert {key: job[key] for key in expected} == expected, job
+                assert job["quantization"] == params["quantization"]
+                assert struct.pack("<f", job["alpha"]) == struct.pack(
+                    "<f", expected["alpha"]
+                )
+            hashes.append(sealed["config_hash"])
+            served = _status(db)
+            assert served["format"] == 7
+            assert served["published_config"] == expected, index
+            assert served["published_count"] == CROSS_GENERATION_ROWS
+            assert served["canonical_count"] == CROSS_GENERATION_ROWS
+            assert served["pending_count"] == 0
+            assert served["current_job"] is None
+            _t5_assert_served(db, probe, vectors)
+            # The published generation row carries the same four parameters.
+            generation = served["published_generation"]
+            assert db.execute(
+                "SELECT degree,build_list_size,alpha_bits,quantization "
+                "FROM v_diskann_generations WHERE generation_id=?",
+                (generation,),
+            ).fetchone() == (
+                params["degree"],
+                params["build_list_size"],
+                struct.unpack("<I", struct.pack("<f", expected["alpha"]))[0],
+                QUANTIZATION_TAGS[params["quantization"]],
+            )
+            assert candidate["population"] == CROSS_GENERATION_ROWS
+        assert len(set(hashes)) == len(CROSS_GENERATION_PARAMS), hashes
+        assert db.execute("SELECT count(*) FROM v_diskann_entries").fetchone()[0] > 0
+        assert db.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+        print(
+            "T5_CROSS_GENERATION "
+            + json.dumps(
+                {
+                    "generations": len(CROSS_GENERATION_PARAMS),
+                    "rows": CROSS_GENERATION_ROWS,
+                    "dim": CROSS_GENERATION_DIM,
+                    "distinct_config_hashes": len(set(hashes)),
+                },
+                sort_keys=True,
+            )
+        )
+    finally:
+        db.close()
+
+
+
+def test_high_degree_publication_survives_reconnect_and_canonical_dml(tmp_path):
+    """T5.1: a published generation above the declared degree survives xConnect.
+
+    The table declares degree=8 but publishes degree=64 (and build_list_size=100,
+    alpha=1.3, quantization=none). A fresh connection must re-open it, serve both
+    KNN column lists, and accept INSERT/UPDATE/DELETE - which exercises
+    SLOT_GRAPH_NODE through open() and verify_writable_guard() under the
+    generation's own physical_degree bound, not the table declaration's.
+    """
+    path = tmp_path / "t5-high-degree.sqlite"
+    options = "degree=8,build_list_size=16,search_list_size=4,max_visits=4096"
+    dim = 8
+    rows = 20
+    params = {"degree": 64, "build_list_size": 100, "alpha": 1.3, "quantization": "none"}
+    expected = _t5_expected_config(params)
+    vectors = [[float(rowid) * 0.25, float(rowid % 3)] + [0.0] * (dim - 2) for rowid in range(rows)]
+    probe = [0.0] * dim
+    db = open_db(str(path))
+    try:
+        create(db, dim=dim, options=options)
+        for rowid, vector in enumerate(vectors):
+            insert(db, rowid, vector)
+        _t5_publish(db, params)
+        served = _status(db)
+        assert served["published_config"] == expected
+        assert served["published_config"]["degree"] > 8
+        generation = served["published_generation"]
+        # The stored adjacency is bounded by THIS generation's physical degree.
+        physical_degree = int(64 * 1.3)
+        assert max(
+            len(row[0])
+            for row in db.execute(
+                "SELECT neighbors FROM v_diskann_graph_nodes WHERE generation_id=?",
+                (generation,),
+            )
+        ) <= physical_degree * 4
+    finally:
+        db.close()
+    # Fresh xConnect: open() must validate the published root under degree=64.
+    db = open_db(str(path))
+    try:
+        reopened = _status(db)
+        assert reopened["published_generation"] == generation
+        assert reopened["published_config"] == expected
+        _t5_assert_served(db, probe, vectors, k=10, l=8)
+        # Canonical DML after the reconnect: verify_writable_guard() sees the
+        # same higher-degree generation and must not reject a valid write.
+        insert(db, rows, [9.0] * dim)
+        db.execute("UPDATE v SET embedding=? WHERE rowid=0", (blob([7.0] * dim),))
+        db.execute("DELETE FROM v WHERE rowid=?", (rows - 1,))
+        after = _status(db)
+        assert after["canonical_count"] == 20
+        assert after["eligible_count"] == 18
+        assert after["pending_count"] == 2
+        assert after["published_generation"] == generation
+        assert after["published_config"] == expected
+        assert struct.unpack("<8f", db.execute(
+            "SELECT embedding FROM v WHERE rowid=0"
+        ).fetchone()[0]) == (7.0,) * dim
+        assert db.execute("SELECT count(*) FROM v WHERE rowid=?", (rows - 1,)).fetchone() == (0,)
+        assert struct.unpack("<8f", db.execute(
+            "SELECT embedding FROM v WHERE rowid=?", (rows,)
+        ).fetchone()[0]) == (9.0,) * dim
+        # The generation's own eligible rows still answer with canonical bits.
+        remaining = query(db, vector=probe, k=10, l=8, project=True)
+        assert len(remaining) == 10
+        for row in remaining:
+            rowid = int(row[0])
+            assert rowid not in (0, rows - 1, rows), rowid
+            assert struct.pack("<f", row[2]) == _t5_canonical_bits(db, rowid, probe)
+            assert bytes(row[1]) == blob(vectors[rowid])
+        assert db.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+    finally:
+        db.close()
+
+
+def _t5_wal_vectors(marker, rows=32, dim=8):
+    """One generation's canonical bytes: dimension 1 carries the marker."""
+    return [[float(rowid) * 0.01, marker] + [0.0] * (dim - 2) for rowid in range(rows)]
+
+
+def test_cross_connection_wal_publish_with_open_projected_cursor(tmp_path):
+    """T5.4: an open lazy-projection cursor stays pinned across a WAL publish.
+
+    Connection 1 publishes Gen1 (degree=8, sq4), warms its queries, opens
+    SELECT rowid,distance,embedding and fetches one row. While that cursor is
+    open, Connection 2 rewrites every canonical row and publishes Gen2
+    (degree=32, none). Connection 1's cursor then drains Gen1's snapshot bytes
+    exactly; its next queries observe Gen2 (different SQL shape: none is the
+    NodeScore form) with valid results, and then Gen3 (degree=16, sq8) cleanly.
+    """
+    path = tmp_path / "t5-parameter-wal.sqlite"
+    dim = 8
+    probe = [0.0] * dim
+    reader = open_db(str(path))
+    try:
+        assert reader.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+        create(
+            reader,
+            dim=dim,
+            options="degree=8,build_list_size=16,search_list_size=4,max_visits=4096",
+        )
+        gen1 = _t5_wal_vectors(0.0)
+        for rowid, vector in enumerate(gen1):
+            insert(reader, rowid, vector)
+        _t5_publish(reader, {"degree": 8, "build_list_size": 16, "quantization": "sq4"})
+        assert _status(reader)["published_config"]["quantization"] == "sq4"
+        baseline = query(reader, vector=probe, k=10, l=8, project=True)
+        signature = _rows_signature(baseline, True)
+        assert len(baseline) == 10
+        # Warm the retained statements for Gen1 before pinning a cursor.
+        assert _rows_signature(
+            query(reader, vector=probe, k=10, l=8, project=True), True
+        ) == signature
+        cursor = _phase4_cursor(reader, probe, 10, 8)
+        served = [cursor.fetchone()]
+        assert served[0] is not None
+        first_generation = _status(reader)["published_generation"]
+        writer = open_db(str(path))
+        try:
+            gen2 = _t5_wal_vectors(1.0)
+            for rowid, vector in enumerate(gen2):
+                writer.execute(
+                    "UPDATE v SET embedding=? WHERE rowid=?", (blob(vector), rowid)
+                )
+            _t5_publish(
+                writer, {"degree": 32, "build_list_size": 32, "quantization": "none"}
+            )
+            second = _status(writer)
+            assert second["published_config"] == {
+                "degree": 32,
+                "build_list_size": 32,
+                "alpha": _t5_f32("1.2"),
+                "quantization": "none",
+            }
+            assert second["published_generation"] != first_generation
+            # The pinned cursor still serves Gen1's exact snapshot bytes.
+            error = _phase4_drain_cursor(cursor, served)
+            assert error is None, error
+            assert _rows_signature(served, True) == signature
+            for row in served:
+                assert bytes(row[1]) == blob(gen1[int(row[0])]), row[0]
+            # Connection 1 now observes Gen2: new generation, new SQL shape, and
+            # the rewritten canonical bytes, with no stale statement error.
+            observed = _status(reader)
+            assert observed["published_generation"] == second["published_generation"]
+            assert observed["published_config"] == second["published_config"]
+            fresh = query(reader, vector=probe, k=10, l=8, project=True)
+            assert len(fresh) == 10
+            assert int(fresh[0][0]) == 0
+            for row in fresh:
+                rowid = int(row[0])
+                assert bytes(row[1]) == blob(gen2[rowid]), rowid
+                assert struct.pack("<f", row[2]) == _t5_canonical_bits(reader, rowid, probe)
+            assert _rows_signature(
+                query(reader, vector=probe, k=10, l=8, project=True), True
+            ) == _rows_signature(fresh, True)
+            # Gen3 on the same live pair: degree down and sq4/none -> sq8.
+            gen3 = _t5_wal_vectors(2.0)
+            for rowid, vector in enumerate(gen3):
+                writer.execute(
+                    "UPDATE v SET embedding=? WHERE rowid=?", (blob(vector), rowid)
+                )
+            _t5_publish(
+                writer, {"degree": 16, "build_list_size": 24, "quantization": "sq8"}
+            )
+            third = _status(reader)
+            assert third["published_config"] == {
+                "degree": 16,
+                "build_list_size": 24,
+                "alpha": _t5_f32("1.2"),
+                "quantization": "sq8",
+            }
+            assert third["published_generation"] > second["published_generation"]
+            final = query(reader, vector=probe, k=10, l=8, project=True)
+            assert len(final) == 10
+            for row in final:
+                rowid = int(row[0])
+                assert bytes(row[1]) == blob(gen3[rowid]), rowid
+                assert struct.pack("<f", row[2]) == _t5_canonical_bits(reader, rowid, probe)
+            assert reader.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+            print(
+                "T5_WAL_PARAMETER_SWITCH "
+                + json.dumps(
+                    {
+                        "pinned_rows": len(served),
+                        "generations": [
+                            first_generation,
+                            second["published_generation"],
+                            third["published_generation"],
+                        ],
+                        "quantizations": ["sq4", "none", "sq8"],
+                    },
+                    sort_keys=True,
+                )
+            )
+        finally:
+            writer.close()
+    finally:
+        reader.close()
+
+

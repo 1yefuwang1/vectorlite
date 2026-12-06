@@ -73,6 +73,37 @@ pub const SQ4_MAX_DIM_L2: usize = SLAB_DATA_MAX * 2;
 /// Largest vector dimension an SQ4 cosine code payload can hold.
 pub const SQ4_MAX_DIM_COSINE: usize = (SLAB_DATA_MAX - SQ8_COSINE_COMPENSATION_BYTES) * 2;
 
+/// Smallest logical degree `diskann(degree=...)` accepts.
+pub const MIN_DEGREE: usize = 2;
+
+/// Largest logical degree `diskann(degree=...)` accepts.
+pub const MAX_DEGREE: usize = 10_000;
+
+/// Bit pattern of the smallest accepted `alpha` (`1.0f32`).
+///
+/// Persisted build parameters keep `alpha` as its raw `u32` bit pattern, so a
+/// persisted value is range-checked against these exact inclusive bounds
+/// instead of going through a lossy decimal round-trip.
+pub const MIN_ALPHA_BITS: u32 = 1.0f32.to_bits();
+
+/// Bit pattern of the largest accepted `alpha` (`f32::MAX`).
+pub const MAX_ALPHA_BITS: u32 = f32::MAX.to_bits();
+
+/// Physical adjacency slots DiskANN reserves for one logical degree.
+///
+/// Pruning keeps up to `1.3 * degree` neighbours per node, so every persisted
+/// adjacency blob and every query-side length bound is sized by this value
+/// rather than by `degree` itself.
+pub fn physical_degree(degree: usize) -> usize {
+    (degree as f32 * 1.3) as usize
+}
+
+/// Largest adjacency blob one `diskann_graph_nodes` row may hold.
+///
+/// Exactly `physical_degree(MAX_DEGREE) * 4` (`13_000 * 4`), which is also the
+/// DDL `CHECK` cap; per-generation bounds are enforced separately in Rust.
+pub const MAX_ADJACENCY_BYTES: usize = 52_000;
+
 /// Quantized navigation-code policy for one DiskANN index.
 ///
 /// `Auto` keeps exact FP32 rerank authoritative for every returned row while
@@ -109,6 +140,40 @@ impl QuantizationMode {
             "sq8" => Some(Self::Sq8),
             "sq4" => Some(Self::Sq4),
             "pq" => Some(Self::Pq),
+            _ => None,
+        }
+    }
+
+    /// The persisted build-config tag for this mode.
+    ///
+    /// `Auto=0 ..= Pq=4` is the domain stored in the Format-7 build-parameter
+    /// column of `diskann_generations` and `diskann_jobs`. It is **not**
+    /// `diskann_quant::EffectiveQuantizer::tag`, which numbers the *resolved*
+    /// code layout as `None=0, Sq8=1, Pq=2, Sq4=3`. The two domains overlap
+    /// numerically and must never be converted into one another implicitly:
+    /// a persisted config tag records what the user asked for, while an
+    /// effective tag records what a particular generation actually stored.
+    pub fn tag(self) -> u8 {
+        match self {
+            Self::Auto => 0,
+            Self::None => 1,
+            Self::Sq8 => 2,
+            Self::Sq4 => 3,
+            Self::Pq => 4,
+        }
+    }
+
+    /// Resolves a persisted build-config tag; `None` for any unknown value.
+    ///
+    /// See [`Self::tag`] for why this domain is separate from
+    /// `diskann_quant::EffectiveQuantizer::tag`.
+    pub fn from_tag(tag: u8) -> Option<Self> {
+        match tag {
+            0 => Some(Self::Auto),
+            1 => Some(Self::None),
+            2 => Some(Self::Sq8),
+            3 => Some(Self::Sq4),
+            4 => Some(Self::Pq),
             _ => None,
         }
     }
@@ -216,7 +281,7 @@ impl DiskAnnOptions {
     }
 
     pub fn validate(&self) -> Result<(), String> {
-        if !(2..=10_000).contains(&self.degree) {
+        if !(MIN_DEGREE..=MAX_DEGREE).contains(&self.degree) {
             return Err("DiskANN degree must be between 2 and 10000".into());
         }
         if self.build_list_size == 0
@@ -238,7 +303,77 @@ impl DiskAnnOptions {
     }
 
     pub fn physical_degree(&self) -> usize {
-        (self.degree as f32 * 1.3) as usize
+        physical_degree(self.degree)
+    }
+}
+
+/// The build-side parameters one persisted DiskANN generation was created with.
+///
+/// A generation records the degree, build list size, alpha and quantization it
+/// was built with, so maintenance may tune them without being limited to the
+/// table's declared defaults. These are exactly the four values Format 7 keeps
+/// in its `INTEGER` build-parameter columns.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DiskAnnBuildParams {
+    pub degree: usize,
+    pub build_list_size: usize,
+    pub alpha: f32,
+    pub quantization: QuantizationMode,
+}
+
+impl DiskAnnBuildParams {
+    /// The build parameters implied by a table's declared options.
+    pub fn from_options(options: &DiskAnnOptions) -> Self {
+        Self {
+            degree: options.degree,
+            build_list_size: options.build_list_size,
+            alpha: options.alpha,
+            quantization: options.quantization,
+        }
+    }
+
+    /// Enforces exactly the bounds `DiskAnnOptions::validate` and
+    /// `DiskAnnTable::open` apply, for one generation's persisted parameters.
+    ///
+    /// `max_visits` and the vector space's metric are table-level facts, so they
+    /// stay arguments instead of becoming persisted per-generation fields.
+    pub fn validate(&self, max_visits: usize, dim: usize, cosine: bool) -> Result<(), String> {
+        if !(MIN_DEGREE..=MAX_DEGREE).contains(&self.degree) {
+            return Err("DiskANN degree must be between 2 and 10000".into());
+        }
+        if self.build_list_size == 0
+            || self.build_list_size > max_visits
+            || self.build_list_size > u32::MAX as usize
+        {
+            return Err("DiskANN build_list_size must be positive and no greater than max_visits (at most u32::MAX)".into());
+        }
+        if !self.alpha.is_finite() || self.alpha < 1.0 {
+            return Err("DiskANN alpha must be finite and at least 1".into());
+        }
+        if let Some(maximum) = self.quantization.max_dim(cosine) {
+            if dim > maximum {
+                return Err(format!(
+                    "DiskANN quantization={} supports at most {maximum} dimensions on this metric; this table requests {dim}",
+                    self.quantization.as_str()
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// The adjacency slots this generation's graph rows were sized for.
+    pub fn physical_degree(&self) -> usize {
+        physical_degree(self.degree)
+    }
+
+    /// Bit-exact equality: `alpha` compares by its `f32` bit pattern, so a
+    /// persisted `alpha_bits` column and a freshly parsed token match only when
+    /// they encode the same value (`0.0`/`-0.0` and NaN payloads stay distinct).
+    pub fn same_bits(&self, other: &Self) -> bool {
+        self.degree == other.degree
+            && self.build_list_size == other.build_list_size
+            && self.alpha.to_bits() == other.alpha.to_bits()
+            && self.quantization == other.quantization
     }
 }
 
@@ -477,5 +612,295 @@ mod tests {
             assert_eq!(mode.max_dim(false), None);
             assert_eq!(mode.max_dim(true), None);
         }
+    }
+
+    #[test]
+    fn adjacency_cap_matches_the_largest_physical_degree() {
+        assert_eq!(MIN_DEGREE, 2);
+        assert_eq!(MAX_DEGREE, 10_000);
+        // Pruning keeps up to 1.3x the logical degree.
+        assert_eq!(physical_degree(32), 41);
+        assert_eq!(physical_degree(1_000), 1_300);
+        assert_eq!(physical_degree(MAX_DEGREE), 13_000);
+        assert_eq!(physical_degree(MAX_DEGREE) * 4, MAX_ADJACENCY_BYTES);
+        assert_eq!(MAX_ADJACENCY_BYTES, 52_000);
+        // The table-level helper delegates to the same free function.
+        assert_eq!(
+            DiskAnnOptions::default().physical_degree(),
+            physical_degree(32)
+        );
+        // The DDL cap leaves room for every degree the option parser accepts.
+        for degree in [MIN_DEGREE, 32, 1_000, MAX_DEGREE] {
+            assert!(physical_degree(degree) * 4 <= MAX_ADJACENCY_BYTES);
+        }
+    }
+
+    #[test]
+    fn alpha_bit_bounds_are_exact() {
+        assert_eq!(MIN_ALPHA_BITS, 1.0f32.to_bits());
+        assert_eq!(MIN_ALPHA_BITS, 1_065_353_216);
+        assert_eq!(MAX_ALPHA_BITS, f32::MAX.to_bits());
+        assert_eq!(MAX_ALPHA_BITS, 2_139_095_039);
+        const _: () = assert!(MIN_ALPHA_BITS < MAX_ALPHA_BITS);
+        // One ULP below the floor is already below 1.0 and therefore rejected.
+        assert!(f32::from_bits(MIN_ALPHA_BITS - 1) < 1.0);
+        assert_eq!(f32::from_bits(MIN_ALPHA_BITS), 1.0);
+        // One ULP above the ceiling is already positive infinity.
+        assert!(!f32::from_bits(MAX_ALPHA_BITS + 1).is_finite());
+        assert_eq!(f32::from_bits(MAX_ALPHA_BITS), f32::MAX);
+        // Both bounds themselves are accepted, and neither neighbour is.
+        let base = DiskAnnBuildParams::from_options(&DiskAnnOptions::default());
+        for (alpha, accepted) in [
+            (f32::from_bits(MIN_ALPHA_BITS), true),
+            (f32::from_bits(MAX_ALPHA_BITS), true),
+            (f32::from_bits(MIN_ALPHA_BITS - 1), false),
+            (f32::from_bits(MAX_ALPHA_BITS + 1), false),
+        ] {
+            let params = DiskAnnBuildParams { alpha, ..base };
+            assert_eq!(
+                params.validate(1_024, 8, false).is_ok(),
+                accepted,
+                "alpha {alpha}"
+            );
+        }
+    }
+
+    #[test]
+    fn quantization_tags_are_the_format_seven_config_domain() {
+        for (mode, tag) in [
+            (QuantizationMode::Auto, 0u8),
+            (QuantizationMode::None, 1),
+            (QuantizationMode::Sq8, 2),
+            (QuantizationMode::Sq4, 3),
+            (QuantizationMode::Pq, 4),
+        ] {
+            assert_eq!(mode.tag(), tag);
+            assert_eq!(QuantizationMode::from_tag(tag), Some(mode));
+        }
+        for tag in 5u8..=255 {
+            assert_eq!(QuantizationMode::from_tag(tag), None, "tag {tag}");
+        }
+        // The persisted config tags are a separate domain from the resolved
+        // code-layout tags: every quantized variant is numbered differently.
+        assert_eq!(
+            crate::diskann_quant::EffectiveQuantizer::Sq8.tag(),
+            1,
+            "effective quantizer tags must not be reused as config tags"
+        );
+        assert_eq!(QuantizationMode::Sq8.tag(), 2);
+        assert_eq!(QuantizationMode::Sq4.tag(), 3);
+        assert_eq!(QuantizationMode::Pq.tag(), 4);
+    }
+
+    #[test]
+    fn build_params_from_options_mirror_the_declared_values() {
+        let options = DiskAnnOptions::parse(
+            "diskann(degree=64, build_list_size=200, alpha=1.4, quantization=sq4)",
+        )
+        .unwrap();
+        let params = DiskAnnBuildParams::from_options(&options);
+        assert_eq!(params.degree, 64);
+        assert_eq!(params.build_list_size, 200);
+        assert_eq!(params.alpha, 1.4);
+        assert_eq!(params.quantization, QuantizationMode::Sq4);
+        assert_eq!(params, DiskAnnBuildParams::from_options(&options));
+        // `search_list_size`, `cache_bytes` and `max_visits` stay table-level.
+        let defaults = DiskAnnBuildParams::from_options(&DiskAnnOptions::default());
+        assert_eq!(defaults.degree, 32);
+        assert_eq!(defaults.build_list_size, 100);
+        assert_eq!(defaults.alpha, 1.2);
+        assert_eq!(defaults.quantization, QuantizationMode::Auto);
+        assert!(defaults
+            .validate(DiskAnnOptions::default().max_visits, 8, false)
+            .is_ok());
+    }
+
+    #[test]
+    fn build_params_validate_enforces_option_bounds() {
+        let base = DiskAnnBuildParams::from_options(&DiskAnnOptions::default());
+        // Inclusive degree boundaries.
+        for degree in [MIN_DEGREE, 32, MAX_DEGREE] {
+            let params = DiskAnnBuildParams { degree, ..base };
+            assert!(params.validate(1_024, 8, false).is_ok(), "degree {degree}");
+        }
+        for degree in [0, MIN_DEGREE - 1, MAX_DEGREE + 1, usize::MAX] {
+            let params = DiskAnnBuildParams { degree, ..base };
+            assert_eq!(
+                params.validate(1_024, 8, false).unwrap_err(),
+                "DiskANN degree must be between 2 and 10000",
+                "degree {degree}"
+            );
+        }
+        // `build_list_size` is bounded by zero, by `max_visits` and by u32::MAX.
+        for build_list_size in [0, 1_025] {
+            let params = DiskAnnBuildParams {
+                build_list_size,
+                ..base
+            };
+            assert!(
+                params.validate(1_024, 8, false).is_err(),
+                "build_list_size {build_list_size}"
+            );
+        }
+        assert!(DiskAnnBuildParams {
+            build_list_size: 1_024,
+            ..base
+        }
+        .validate(1_024, 8, false)
+        .is_ok());
+        assert_eq!(
+            DiskAnnBuildParams {
+                build_list_size: u32::MAX as usize + 1,
+                ..base
+            }
+            .validate(usize::MAX, 8, false)
+            .unwrap_err(),
+            "DiskANN build_list_size must be positive and no greater than max_visits (at most u32::MAX)"
+        );
+        assert!(DiskAnnBuildParams {
+            build_list_size: u32::MAX as usize,
+            ..base
+        }
+        .validate(u32::MAX as usize, 8, false)
+        .is_ok());
+        // `alpha` must be finite and at least 1.0.
+        for alpha in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.99999, 0.5] {
+            let params = DiskAnnBuildParams { alpha, ..base };
+            assert_eq!(
+                params.validate(1_024, 8, false).unwrap_err(),
+                "DiskANN alpha must be finite and at least 1",
+                "alpha {alpha}"
+            );
+        }
+        for alpha in [1.0, 1.000_000_1, 1.2, 2.0] {
+            let params = DiskAnnBuildParams { alpha, ..base };
+            assert!(params.validate(1_024, 8, false).is_ok(), "alpha {alpha}");
+        }
+        // The shared rules keep the exact `DiskAnnOptions::validate` wording.
+        for broken in [
+            DiskAnnOptions {
+                degree: 1,
+                ..DiskAnnOptions::default()
+            },
+            DiskAnnOptions {
+                alpha: f32::NAN,
+                ..DiskAnnOptions::default()
+            },
+        ] {
+            assert_eq!(
+                DiskAnnBuildParams::from_options(&broken)
+                    .validate(broken.max_visits, 8, false)
+                    .unwrap_err(),
+                broken.validate().unwrap_err()
+            );
+        }
+    }
+
+    #[test]
+    fn build_params_validate_enforces_metric_dependent_dimension_caps() {
+        let base = DiskAnnBuildParams::from_options(&DiskAnnOptions::default());
+        for (quantization, cosine, maximum) in [
+            (QuantizationMode::Sq8, false, SQ8_MAX_DIM_L2),
+            (QuantizationMode::Sq8, true, SQ8_MAX_DIM_COSINE),
+            (QuantizationMode::Sq4, false, SQ4_MAX_DIM_L2),
+            (QuantizationMode::Sq4, true, SQ4_MAX_DIM_COSINE),
+        ] {
+            let params = DiskAnnBuildParams {
+                quantization,
+                ..base
+            };
+            assert!(
+                params.validate(1_024, maximum, cosine).is_ok(),
+                "{} cosine={cosine} at cap {maximum}",
+                quantization.as_str()
+            );
+            assert_eq!(
+                params.validate(1_024, maximum + 1, cosine).unwrap_err(),
+                format!(
+                    "DiskANN quantization={} supports at most {maximum} dimensions on this metric; this table requests {}",
+                    quantization.as_str(),
+                    maximum + 1
+                ),
+                "{} cosine={cosine}",
+                quantization.as_str()
+            );
+        }
+        // The metric selects the cap: an SQ8 L2-sized dimension is already too
+        // wide for the cosine compensation payload.
+        let sq8 = DiskAnnBuildParams {
+            quantization: QuantizationMode::Sq8,
+            ..base
+        };
+        assert!(sq8.validate(1_024, SQ8_MAX_DIM_L2, false).is_ok());
+        assert!(sq8.validate(1_024, SQ8_MAX_DIM_L2, true).is_err());
+        // Auto/None/Pq have no fixed code stride and accept any dimension.
+        for quantization in [
+            QuantizationMode::Auto,
+            QuantizationMode::None,
+            QuantizationMode::Pq,
+        ] {
+            let params = DiskAnnBuildParams {
+                quantization,
+                ..base
+            };
+            for cosine in [false, true] {
+                assert!(
+                    params.validate(1_024, SLAB_DATA_MAX * 4, cosine).is_ok(),
+                    "{} cosine={cosine}",
+                    quantization.as_str()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn build_params_physical_degree_tracks_degree() {
+        let base = DiskAnnBuildParams::from_options(&DiskAnnOptions::default());
+        for degree in [MIN_DEGREE, 32, 1_000, MAX_DEGREE] {
+            let params = DiskAnnBuildParams { degree, ..base };
+            assert_eq!(params.physical_degree(), physical_degree(degree));
+        }
+        let largest = DiskAnnBuildParams {
+            degree: MAX_DEGREE,
+            ..base
+        };
+        assert_eq!(largest.physical_degree() * 4, MAX_ADJACENCY_BYTES);
+    }
+
+    #[test]
+    fn build_params_same_bits_is_exact() {
+        let base = DiskAnnBuildParams {
+            degree: 32,
+            build_list_size: 100,
+            alpha: 1.2,
+            quantization: QuantizationMode::Auto,
+        };
+        assert!(base.same_bits(&base));
+        assert!(base.same_bits(&DiskAnnBuildParams { ..base }));
+        assert!(!base.same_bits(&DiskAnnBuildParams { degree: 33, ..base }));
+        assert!(!base.same_bits(&DiskAnnBuildParams {
+            build_list_size: 101,
+            ..base
+        }));
+        assert!(!base.same_bits(&DiskAnnBuildParams {
+            quantization: QuantizationMode::Pq,
+            ..base
+        }));
+        // One ULP of `alpha` is a different persisted parameter.
+        let next = f32::from_bits(base.alpha.to_bits() + 1);
+        assert_ne!(next, base.alpha);
+        assert!(!base.same_bits(&DiskAnnBuildParams {
+            alpha: next,
+            ..base
+        }));
+        // Signed zeroes compare equal as floats but not as persisted bits.
+        let zero = DiskAnnBuildParams { alpha: 0.0, ..base };
+        let negative_zero = DiskAnnBuildParams {
+            alpha: -0.0,
+            ..base
+        };
+        assert_eq!(zero.alpha, negative_zero.alpha);
+        assert_eq!(zero, negative_zero);
+        assert!(!zero.same_bits(&negative_zero));
     }
 }

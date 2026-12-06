@@ -26,8 +26,9 @@ from typing import Iterable, Iterator, Sequence
 
 TABLE = "vectorbench"
 MANIFEST = "diskann_benchmark_manifest"
-STORAGE_FORMAT_VERSION = 6
+STORAGE_FORMAT_VERSION = 7
 QUANTIZATION_LAYOUT = "v2-tagless"
+QUANTIZATION_TAGS = {"auto": 0, "none": 1, "sq8": 2, "sq4": 3, "pq": 4}
 SQLITE_CACHE_BYTES = 8 * 1024 * 1024
 QUERY_SEED_XOR = 0x53A91D07
 UPDATE_SEED_XOR = 0xA78E241B
@@ -256,7 +257,7 @@ def descriptor(connection: sqlite3.Connection, config: dict) -> tuple[int, dict]
             or value.get("dimension") != config["dim"]
             or value.get("metric") != ("l2_squared" if config["metric"] == "l2" else "cosine")
             or value.get("maintenance") != "deferred-oneshot-v1"):
-        raise ValueError("unsupported or mismatched Format 6 storage descriptor")
+        raise ValueError("unsupported or mismatched Format 7 storage descriptor")
     options = value.get("options", {})
     for key in ("degree", "build_list_size", "search_list_size", "cache_bytes", "max_visits"):
         if options.get(key) != config[key]:
@@ -338,21 +339,42 @@ def maintenance(config: dict, started_at: float | None = None) -> dict:
         worker.close()
 
 
+def build_config_digest(dimension: int, metric: str, quantization: str, degree: int,
+                        build_list_size: int, alpha_bits: int) -> bytes:
+    """Matches Rust BuildConfig::digest() for Format-7 synthetic storage fixtures."""
+    metric_tag = 1 if metric == "cosine" else 0
+    h = hashlib.sha256()
+    h.update(b"vectorlite/native-oneshot/0.60.0/config/v2")
+    h.update(struct.pack("<Q", dimension))
+    h.update(bytes([metric_tag]))
+    h.update(b"quantization=")
+    h.update(quantization.encode("ascii"))
+    h.update(struct.pack("<QQIQQ", degree, build_list_size, alpha_bits, 42, 1))
+    h.update(b"saturate=true/slack=1.3/occlusion=750/backedges=R/frozen=1/prefetch=default")
+    return h.digest()
+
+
 def build_storage_fixture(connection: sqlite3.Connection, config: dict) -> None:
-    """Unsupported synthetic Format 6 generation, exclusively for storage tests.
+    """Unsupported synthetic Format 7 generation, exclusively for storage tests.
 
     Every row is keyed by the packed node key, live rows carry identity but no
     vector, and the frozen root is the only row with a vector: exactly the two
-    roles the Format 6 node table's CHECK constraints encode.
+    roles the Format 7 node table's CHECK constraints encode.
     """
     count, dimension = config["count"], config["dim"]
     descriptor(connection, config)
     if connection.execute(f"SELECT singleton,value FROM {TABLE}_diskann_txn ORDER BY singleton").fetchall() != [(1, 0), (2, 0)]:
         raise ValueError("bootstrap carrier is not canonical")
     revision = connection.execute(f"SELECT revision FROM {TABLE}_diskann_meta").fetchone()[0]
-    digest = bytes(range(32))  # Fixture hashes are opaque, not validation evidence.
-    connection.execute(f"INSERT INTO {TABLE}_diskann_generations VALUES(1,1,1,?,?,?,?,?,?)",
-                       (revision, digest, digest[::-1], count, count, count))
+    digest = bytes(range(32))  # Fixture source hash is opaque, not validation evidence.
+    quant = declared_quantization(config)
+    alpha_bits = struct.unpack("<I", struct.pack("<f", config["alpha"]))[0]
+    config_hash = build_config_digest(dimension, config["metric"], quant, config["degree"],
+                                      config["build_list_size"], alpha_bits)
+    connection.execute(
+        f"INSERT INTO {TABLE}_diskann_generations VALUES(1,1,1,?,?,?,?,?,?,?,?,?,?)",
+        (revision, digest, config_hash, count, count, count, config["degree"],
+         config["build_list_size"], alpha_bits, QUANTIZATION_TAGS[quant]))
     entries = {rowid: entry for entry, rowid in connection.execute(
         f"SELECT entry_id,public_rowid FROM {TABLE}_diskann_current").fetchall()}
     if len(entries) != count:

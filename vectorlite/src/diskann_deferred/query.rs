@@ -43,7 +43,7 @@ use crate::diskann_store::{
 };
 use crate::ffi;
 use crate::index_error::IndexError;
-use crate::index_options::QuantizationMode;
+use crate::index_options::{DiskAnnBuildParams, QuantizationMode};
 use crate::ops;
 use crate::sqlite::{qualified_name, quote_identifier, BlobHandle, Statement, Step};
 use crate::vector_space::DistanceType;
@@ -1655,14 +1655,19 @@ impl ReaderShape {
     fn mask(self) -> u64 {
         1u64 << self.index()
     }
-    /// SQL text for this shape. None means the shape cannot be represented for
-    /// this table, which silently keeps it on the scalar path.
-    fn sql(self, table: &DiskAnnTable) -> Option<String> {
+    /// SQL text for this shape under one published generation. None means the
+    /// shape cannot be represented for this generation, which silently keeps it
+    /// on the scalar path.
+    ///
+    /// Both generation-dependent shapes (the adjacency bound and the Slot 1
+    /// point form) must be prepared from `generation.build`, never from the
+    /// table declaration, so a retained reader always matches the graph it reads.
+    fn sql(self, table: &DiskAnnTable, generation: &Generation) -> Option<String> {
         match self {
-            Self::NodeExpand => node_expand_sql(table),
-            // Slot 1 is one shape with two table-declaration-dependent forms:
+            Self::NodeExpand => node_expand_sql(table, generation.build.physical_degree()),
+            // Slot 1 is one shape with two generation-dependent forms:
             // NodeScore for quantization=none, RerankPoint otherwise.
-            Self::RerankPoint => Some(point_sql(table)),
+            Self::RerankPoint => Some(point_sql(table, generation.build.quantization)),
             Self::NodeIdentity => Some(node_identity_sql(table)),
             Self::ExactUnfiltered => Some(exact_sql(table, false, true)),
             Self::ExactPoint => Some(exact_sql(table, true, true)),
@@ -2158,6 +2163,27 @@ impl Budget {
         filter: &SearchFilter<'_>,
         project: bool,
     ) -> Result<Self> {
+        Self::admit_for_degree(
+            table,
+            table.options().physical_degree(),
+            count,
+            filter,
+            project,
+        )
+    }
+    /// Owner reservation for an EXPLICIT physical degree.
+    ///
+    /// The maintenance override gate must size a graph it has not built yet, so
+    /// the degree is an argument instead of being read from the declaration.
+    /// Every other term - names, result representations, filter storage - is
+    /// unchanged from `admit`.
+    fn admit_for_degree(
+        table: &DiskAnnTable,
+        physical_degree: usize,
+        count: usize,
+        filter: &SearchFilter<'_>,
+        project: bool,
+    ) -> Result<Self> {
         // Reserve SQL names/VMs, metadata, owner decode/payload buffers, both
         // result representations during final materialization and filter storage.
         // Core receives only the remainder, not a second full cache_bytes budget.
@@ -2193,11 +2219,7 @@ impl Budget {
         // still inside the reservation. Quantizer codes are never charged here:
         // they come from the separate post-reader surplus slice (D10 §2).
         let owner = checked_product(table.vector_bytes(), 5, "query vector buffers")?
-            .checked_add(checked_product(
-                table.options().physical_degree(),
-                24,
-                "query adjacency",
-            )?)
+            .checked_add(checked_product(physical_degree, 24, "query adjacency")?)
             .and_then(|n| {
                 checked_product(names, 32, "query SQL names")
                     .ok()
@@ -2269,10 +2291,10 @@ fn node_identity_sql_for(names: &StorageNames) -> String {
 
 /// Column positions of the one point reader slot (Slot 1).
 ///
-/// Slot 1 is table-declaration-dependent but never a new reader shape
-/// (READER_SHAPES = 5): a `quantization=none` table prepares the nine-column
-/// two-table NodeScore shape (no current join), and every other table prepares
-/// the ten-column three-table RerankPoint shape.
+/// Slot 1 depends on the PUBLISHED generation's quantization but is never a new
+/// reader shape (READER_SHAPES = 5): a `quantization=none` generation prepares
+/// the nine-column two-table NodeScore shape (no current join), and every other
+/// generation prepares the ten-column three-table RerankPoint shape.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct PointColumns {
     /// Column carrying `c.entry_id`, present only on the three-table shape.
@@ -2297,21 +2319,34 @@ const RERANK_POINT_COLUMNS: PointColumns = PointColumns {
     payload: 9,
 };
 
-/// The point-column layout this table's Slot 1 prepares.
-fn point_columns(table: &DiskAnnTable) -> PointColumns {
-    if table.options().quantization == QuantizationMode::None {
+/// The point-column layout Slot 1 prepares for one generation's quantization.
+///
+/// The shape follows the published generation, never the table declaration: a
+/// maintenance override may have built the serving graph with a different
+/// `quantization` than `CREATE VIRTUAL TABLE` declared.
+fn point_columns(quantization: QuantizationMode) -> PointColumns {
+    if quantization == QuantizationMode::None {
         NODE_SCORE_COLUMNS
     } else {
         RERANK_POINT_COLUMNS
     }
 }
 
-/// The point-reader SQL this table's Slot 1 prepares.
-fn point_sql(table: &DiskAnnTable) -> String {
-    if table.options().quantization == QuantizationMode::None {
-        node_score_sql(table)
+/// The point-reader SQL Slot 1 prepares for one generation's quantization.
+fn point_sql(table: &DiskAnnTable, quantization: QuantizationMode) -> String {
+    point_sql_for(table.names(), table.vector_bytes(), quantization)
+}
+
+/// Shape-preserving builder for `point_sql`, shared with the unit test.
+fn point_sql_for(
+    names: &StorageNames,
+    vector_bytes: usize,
+    quantization: QuantizationMode,
+) -> String {
+    if quantization == QuantizationMode::None {
+        node_score_sql_for(names, vector_bytes)
     } else {
-        rerank_point_sql(table)
+        rerank_point_sql_for(names, vector_bytes)
     }
 }
 
@@ -2321,11 +2356,9 @@ fn point_sql(table: &DiskAnnTable) -> String {
 /// set exactly as Format 5, so scoring never needs the `current` join at all. It
 /// keeps the same seven identity/interval columns as RerankPoint and appends the
 /// vector length and payload at columns 7 and 8.
-fn node_score_sql(table: &DiskAnnTable) -> String {
-    node_score_sql_for(table.names(), table.vector_bytes())
-}
-
-/// Shape-preserving builder for `node_score_sql`, shared with the unit test.
+///
+/// Shape-preserving builder for this Slot 1 form, shared with `point_sql_for`
+/// and the unit test.
 fn node_score_sql_for(names: &StorageNames, vector_bytes: usize) -> String {
     let vector = blob_projection("e.vector", vector_bytes, true);
     format!(
@@ -2344,13 +2377,11 @@ fn node_score_sql_for(names: &StorageNames, vector_bytes: usize) -> String {
 /// the retire-maintained set) and the `current` entry id for this public rowid.
 /// A quantized route requires `c.entry_id == n.entry_id` on every reranked
 /// candidate, and a retained RerankPoint is reused with `require_current = false`
-/// when a quantized table declines quantization or stores a kind-0 fallback
+/// when a quantized generation declines quantization or stores a kind-0 fallback
 /// header, which keeps exactly Format-5's projection-time semantics.
-fn rerank_point_sql(table: &DiskAnnTable) -> String {
-    rerank_point_sql_for(table.names(), table.vector_bytes())
-}
-
-/// Shape-preserving builder for `rerank_point_sql`, shared with the unit test.
+///
+/// Shape-preserving builder for this Slot 1 form, shared with `point_sql_for`
+/// and the unit test.
 fn rerank_point_sql_for(names: &StorageNames, vector_bytes: usize) -> String {
     let vector = blob_projection("e.vector", vector_bytes, true);
     format!(
@@ -2379,9 +2410,11 @@ fn root_score_sql_for(names: &StorageNames, vector_bytes: usize) -> String {
 /// NodeExpand: identity columns and the adjacency, never the vector payload.
 ///
 /// Format 6 neighbours are four-byte `native_local_id` slots, so the whole-row
-/// adjacency bound is `physical_degree * 4` bytes.
-fn node_expand_sql(table: &DiskAnnTable) -> Option<String> {
-    node_expand_sql_for(table.names(), table.options().physical_degree())
+/// adjacency bound is `physical_degree * 4` bytes for the GENERATION being
+/// read: the bound is an argument because a published override may have built
+/// the graph with a different degree than the table declaration.
+fn node_expand_sql(table: &DiskAnnTable, physical_degree: usize) -> Option<String> {
+    node_expand_sql_for(table.names(), physical_degree)
 }
 
 /// Shape-preserving builder for `node_expand_sql`, shared with the unit test.
@@ -2571,7 +2604,6 @@ fn node_vector_of(
 /// (4 B per slot), the decoded u32 ids (4 B per slot) and the traversal ids (8 B
 /// per slot), which stays inside the unchanged 24 B-per-slot owner term.
 fn node_expand_of(
-    table: &DiskAnnTable,
     generation: &Generation,
     retired: &Retired,
     statement: &Statement<'_>,
@@ -2581,7 +2613,7 @@ fn node_expand_of(
     // The row also carries identity columns; validate the node role so a
     // missing/dangling or role-shifted node is corruption, never EOF.
     node_identity_of(generation, retired, statement, id)?;
-    let physical = table.options().physical_degree();
+    let physical = generation.build.physical_degree();
     let adjacency = checked_product(physical, 4, "query adjacency")?;
     let bytes = bounded_blob(statement, 3, 4, adjacency, false, "neighbors")?;
     let local =
@@ -2943,7 +2975,7 @@ fn rerank_point_scalar(
     decode: &mut Vec<f32>,
     action: &mut dyn FnMut(NodeState, u64, u64, StoredVector<'_>) -> Result<()>,
 ) -> Result<()> {
-    let sql = point_sql(table);
+    let sql = point_sql(table, generation.build.quantization);
     scalar_node_row(
         table,
         &sql,
@@ -3013,7 +3045,7 @@ fn node_expand_scalar(
     id: u64,
     ids: &mut Vec<u64>,
 ) -> Result<()> {
-    let Some(sql) = node_expand_sql(table) else {
+    let Some(sql) = node_expand_sql(table, generation.build.physical_degree()) else {
         return Err(too_big("DiskANN query adjacency size overflow"));
     };
     scalar_node_row(
@@ -3023,14 +3055,13 @@ fn node_expand_scalar(
         id,
         "DiskANN referenced graph node is missing",
         "DiskANN graph node is not unique",
-        |statement| node_expand_of(table, generation, retired, statement, id, ids),
+        |statement| node_expand_of(generation, retired, statement, id, ids),
     )
 }
 
 /// One retained NodeExpand-reader execution. Charges nothing: neighbors() owns
 /// the single expansion visit.
 fn node_expand_read(
-    table: &DiskAnnTable,
     generation: &Generation,
     retired: &Retired,
     statement: &mut Statement<'static>,
@@ -3042,7 +3073,7 @@ fn node_expand_read(
     if statement.step()? != Step::Row {
         return Err(corrupt("DiskANN referenced graph node is missing"));
     }
-    node_expand_of(table, generation, retired, statement, id, ids)?;
+    node_expand_of(generation, retired, statement, id, ids)?;
     if statement.step()? != Step::Done {
         return Err(corrupt("DiskANN graph node is not unique"));
     }
@@ -3290,7 +3321,11 @@ impl<'a, 'f> PublishedGraph<'a, 'f> {
                 if let Some(slot) = shape.slot() {
                     if let Some(retained) = take_pooled(self.table, slot) {
                         if shape == ReaderShape::RerankPoint {
-                            note_point_slot(point_columns(self.table).current.is_some());
+                            note_point_slot(
+                                point_columns(self.generation.build.quantization)
+                                    .current
+                                    .is_some(),
+                            );
                         }
                         let bytes = retained.bytes;
                         match cursor.offer(Some(bytes)) {
@@ -3312,14 +3347,18 @@ impl<'a, 'f> PublishedGraph<'a, 'f> {
                     }
                 }
             }
-            let Some(sql) = shape.sql(self.table) else {
+            let Some(sql) = shape.sql(self.table, &self.generation) else {
                 continue;
             };
             let Ok(statement) = self.prepare_reader(shape, &sql) else {
                 continue;
             };
             if shape == ReaderShape::RerankPoint {
-                note_point_slot(point_columns(self.table).current.is_some());
+                note_point_slot(
+                    point_columns(self.generation.build.quantization)
+                        .current
+                        .is_some(),
+                );
             }
             if let Some(bytes) = cursor.offer(measure_statement(&statement)) {
                 self.readers.retain(shape, statement, bytes);
@@ -3568,8 +3607,8 @@ impl<'a, 'f> PublishedGraph<'a, 'f> {
         // A retained RerankPoint is reused here with require_current = false, so a
         // quantized generation that declined its slice or stores a kind-0 fallback
         // header keeps exactly Format-5's projection-time semantics; a
-        // quantization=none table holds the two-table NodeScore form instead.
-        let columns = point_columns(self.table);
+        // quantization=none generation holds the two-table NodeScore form.
+        let columns = point_columns(self.generation.build.quantization);
         let mut deliver =
             |_state: NodeState, _rowid: u64, _entry: u64, vector: StoredVector<'_>| action(vector);
         let Some(mut statement) = self.readers.take(ReaderShape::RerankPoint) else {
@@ -3658,7 +3697,7 @@ impl<'a, 'f> PublishedGraph<'a, 'f> {
                 self.revision,
                 &mut statement,
                 id,
-                point_columns(self.table),
+                point_columns(self.generation.build.quantization),
                 false,
                 &mut self.decode,
                 &mut deliver,
@@ -3789,14 +3828,8 @@ impl<'a, 'f> PublishedGraph<'a, 'f> {
     fn node_expand_into(&mut self, id: u64, ids: &mut Vec<u64>) -> Result<()> {
         if let Some(mut statement) = self.readers.take(ReaderShape::NodeExpand) {
             note_reader_execution();
-            let outcome = node_expand_read(
-                self.table,
-                &self.generation,
-                &self.retired,
-                &mut statement,
-                id,
-                ids,
-            );
+            let outcome =
+                node_expand_read(&self.generation, &self.retired, &mut statement, id, ids);
             return self.finish_reader(ReaderShape::NodeExpand, statement, outcome);
         }
         let pooled = {
@@ -3805,14 +3838,14 @@ impl<'a, 'f> PublishedGraph<'a, 'f> {
             let generation = &self.generation;
             let retired = &self.retired;
             pooled_read(table, retain, ReaderShape::NodeExpand, |statement| {
-                node_expand_read(table, generation, retired, statement, id, ids)
+                node_expand_read(generation, retired, statement, id, ids)
             })
         };
         if let Some(outcome) = pooled {
             note_reader_execution();
             return outcome;
         }
-        let Some(sql) = node_expand_sql(self.table) else {
+        let Some(sql) = node_expand_sql(self.table, self.generation.build.physical_degree()) else {
             return node_expand_scalar(self.table, &self.generation, &self.retired, id, ids);
         };
         // D3.3: the first cold expansion stages the reader operation-locally. It
@@ -3829,7 +3862,7 @@ impl<'a, 'f> PublishedGraph<'a, 'f> {
                 retain,
                 QSLOT_NODE_EXPAND,
                 || prepare_reader_sql(table, ReaderShape::NodeExpand, &sql).ok(),
-                |statement| node_expand_read(table, generation, retired, statement, id, ids),
+                |statement| node_expand_read(generation, retired, statement, id, ids),
             )
         };
         if let Some(outcome) = staged {
@@ -3840,14 +3873,7 @@ impl<'a, 'f> PublishedGraph<'a, 'f> {
         let Ok(mut statement) = self.prepare_reader(ReaderShape::NodeExpand, &sql) else {
             return node_expand_scalar(self.table, &self.generation, &self.retired, id, ids);
         };
-        let outcome = node_expand_read(
-            self.table,
-            &self.generation,
-            &self.retired,
-            &mut statement,
-            id,
-            ids,
-        );
+        let outcome = node_expand_read(&self.generation, &self.retired, &mut statement, id, ids);
         finish(statement, outcome)
     }
     /// Proves every accepted row still resolves through `current` (D1.2).
@@ -4098,7 +4124,10 @@ impl<'a, 'f> PublishedGraph<'a, 'f> {
             data_version,
             schema_version,
         };
-        let unquantized_table = self.table.options().quantization == QuantizationMode::None;
+        // The cache geometry follows the PUBLISHED generation's quantization,
+        // not the table declaration: a maintenance override may have switched
+        // the serving graph between quantized and exact FP32 traversal.
+        let unquantized_table = self.generation.build.quantization == QuantizationMode::None;
         // Warm hit: the key, the cache mode and the byte budget must all hold, and
         // the entry must survive the shrink to this query's ceiling.
         let warm = warm_entry(
@@ -4427,7 +4456,7 @@ impl<'a, 'f> PublishedGraph<'a, 'f> {
         core_floor: usize,
         root_payload: Option<Vec<u8>>,
     ) -> NavRoute<'a> {
-        let physical = self.table.options().physical_degree();
+        let physical = self.generation.build.physical_degree();
         let fits = checked_product(physical, 4, "query adjacency")
             .map(|bytes| {
                 NavCache::estimated_unquantized_base_bytes()
@@ -4458,7 +4487,7 @@ impl<'a, 'f> PublishedGraph<'a, 'f> {
         core_floor: usize,
         force_blob_open_fail: bool,
     ) -> Result<Option<(QuantTraversal<'a>, usize)>> {
-        if self.table.options().quantization == QuantizationMode::None
+        if self.generation.build.quantization == QuantizationMode::None
             || self.generation.total_count == 0
         {
             return Ok(None);
@@ -4672,6 +4701,10 @@ impl<'a, 'f> PublishedGraph<'a, 'f> {
             );
         }
         let candidates = std::mem::take(&mut quant.top_r);
+        // The rerank reads the retained Slot 1 reader, so its column layout must
+        // be the layout that reader was prepared with: the generation's own.
+        // `require_current` fails closed if that layout has no current column.
+        let columns = point_columns(self.generation.build.quantization);
         let mut reranked: Vec<(f32, u64, u64)> = Vec::new();
         reserve(&mut reranked, candidates.len())?;
         for (_, local) in candidates {
@@ -4703,7 +4736,7 @@ impl<'a, 'f> PublishedGraph<'a, 'f> {
                         self.revision,
                         &mut statement,
                         id,
-                        RERANK_POINT_COLUMNS,
+                        columns,
                         true,
                         &mut self.decode,
                         &mut deliver,
@@ -4716,7 +4749,7 @@ impl<'a, 'f> PublishedGraph<'a, 'f> {
                     &self.retired,
                     self.revision,
                     id,
-                    RERANK_POINT_COLUMNS,
+                    columns,
                     true,
                     &mut self.decode,
                     &mut deliver,
@@ -6832,18 +6865,29 @@ impl GraphStore for PublishedGraph<'_, '_> {
     }
 }
 
-/// Whole-core admission floor for the route's effective list. None means the
-/// probe configuration is invalid; admission then keeps the scalar path so core
-/// reports exactly the error HEAD would report.
-fn workspace_floor(table: &DiskAnnTable, budget: &Budget, effective_l: usize) -> Result<usize> {
+/// Whole-core admission floor for the route's effective list.
+///
+/// Only the four graph-construction parameters come from `params` - the
+/// PUBLISHED generation's `build` for a graph query, or a maintenance
+/// override that has not been built yet; every runtime/search limit stays a
+/// table-level fact (`search_list_size` and `max_visits` are never
+/// overridable). An invalid probe configuration is reported as `Err`, and
+/// admission then keeps the scalar path so core reports exactly the error HEAD
+/// would report.
+fn workspace_floor_for(
+    table: &DiskAnnTable,
+    params: &DiskAnnBuildParams,
+    budget: &Budget,
+    effective_l: usize,
+) -> Result<usize> {
     let options = table.options();
     GraphConfig {
         dimension: table.space().dim,
         distance: table.space().distance_type,
-        max_degree: options.degree,
-        construction_l: options.build_list_size,
+        max_degree: params.degree,
+        construction_l: params.build_list_size,
         search_l: options.search_list_size,
-        alpha: options.alpha,
+        alpha: params.alpha,
         limits: ResourceLimits {
             max_visits: options.max_visits,
             max_cached_vectors: 2048,
@@ -6851,6 +6895,80 @@ fn workspace_floor(table: &DiskAnnTable, budget: &Budget, effective_l: usize) ->
         },
     }
     .workspace_floor(effective_l)
+}
+
+/// Rejects a maintenance override that could not serve KNN under `cache_bytes`.
+///
+/// Build/import admission charges the job's `memory_budget_bytes`, whereas KNN
+/// charges the table's runtime `cache_bytes`. A raised `degree` or
+/// `build_list_size` therefore has to prove its query budget BEFORE publication,
+/// or `publish` could swap a serving graph for an unservable one.
+///
+/// Default-only and downward tuning return immediately, so legacy tight
+/// `cache_bytes` behaviour is bit-identical to before this gate existed.
+pub(crate) fn admit_override_query_budget(
+    table: &DiskAnnTable,
+    params: &DiskAnnBuildParams,
+) -> Result<()> {
+    let defaults = DiskAnnBuildParams::from_options(table.options());
+    if !override_raises_build_params(&defaults, params) {
+        return Ok(());
+    }
+    // (a) The minimal non-empty KNN owner reservation must still fit.
+    let min_budget = Budget::admit_for_degree(
+        table,
+        params.physical_degree(),
+        1,
+        &SearchFilter::None,
+        false,
+    )?;
+    // (b) Only when the table's own defaults already admitted the graph-route
+    // core floor does the override have to admit it too; a table that never
+    // served the graph route keeps its exact current behaviour.
+    let admits_default_floor = Budget::admit_for_degree(
+        table,
+        defaults.physical_degree(),
+        1,
+        &SearchFilter::None,
+        false,
+    )
+    .ok()
+    .and_then(|default_budget| {
+        workspace_floor_for(
+            table,
+            &defaults,
+            &default_budget,
+            table.options().search_list_size,
+        )
+        .ok()
+        .filter(|floor| *floor <= default_budget.head_bytes())
+    })
+    .is_some();
+    if !admits_default_floor {
+        return Ok(());
+    }
+    let floor = workspace_floor_for(table, params, &min_budget, table.options().search_list_size)?;
+    if floor > min_budget.head_bytes() {
+        return Err(too_big(
+            "DiskANN build parameters exceed the query cache_bytes budget",
+        ));
+    }
+    Ok(())
+}
+
+/// Whether an override has to prove the query budget at all.
+///
+/// Only raising `degree` or `build_list_size` above the declaration can turn
+/// a servable table into an unservable one, because both grow the owner
+/// reservation and the core floor the table's fixed `cache_bytes` has to hold.
+/// Equal or downward tuning (and an `alpha`/`quantization`-only change, which
+/// never moves either term) keeps exactly the pre-gate behaviour, so every
+/// legacy default-only tight-`cache_bytes` fixture stays byte-identical.
+fn override_raises_build_params(
+    defaults: &DiskAnnBuildParams,
+    params: &DiskAnnBuildParams,
+) -> bool {
+    params.degree > defaults.degree || params.build_list_size > defaults.build_list_size
 }
 
 // --- retained query statements (D3.2/D3.3) ---------------------------------
@@ -7208,6 +7326,17 @@ fn discard_stamped(pool: &mut QueryStatements, stamped: StampedStatement) {
     }
 }
 
+/// Whether a checked-out anchor lease still belongs to the pool's Tier-B epoch.
+///
+/// `evict()`/`evict_tier_b()` advance the epoch and reclaim every leased byte,
+/// so a lease from an older epoch must never be charged again, never demote a
+/// resident Tier-B reader and never be replaced. Leaving it untouched is what
+/// lets `x_close` -> `return_anchor` observe the mismatch, finalize the anchor
+/// and release its retained gauge credit exactly once.
+fn anchor_lease_charges(lease: &AnchorLease, pool_epoch: u64) -> bool {
+    lease.tier_b_epoch == pool_epoch
+}
+
 /// Commits this operation's survived statements after `guard.verify` (D3.3 P5).
 ///
 /// Every admission is bounded twice: by the fresh Tier-B cursor (`tier_b_budget`)
@@ -7215,11 +7344,16 @@ fn discard_stamped(pool: &mut QueryStatements, stamped: StampedStatement) {
 /// already carved out of the navigation cache's slice. Tier-A survivors are put
 /// back into the slots they came from or admitted within the cap, and anything
 /// that no longer fits is finalized instead of retained.
+///
+/// `generation_id` is recorded on the pool only here, after the mutation guard
+/// proved the snapshot did not move: every reader above was prepared for exactly
+/// that generation, so the next publish can compare against it and evict.
 #[allow(clippy::too_many_arguments)]
 fn commit_query_statements(
     table: &DiskAnnTable,
     admitted_cap: usize,
     tier_b_budget: usize,
+    generation_id: u64,
     anchor: &mut Statement<'static>,
     anchor_lease: &mut Option<AnchorLease>,
     survivors: Vec<(ReaderShape, Statement<'static>, usize, i32, bool)>,
@@ -7229,6 +7363,7 @@ fn commit_query_statements(
 ) {
     let mut pool = table.query_statements();
     pool.set_admitted_cap(admitted_cap);
+    pool.set_generation_id(generation_id);
     for (shape, statement, bytes, reprepares, pooled) in survivors {
         let retained = RetainedQueryStmt {
             statement,
@@ -7291,7 +7426,16 @@ fn commit_query_statements(
     let mut cursor = ReaderAllowance::new(tier_b_budget);
     let mut tier_b_open = true;
     if let Some(lease) = *anchor_lease {
-        if cursor.offer_non_closing(Some(lease.bytes)).is_none() {
+        // A lease issued before this operation's generation-change eviction was
+        // already reclaimed: `evict()` zeroed `leased_anchor_bytes` and advanced
+        // the epoch. Charging it again would double-count, `evict_tier_b()` would
+        // drop a resident reader for a phantom overrun, and overwriting
+        // `*anchor_lease` would hide the stale epoch from `return_anchor` - the
+        // only place that may finalize this anchor and release its gauge credit
+        // exactly once. So a stale lease is left completely untouched.
+        if anchor_lease_charges(&lease, pool.tier_b_epoch())
+            && cursor.offer_non_closing(Some(lease.bytes)).is_none()
+        {
             // The leased anchor no longer fits: advancing the epoch makes
             // `x_close` finalize it instead of returning an over-budget slot.
             pool.evict_tier_b();
@@ -7437,6 +7581,8 @@ pub(crate) fn knn(
         // handed to `x_close`, which finalizes it and releases the gauge.
         pending.finish_all();
         table.evict_query_statements();
+        // No generation exists to size the graph reader from, so the empty
+        // route keeps charging the table declaration's degree exactly as before.
         Budget::admit(table, 0, &filter, project_vector)?;
         return Ok(QueryRows {
             results: Vec::new(),
@@ -7445,6 +7591,18 @@ pub(crate) fn knn(
             anchor_lease,
         });
     };
+    // A cross-connection WAL publish never runs `suppress_writer_retention` on
+    // this reader connection, so the retained pool is invalidated here, before
+    // the mutation guard or any reader reuse: `QSLOT_NODE_EXPAND` and
+    // `QSLOT_RERANK_POINT` must re-prepare with THIS generation's adjacency
+    // bound and Slot 1 shape instead of describing the previous graph.
+    //
+    // The eviction also advances `tier_b_epoch` and zeroes
+    // `leased_anchor_bytes`, so the anchor lease this operation already holds
+    // becomes stale by construction; `commit_query_statements` refuses to
+    // charge it and leaves it to `x_close` -> `return_anchor`, which finalizes
+    // the anchor and releases its gauge credit exactly once.
+    table.evict_query_statements_if_generation_ne(id);
     // D3: capture both detector stamps immediately after the metadata anchor and
     // before any other operation read. All later reads stay on the anchor's
     // snapshot; both stamps are verified before this function returns Ok.
@@ -7485,7 +7643,13 @@ pub(crate) fn knn(
             SearchFilter::In(ids) => ids.len(),
             SearchFilter::None => usize::MAX,
         });
-        let budget = Budget::admit(table, count, &filter, project_vector)?;
+        let budget = Budget::admit_for_degree(
+            table,
+            generation.build.physical_degree(),
+            count,
+            &filter,
+            project_vector,
+        )?;
         if count == 0 {
             // D6.1: the empty route keeps Format 6's frozen-root validation (a
             // corrupt root still fails closed) and never caches anything.
@@ -7564,7 +7728,8 @@ pub(crate) fn knn(
                 // node readers, then the carry; every shape shares one cursor.
                 // When the retired shape cannot be admitted the whole query keeps
                 // HEAD's three-table eligibility path.
-                let floor = workspace_floor(table, &graph.budget, l).ok();
+                let floor =
+                    workspace_floor_for(table, &graph.generation.build, &graph.budget, l).ok();
                 let allowance = floor.map_or(0, |floor| graph.budget.reader_allowance(Some(floor)));
                 let mut cursor = ReaderAllowance::new(allowance);
                 if allowance == 0 {
@@ -7601,14 +7766,19 @@ pub(crate) fn knn(
                     // non-demotable slice.
                     graph.admit_carry(l, force_carry_off, &mut cursor)?;
                 }
+                // The four graph-construction parameters come from the
+                // PUBLISHED generation (a maintenance override may have built it
+                // with different values than the declaration), while the runtime
+                // search limits stay table-level facts charged to THIS
+                // cache_bytes.
                 let options = table.options();
                 let mut config = GraphConfig {
                     dimension: table.space().dim,
                     distance: table.space().distance_type,
-                    max_degree: options.degree,
-                    construction_l: options.build_list_size,
+                    max_degree: graph.generation.build.degree,
+                    construction_l: graph.generation.build.build_list_size,
                     search_l: options.search_list_size,
-                    alpha: options.alpha,
+                    alpha: graph.generation.build.alpha,
                     limits: ResourceLimits {
                         max_visits: options.max_visits,
                         max_cached_vectors: 2048,
@@ -7771,6 +7941,7 @@ pub(crate) fn knn(
                 }
                 QueryProjection::Lazy(LazyProjection {
                     generation_id: graph.generation.generation_id,
+                    build: graph.generation.build,
                     source_revision: graph.generation.source_revision,
                     total_count: graph.generation.total_count,
                     eligible_count: graph.generation.eligible_count,
@@ -7840,6 +8011,7 @@ pub(crate) fn knn(
                     table,
                     admitted_cap,
                     tier_b_budget,
+                    id,
                     &mut anchor,
                     &mut anchor_lease,
                     survivors,
@@ -7899,6 +8071,7 @@ fn lazy_generation(lazy: &LazyProjection) -> Generation {
         total_count: lazy.total_count,
         eligible_count: lazy.eligible_count,
         root_local_id: lazy.root_local_id,
+        build: lazy.build,
     }
 }
 
@@ -8958,6 +9131,9 @@ mod tests {
             total_count: 5,
             eligible_count: 3,
             root_local_id: Some(5),
+            build: DiskAnnBuildParams::from_options(
+                &crate::index_options::DiskAnnOptions::default(),
+            ),
         };
         let retired = Retired::Admitted {
             ids: vec![11, 33],
@@ -9794,6 +9970,9 @@ mod tests {
     fn lazy_fixture(remaining_visits: usize) -> LazyProjection {
         LazyProjection {
             generation_id: 4,
+            build: DiskAnnBuildParams::from_options(
+                &crate::index_options::DiskAnnOptions::default(),
+            ),
             source_revision: 9,
             total_count: 32,
             eligible_count: 30,
@@ -10275,5 +10454,233 @@ mod tests {
         let plan = graph_reader_plan(&SearchFilter::None, true);
         assert!(!plan.as_slice().contains(&ReaderShape::ExactUnfiltered));
         assert!(!plan.as_slice().contains(&ReaderShape::NodeExpand));
+    }
+
+    // --- per-generation build parameters (T3) -------------------------------
+
+    /// The four graph-construction parameters one published generation carries.
+    fn generation_build(degree: usize, quantization: QuantizationMode) -> DiskAnnBuildParams {
+        DiskAnnBuildParams {
+            degree,
+            build_list_size: 100,
+            alpha: 1.2,
+            quantization,
+        }
+    }
+
+    /// Slot 1's shape is a property of the PUBLISHED generation, so a
+    /// maintenance override that switches `quantization` re-shapes the reader
+    /// without touching the table declaration.
+    #[test]
+    fn point_slot_shape_follows_the_generation_quantization() {
+        let names = test_storage_names();
+        let vector_bytes = 8;
+        // quantization=none: the nine-column two-table NodeScore form, which
+        // never joins the current table at all.
+        assert_eq!(point_columns(QuantizationMode::None), NODE_SCORE_COLUMNS);
+        let unquantized = point_sql_for(&names, vector_bytes, QuantizationMode::None);
+        assert_eq!(
+            unquantized,
+            node_score_sql_for(&names, vector_bytes),
+            "an unquantized generation prepares NodeScore"
+        );
+        assert!(!unquantized.contains("v_diskann_current"));
+        // Every quantized mode keeps the ten-column three-table RerankPoint
+        // form, including `auto`, whose effective kind is only known once the
+        // build resolved a code header.
+        for quantization in [
+            QuantizationMode::Auto,
+            QuantizationMode::Sq8,
+            QuantizationMode::Sq4,
+            QuantizationMode::Pq,
+        ] {
+            assert_eq!(
+                point_columns(quantization),
+                RERANK_POINT_COLUMNS,
+                "{quantization:?} keeps the quantized layout"
+            );
+            let quantized = point_sql_for(&names, vector_bytes, quantization);
+            assert_eq!(quantized, rerank_point_sql_for(&names, vector_bytes));
+            assert!(quantized.contains("v_diskann_current"));
+            assert_ne!(
+                quantized, unquantized,
+                "the two generation shapes must never be interchangeable"
+            );
+        }
+        // The layouts read different columns, so reusing a Slot 1 reader across
+        // a quantization change would misread the canonical payload instead of
+        // failing closed.
+        assert_eq!(NODE_SCORE_COLUMNS.current, None);
+        assert_eq!(NODE_SCORE_COLUMNS.length, 7);
+        assert_eq!(NODE_SCORE_COLUMNS.payload, 8);
+        assert_eq!(RERANK_POINT_COLUMNS.current, Some(7));
+        assert_eq!(RERANK_POINT_COLUMNS.length, 8);
+        assert_eq!(RERANK_POINT_COLUMNS.payload, 9);
+    }
+
+    /// The adjacency bound is the generation's own `physical_degree * 4`, so a
+    /// generation built with a raised degree re-prepares a wider bound and a
+    /// generation built with a lower one re-prepares a tighter bound.
+    #[test]
+    fn node_expand_bound_follows_the_generation_degree() {
+        let names = test_storage_names();
+        // `physical_degree` is `(degree as f32 * 1.3) as usize`, so the row cap
+        // is exactly four bytes per physical-degree slot.
+        let low = generation_build(8, QuantizationMode::None);
+        let declared = generation_build(32, QuantizationMode::Auto);
+        let raised = generation_build(64, QuantizationMode::Sq4);
+        assert_eq!(
+            (low.physical_degree(), declared.physical_degree()),
+            (10, 41)
+        );
+        assert_eq!(raised.physical_degree(), 83);
+        let bound = |build: &DiskAnnBuildParams| {
+            node_expand_sql_for(&names, build.physical_degree()).expect("neighbor shape")
+        };
+        let (low_sql, declared_sql, raised_sql) = (bound(&low), bound(&declared), bound(&raised));
+        assert!(low_sql.contains("length(neighbors)<=40"), "{low_sql}");
+        assert!(
+            declared_sql.contains("length(neighbors)<=164"),
+            "{declared_sql}"
+        );
+        assert!(
+            raised_sql.contains("length(neighbors)<=332"),
+            "{raised_sql}"
+        );
+        // Every shape keeps the same identity columns and one packed key seek,
+        // so only the bound moves with the generation.
+        for sql in [&low_sql, &declared_sql, &raised_sql] {
+            assert!(sql.contains(NODE_IDENTITY_COLUMNS), "{sql}");
+            assert!(sql.contains("WHERE node_key=?1"), "{sql}");
+            assert!(!sql.contains("vector"), "{sql}");
+        }
+        // An unrepresentable bound keeps the scalar path instead of preparing a
+        // shape whose `physical_degree * 4` overflows.
+        assert!(node_expand_sql_for(&names, usize::MAX).is_none());
+    }
+
+    /// A generation-change eviction advances `tier_b_epoch`, which makes the
+    /// anchor lease the operation already holds stale. The commit must not
+    /// charge it, must not demote resident Tier-B readers for it, and must not
+    /// replace it: `x_close` -> `return_anchor` owns that anchor's gauge credit
+    /// and finalizes a stale-epoch lease exactly once.
+    #[test]
+    fn stale_anchor_lease_is_never_charged_against_the_tier_b_budget() {
+        let pool_epoch = 7u64;
+        let current = AnchorLease {
+            tier_b_epoch: pool_epoch,
+            bytes: 900,
+            reprepares: 0,
+        };
+        let stale = AnchorLease {
+            tier_b_epoch: pool_epoch - 1,
+            bytes: 900,
+            reprepares: 0,
+        };
+        assert!(anchor_lease_charges(&current, pool_epoch));
+        assert!(
+            !anchor_lease_charges(&stale, pool_epoch),
+            "an eviction already reclaimed these bytes"
+        );
+        // Charging the stale lease would exhaust this narrow Tier-B budget and
+        // close the cursor, evicting the resident stamp/setup readers for bytes
+        // that are no longer leased.
+        let mut stale_cursor = ReaderAllowance::new(256);
+        assert_eq!(
+            stale_cursor.offer_non_closing(Some(200)),
+            Some(200),
+            "the whole budget stays available after the eviction"
+        );
+        assert_eq!(stale_cursor.remaining, 56);
+        // Without the epoch guard those same bytes would close admission, which
+        // is exactly the `evict_tier_b()` the guard has to prevent.
+        let mut unguarded = ReaderAllowance::new(256);
+        assert_eq!(unguarded.offer_non_closing(Some(stale.bytes)), None);
+        assert_eq!(unguarded.remaining, 256);
+        // A lease from the current epoch is still charged when it fits.
+        let mut current_cursor = ReaderAllowance::new(1024);
+        assert_eq!(
+            current_cursor.offer_non_closing(Some(current.bytes)),
+            Some(900)
+        );
+        assert_eq!(current_cursor.remaining, 124);
+        // `return_anchor` finalizes a stale-epoch lease and decrements the
+        // retained gauge exactly once, and every `evict()` (including
+        // `evict_query_statements_if_generation_ne`) is what moves the epoch;
+        // both halves are pinned by `diskann_store::query_statement_tests`.
+    }
+
+    /// Only raising `degree` or `build_list_size` above the declaration has to
+    /// prove the query budget, so every default-only, downward or
+    /// `alpha`/`quantization`-only override keeps the pre-gate behaviour the
+    /// legacy tight-`cache_bytes` fixtures pin.
+    #[test]
+    fn override_budget_gate_only_gates_a_raised_degree_or_build_list() {
+        let defaults = generation_build(32, QuantizationMode::Auto);
+        // The declaration itself, and every override that resolves to it, is
+        // never gated.
+        assert!(!override_raises_build_params(&defaults, &defaults));
+        // Downward tuning of either field, alone or together, is never gated.
+        for params in [
+            DiskAnnBuildParams {
+                degree: 16,
+                ..defaults
+            },
+            DiskAnnBuildParams {
+                build_list_size: 50,
+                ..defaults
+            },
+            DiskAnnBuildParams {
+                degree: 2,
+                build_list_size: 1,
+                ..defaults
+            },
+        ] {
+            assert!(!override_raises_build_params(&defaults, &params));
+        }
+        // `alpha` and `quantization` change neither the owner reservation nor
+        // the core floor, so they are never gated even when they differ.
+        for params in [
+            DiskAnnBuildParams {
+                alpha: 1.4,
+                ..defaults
+            },
+            DiskAnnBuildParams {
+                quantization: QuantizationMode::None,
+                ..defaults
+            },
+            DiskAnnBuildParams {
+                alpha: 1.0,
+                quantization: QuantizationMode::Sq4,
+                ..defaults
+            },
+        ] {
+            assert!(!override_raises_build_params(&defaults, &params));
+        }
+        // Either raised field on its own has to prove the budget, and a degree
+        // drop never excuses a build_list_size raise.
+        for params in [
+            DiskAnnBuildParams {
+                degree: 33,
+                ..defaults
+            },
+            DiskAnnBuildParams {
+                build_list_size: 101,
+                ..defaults
+            },
+            DiskAnnBuildParams {
+                degree: 8,
+                build_list_size: 150,
+                ..defaults
+            },
+            DiskAnnBuildParams {
+                degree: 64,
+                build_list_size: 150,
+                alpha: 1.3,
+                quantization: QuantizationMode::Sq8,
+            },
+        ] {
+            assert!(override_raises_build_params(&defaults, &params));
+        }
     }
 }

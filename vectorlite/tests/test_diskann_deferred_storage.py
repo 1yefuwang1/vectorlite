@@ -1,8 +1,9 @@
-"""Format5 canonical deferred storage against an explicitly fresh library.
+"""Format7 canonical deferred storage against an explicitly fresh library.
 
 Direct shadow edits below are corruption/import-protocol fault injection only.
 No test claims completed build/publication or weakens immediate-index suites.
 """
+import hashlib
 import json
 import os
 import sqlite3
@@ -28,6 +29,60 @@ def artifact():
 
 def blob(values):
     return struct.pack(f"<{len(values)}f", *values)
+
+
+# The persisted Format-7 build-parameter columns (degree, build_list_size,
+# alpha_bits, quantization) are a fixed part of the generation and job rows, and
+# each row's config_hash must be the exact BuildConfig digest those four values
+# produce. Synthetic shadow fixtures therefore compute both instead of writing
+# opaque placeholders.
+QUANTIZATION_TAGS = {"auto": 0, "none": 1, "sq8": 2, "sq4": 3, "pq": 4}
+DIGEST_PREFIX = b"vectorlite/native-oneshot/0.60.0/config/v2"
+DIGEST_SUFFIX = b"saturate=true/slack=1.3/occlusion=750/backedges=R/frozen=1/prefetch=default"
+
+
+def build_config_digest(dimension, metric, degree, build_list_size, alpha, quantization):
+    """Mirrors BuildConfig::digest() in vectorlite/src/diskann_build.rs."""
+    alpha_bits = struct.unpack("<I", struct.pack("<f", alpha))[0]
+    return hashlib.sha256(
+        b"".join(
+            (
+                DIGEST_PREFIX,
+                struct.pack("<Q", dimension),
+                struct.pack("<B", 1 if metric == "cosine" else 0),
+                b"quantization=" + quantization.encode(),
+                struct.pack("<Q", degree),
+                struct.pack("<Q", build_list_size),
+                struct.pack("<I", alpha_bits),
+                struct.pack("<Q", 42),
+                struct.pack("<Q", 1),
+                DIGEST_SUFFIX,
+            )
+        )
+    ).digest()
+
+
+def build_param_values(db, name="v", schema="main"):
+    """The declared table's four Format-7 build-parameter columns and config_hash."""
+    descriptor = json.loads(
+        db.execute(f'SELECT descriptor FROM "{schema}"."{name}_diskann_meta"').fetchone()[0]
+    )
+    options = descriptor["options"]
+    alpha = options["alpha"]
+    build = (
+        options["degree"],
+        options["build_list_size"],
+        struct.unpack("<I", struct.pack("<f", alpha))[0],
+        QUANTIZATION_TAGS[options["quantization"]],
+    )
+    return build, build_config_digest(
+        descriptor["dimension"],
+        descriptor["metric"],
+        options["degree"],
+        options["build_list_size"],
+        alpha,
+        options["quantization"],
+    )
 
 
 def open_db(path=":memory:", readonly=False):
@@ -91,13 +146,13 @@ def test_pending_point_projection_empty_knn(metric):
         # Existing SQL knn_param contract rejects k=0 before backend routing.
         with pytest.raises(sqlite3.DatabaseError, match="k should be greater than 0"):
             knn(db, filter_sql, k=0)
-    assert db.execute("SELECT format_version,canonical_count,retired_count,published_generation,candidate_generation FROM v_diskann_meta").fetchone() == (6, 2, 0, None, None)
+    assert db.execute("SELECT format_version,canonical_count,retired_count,published_generation,candidate_generation FROM v_diskann_meta").fetchone() == (7, 2, 0, None, None)
     assert db.execute("SELECT count(*) FROM v_diskann_graph_nodes").fetchone() == (0,)
     db.close()
 
 
-def test_format6_eight_column_node_rows_and_tenth_layout(db):
-    """Format 6 compact row: eight columns, packed u32 ids, and the tenth layout.
+def test_format7_eight_column_node_rows_and_tenth_layout(db):
+    """Format 7 compact row: eight columns, packed u32 ids, and the tenth layout.
 
     The published node row order is fixed as (node_key, generation_id,
     native_local_id, entry_id, public_rowid, state, neighbors, vector), with
@@ -107,9 +162,9 @@ def test_format6_eight_column_node_rows_and_tenth_layout(db):
     vector blob. Adjacency is packed little-endian u32 native ids (4 bytes each)
     and death rows keep a 3-column (generation_id, entry_id, native_local_id)
     layout. The retired-ids layout is registered as the tenth shadow with its
-    compound WITHOUT ROWID primary key. The meta literal is exactly 6.
+    compound WITHOUT ROWID primary key. The meta literal is exactly 7.
     """
-    assert db.execute("SELECT format_version FROM v_diskann_meta").fetchone() == (6,)
+    assert db.execute("SELECT format_version FROM v_diskann_meta").fetchone() == (7,)
     columns = [row[1] for row in db.execute("PRAGMA table_info(v_diskann_graph_nodes)")]
     assert columns == [
         "node_key",
@@ -180,7 +235,7 @@ def test_generation_codes_payload_bounds_and_tagless_descriptor(tmp_path):
         descriptor = json.loads(
             handle.execute("SELECT descriptor FROM v_diskann_meta").fetchone()[0]
         )
-        assert descriptor["format_version"] == 6
+        assert descriptor["format_version"] == 7
         assert descriptor["quantization_layout"] == "v2-tagless"
         assert descriptor["options"]["quantization"] == "sq4"
         key = 1 << 32
@@ -280,7 +335,8 @@ def test_whole_multirow_insert_duplicate_and_numeric_failure(db):
     assert snapshot(db) == before
 
 
-def test_payload_header_checks_and_unsupported_format_before_writes(db):
+@pytest.mark.parametrize("legacy", [3, 6])
+def test_payload_header_checks_and_unsupported_format_before_writes(db, legacy):
     insert(db, 7)
     db.execute("PRAGMA ignore_check_constraints=ON")
     db.execute("UPDATE v_diskann_entries SET vector=zeroblob(1048576)")
@@ -288,25 +344,30 @@ def test_payload_header_checks_and_unsupported_format_before_writes(db):
         get(db, 7)
     # Pending-only KNN never opens any canonical vector payload.
     assert knn(db) == []
-    db.execute("UPDATE v_diskann_meta SET format_version=3")
+    # Both Format 3 and the immediately preceding Format 6 fail closed; Format 6
+    # in particular must never be read as a Format-7 store.
+    db.execute("UPDATE v_diskann_meta SET format_version=?", (legacy,))
     before = snapshot(db)
-    with pytest.raises(sqlite3.DatabaseError, match="unsupported"):
+    with pytest.raises(sqlite3.DatabaseError, match="unsupported") as error:
         insert(db, 8)
+    assert error.value.sqlite_errorcode == sqlite3.SQLITE_CORRUPT
     assert snapshot(db) == before
 
 
-def test_old_format_reopen_clear_readonly_rejection(tmp_path):
-    path = tmp_path / "old.db"
+@pytest.mark.parametrize("legacy", [4, 6])
+def test_old_format_reopen_clear_readonly_rejection(tmp_path, legacy):
+    path = tmp_path / f"old-{legacy}.db"
     db = open_db(path)
     create(db)
     db.execute("PRAGMA ignore_check_constraints=ON")
-    db.execute("UPDATE v_diskann_meta SET format_version=4")
+    db.execute("UPDATE v_diskann_meta SET format_version=?", (legacy,))
     db.close()
     db = open_db(path, readonly=True)
     # The connect-time format check is fail-closed before any mutation; the
     # message names the unsupported stored format version.
-    with pytest.raises(sqlite3.DatabaseError, match="unsupported"):
+    with pytest.raises(sqlite3.DatabaseError, match="unsupported") as error:
         get(db, 7)
+    assert error.value.sqlite_errorcode == sqlite3.SQLITE_CORRUPT
     db.close()
 
 
@@ -360,8 +421,13 @@ def generation_key(generation, local_id):
 def import_fixture(db, state=0, generation=1, entry=1):
     # Minimal schema fixture for the reverse-map contract, not real publication.
     # The table is created with quantization=none, so no generation_codes rows are
-    # required and the query runs the exact-FP32 route.
-    db.execute("INSERT INTO v_diskann_generations VALUES(?,1,?,1,zeroblob(32),zeroblob(32),1,1,1)", (generation, state))
+    # required and the query runs the exact-FP32 route. The generation and job
+    # rows carry the table's own declared build parameters and their exact digest.
+    build, config_hash = build_param_values(db)
+    db.execute(
+        "INSERT INTO v_diskann_generations VALUES(?,1,?,1,zeroblob(32),?,1,1,1,?,?,?,?)",
+        (generation, state, config_hash, *build),
+    )
     # Lean node row: the live row stores SQL NULL; the vector stays canonical.
     db.execute(
         "INSERT INTO v_diskann_graph_nodes SELECT ?,?,0,entry_id,public_rowid,0,X'',NULL "
@@ -376,9 +442,9 @@ def import_fixture(db, state=0, generation=1, entry=1):
         "INSERT INTO v_diskann_jobs(job_id,generation_id,parent_generation,cutoff_revision,"
         "fence,owner_nonce,phase,expected_count,scan_entry_id,captured_count,import_cursor,"
         "validation_cursor,cleanup_cursor,source_hash,config_hash,candidate_hash,failure_code,"
-        "cutoff_entry_id,snapshot_chain) "
-        "VALUES(1,?,NULL,1,1,NULL,3,1,1,1,1,0,0,zeroblob(32),zeroblob(32),NULL,NULL,1,zeroblob(32))",
-        (generation,),
+        "cutoff_entry_id,snapshot_chain,degree,build_list_size,alpha_bits,quantization) "
+        "VALUES(1,?,NULL,1,1,NULL,3,1,1,1,1,0,0,zeroblob(32),?,NULL,NULL,1,zeroblob(32),?,?,?,?)",
+        (generation, config_hash, *build),
     )
     if state == 0:
         db.execute("UPDATE v_diskann_meta SET next_job_id=2,next_generation_id=?,candidate_generation=?,active_job=1,next_fence=2", (generation + 1, generation))
@@ -570,7 +636,11 @@ def native_batch_qualification(chunk_size, failure):
 def test_retirement_updates_published_and_staged_counts_without_history_scan(db):
     insert(db, 7)
     import_fixture(db, state=1)
-    db.execute("INSERT INTO v_diskann_generations VALUES(2,2,0,1,zeroblob(32),zeroblob(32),1,1,1)")
+    build, config_hash = build_param_values(db)
+    db.execute(
+        "INSERT INTO v_diskann_generations VALUES(2,2,0,1,zeroblob(32),?,1,1,1,?,?,?,?)",
+        (config_hash, *build),
+    )
     # Lean node row: live rows store SQL NULL; the vector stays canonical (D1).
     db.execute(
         "INSERT INTO v_diskann_graph_nodes SELECT ?,2,0,entry_id,public_rowid,0,X'',NULL "
@@ -581,8 +651,9 @@ def test_retirement_updates_published_and_staged_counts_without_history_scan(db)
         "INSERT INTO v_diskann_jobs(job_id,generation_id,parent_generation,cutoff_revision,"
         "fence,owner_nonce,phase,expected_count,scan_entry_id,captured_count,import_cursor,"
         "validation_cursor,cleanup_cursor,source_hash,config_hash,candidate_hash,failure_code,"
-        "cutoff_entry_id,snapshot_chain) "
-        "VALUES(2,2,1,1,1,NULL,3,1,1,1,1,0,0,zeroblob(32),zeroblob(32),NULL,NULL,1,zeroblob(32))"
+        "cutoff_entry_id,snapshot_chain,degree,build_list_size,alpha_bits,quantization) "
+        "VALUES(2,2,1,1,1,NULL,3,1,1,1,1,0,0,zeroblob(32),?,NULL,NULL,1,zeroblob(32),?,?,?,?)",
+        (config_hash, *build),
     )
     db.execute("UPDATE v_diskann_meta SET next_job_id=3,next_generation_id=3,candidate_generation=2,active_job=2")
     plan = db.execute("EXPLAIN QUERY PLAN SELECT native_local_id,state FROM v_diskann_graph_nodes WHERE generation_id=2 AND entry_id=1").fetchall()
@@ -629,7 +700,11 @@ def test_bounded_open_validates_published_root_and_active_job(tmp_path, damage):
 
 def test_empty_published_generation_allows_pending_without_root(db):
     insert(db, 7)
-    db.execute("INSERT INTO v_diskann_generations VALUES(1,1,1,0,zeroblob(32),zeroblob(32),0,0,NULL)")
+    build, config_hash = build_param_values(db)
+    db.execute(
+        "INSERT INTO v_diskann_generations VALUES(1,1,1,0,zeroblob(32),?,0,0,NULL,?,?,?,?)",
+        (config_hash, *build),
+    )
     db.execute("UPDATE v_diskann_meta SET published_generation=1,next_generation_id=2,next_job_id=2")
     assert knn(db) == []
     assert get(db, 7) == blob((1, 2))
@@ -675,13 +750,18 @@ def test_counter_exhaustion_rejects_before_canonical_mutations(db, field):
 # readers fail closed even when a CHECK constraint was bypassed.
 
 def job_fixture(db, *, fence=1, cutoff=1, expected=1, scan=0, chain=b"\x00" * 32):
-    db.execute("INSERT INTO v_diskann_generations VALUES(1,1,0,0,NULL,zeroblob(32),1,1,1)")
+    build, config_hash = build_param_values(db)
+    db.execute(
+        "INSERT INTO v_diskann_generations VALUES(1,1,0,0,NULL,?,1,1,1,?,?,?,?)",
+        (config_hash, *build),
+    )
     db.execute(
         "INSERT INTO v_diskann_jobs(job_id,generation_id,parent_generation,cutoff_revision,"
         "fence,owner_nonce,phase,expected_count,scan_entry_id,captured_count,import_cursor,"
-        "validation_cursor,cleanup_cursor,config_hash,cutoff_entry_id,snapshot_chain) "
-        "VALUES(1,1,NULL,1,?,NULL,0,?,?,0,0,0,0,zeroblob(32),?,?)",
-        (fence, expected, scan, cutoff, chain),
+        "validation_cursor,cleanup_cursor,config_hash,cutoff_entry_id,snapshot_chain,"
+        "degree,build_list_size,alpha_bits,quantization) "
+        "VALUES(1,1,NULL,1,?,NULL,0,?,?,0,0,0,0,?,?,?,?,?,?,?)",
+        (fence, expected, scan, config_hash, cutoff, chain, *build),
     )
     db.execute(
         "UPDATE v_diskann_meta SET next_job_id=2,next_generation_id=2,active_job=1,"
@@ -880,9 +960,234 @@ def test_generation_codes_is_excluded_from_the_canonical_workspace_floor(tmp_pat
         # The canonical floor is unchanged, so the pinned minimum still binds.
         with pytest.raises(sqlite3.DatabaseError, match="query workspace"):
             knn(db)
-        # The Format-6 literal is also schema-enforced, so a downgrade attempt
+        # The Format-7 literal is also schema-enforced, so a downgrade attempt
         # cannot even reach the fail-closed reader check.
-        with pytest.raises(sqlite3.IntegrityError, match="format_version=6"):
+        with pytest.raises(sqlite3.IntegrityError, match="format_version=7"):
             db.execute("UPDATE v_diskann_meta SET format_version=5")
     finally:
         db.close()
+
+
+# --- T5: per-maintenance tunable build parameters -------------------------
+#
+# Format 7 persists the four build parameters on both durable build records and
+# re-derives each row's config_hash from them. The cases below tamper with those
+# columns directly (labelled corruption injection) and must observe a fail-closed
+# SQLITE_CORRUPT, never a materialized value and never SQLITE_TOOBIG.
+
+BUILD_PARAM_COLUMNS = ("degree", "build_list_size", "alpha_bits", "quantization")
+
+
+def t5_status(db):
+    return json.loads(db.execute("SELECT vectorlite_index_status('main','v')").fetchone()[0])
+
+
+def publish_with(db, overrides, max_bytes=4096, budget=134217728):
+    """Drives one real fenced job with explicit build parameters."""
+
+    def control(operation, options=None):
+        db.execute(
+            "INSERT INTO v(operation,path) VALUES(?,?)",
+            (operation, json.dumps({} if options is None else options)),
+        )
+
+    control("index_prepare", overrides)
+    job = t5_status(db)["current_job"]
+    for _ in range(10000):
+        if job["phase"] == 1:
+            break
+        control(
+            "index_snapshot_step",
+            {
+                "job_id": job["job_id"],
+                "fence": job["fence"],
+                "max_records": 256,
+                "max_bytes": max_bytes,
+            },
+        )
+        job = t5_status(db)["current_job"]
+    base = {"job_id": job["job_id"], "fence": job["fence"]}
+    control("index_claim_build", base)
+    candidate = json.loads(
+        db.execute(
+            "SELECT vectorlite_index_build('main','v',?)",
+            (
+                json.dumps(
+                    {**base, "memory_budget_bytes": budget, "workers": 1}
+                ),
+            ),
+        ).fetchone()[0]
+    )
+    opts = {
+        **base,
+        "candidate_token": candidate["candidate_token"],
+        "max_records": 256,
+        "max_bytes": max_bytes,
+    }
+    for phase, operation in ((2, "index_import_step"), (3, "index_validate_step")):
+        for _ in range(10000):
+            if t5_status(db)["current_job"]["phase"] != phase:
+                break
+            control(operation, opts)
+    control(
+        "index_publish",
+        {**base, "candidate_token": candidate["candidate_token"]},
+    )
+    assert t5_status(db)["current_job"] is None
+    return job
+
+
+def tampered_build_value(column):
+    """One in-range but config_hash-mismatching value for each build column."""
+    return {
+        "degree": 16,
+        "build_list_size": 32,
+        "alpha_bits": struct.unpack("<I", struct.pack("<f", 1.5))[0],
+        "quantization": QUANTIZATION_TAGS["sq8"],
+    }[column]
+
+
+def read_build_record(db, relation):
+    """The public read path that materializes one durable build record.
+
+    index_status reads the published generation and the active job through the
+    same checked row readers the maintenance pipeline uses, so it observes a
+    tampered row on either relation without touching canonical storage.
+    """
+    assert relation in ("generations", "jobs")
+    return t5_status(db)
+
+
+@pytest.mark.parametrize("column", BUILD_PARAM_COLUMNS + ("config_hash",))
+@pytest.mark.parametrize("relation", ["generations", "jobs"])
+def test_build_parameter_column_tamper_fails_closed(db, relation, column):
+    """T5.5: a mismatched build column or config_hash is SQLITE_CORRUPT.
+
+    Each value is individually acceptable to the schema (the CHECK constraints
+    are bypassed only where an out-of-range value is used below), yet it no
+    longer hashes to the row's config_hash. The checked row reader must reject it
+    before any graph work, on both the generation and the job record.
+    """
+    insert(db, 7)
+    imported = relation == "jobs"
+    import_fixture(db, state=0 if imported else 1)
+    db.execute("PRAGMA ignore_check_constraints=ON")
+    value = b"\x00" * 32 if column == "config_hash" else tampered_build_value(column)
+    db.execute(f"UPDATE v_diskann_{relation} SET {column}=?", (value,))
+    assert_corrupt(lambda: read_build_record(db, relation))
+
+
+OUT_OF_RANGE_BUILD_VALUES = [
+    pytest.param("degree", 1, id="degree-1"),
+    pytest.param("degree", 0, id="degree-0"),
+    pytest.param("build_list_size", 0, id="bls-0"),
+    pytest.param("build_list_size", 4294967296, id="bls-u32-overflow"),
+    pytest.param("alpha_bits", 1, id="alpha-bits-1"),
+    pytest.param("alpha_bits", 0, id="alpha-bits-0"),
+    pytest.param("quantization", 5, id="quantization-5"),
+    pytest.param("quantization", 9, id="quantization-9"),
+]
+
+
+@pytest.mark.parametrize("column,value", OUT_OF_RANGE_BUILD_VALUES)
+@pytest.mark.parametrize("relation", ["generations", "jobs"])
+def test_out_of_range_build_parameter_tamper_fails_closed(db, relation, column, value):
+    """T5.5: a CHECK-bypassed out-of-range build column is SQLITE_CORRUPT too."""
+    insert(db, 7)
+    imported = relation == "jobs"
+    import_fixture(db, state=0 if imported else 1)
+    db.execute("PRAGMA ignore_check_constraints=ON")
+    db.execute(f"UPDATE v_diskann_{relation} SET {column}=?", (value,))
+    assert_corrupt(lambda: read_build_record(db, relation))
+
+
+@pytest.mark.parametrize("kind", ["text", "blob"])
+@pytest.mark.parametrize("column", BUILD_PARAM_COLUMNS)
+@pytest.mark.parametrize("relation", ["generations", "jobs"])
+def test_oversized_build_parameter_payloads_are_corrupt_not_toobig(
+    tmp_path, relation, column, kind
+):
+    """T5.5: a 2 MiB corrupt payload projects as NULL, never materializes.
+
+    With PRAGMA ignore_check_constraints the 2 MiB TEXT/BLOB lands in an INTEGER
+    column. Under SQLITE_LIMIT_LENGTH=8192 the pre-copy typeof projection still
+    yields SQL NULL, so the reader fails closed with SQLITE_CORRUPT - and even a
+    corrupt payload that could not be materialized is never SQLITE_TOOBIG.
+    """
+    path = tmp_path / f"oversized-{relation}-{column}-{kind}.db"
+    db = open_db(path)
+    try:
+        create(db)
+        insert(db, 7)
+        import_fixture(db, state=0 if relation == "jobs" else 1)
+        db.execute("PRAGMA ignore_check_constraints=ON")
+        payload = "x" * (2 * 1024 * 1024) if kind == "text" else bytes(2 * 1024 * 1024)
+        db.execute(f"UPDATE v_diskann_{relation} SET {column}=?", (payload,))
+        # The limit is applied only AFTER the tamper is stored, so a failure here
+        # proves the reader never asked SQLite to copy the oversized value.
+        db.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 8192)
+        with pytest.raises(sqlite3.DatabaseError) as error:
+            read_build_record(db, relation)
+        assert error.value.sqlite_errorcode == sqlite3.SQLITE_CORRUPT, error.value
+        assert error.value.sqlite_errorcode != sqlite3.SQLITE_TOOBIG
+    finally:
+        db.close()
+    # A fresh connection sees exactly the same fail-closed corruption.
+    db = open_db(path)
+    try:
+        db.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 8192)
+        with pytest.raises(sqlite3.DatabaseError) as error:
+            read_build_record(db, relation)
+        assert error.value.sqlite_errorcode == sqlite3.SQLITE_CORRUPT, error.value
+    finally:
+        db.close()
+
+
+def test_neighbor_blob_over_generation_physical_degree_is_corrupt(tmp_path):
+    """T5.5: adjacency over the generation's own physical_degree*4 is corrupt.
+
+    A degree=8 generation bounds one adjacency blob at physical_degree(8) * 4 =
+    40 bytes, while the shadow DDL ceiling is the fixed 52,000 bytes needed for a
+    raised degree. An 80-byte (20-id) blob is therefore schema-legal but
+    generation-illegal: the query and a fresh open()/read_graph_node both reject
+    it with SQLITE_CORRUPT.
+    """
+    path = tmp_path / "neighbor-bound.db"
+    db = open_db(path)
+    try:
+        create(
+            db,
+            options="degree=8,build_list_size=16,search_list_size=4,max_visits=4096,quantization=sq8",
+        )
+        for rowid in range(10):
+            insert(db, rowid, (float(rowid), 0.0))
+        job = publish_with(db, {"degree": 8, "build_list_size": 16, "quantization": "sq8"})
+        generation = job["generation_id"]
+        oversized = struct.pack("<20I", *([0] * 20))
+        assert len(oversized) == 80
+        assert len(oversized) > 8 * 1.3 // 1 * 4 == 40
+        assert db.execute(
+            "SELECT max(length(neighbors)) FROM v_diskann_graph_nodes WHERE generation_id=?",
+            (generation,),
+        ).fetchone()[0] <= 40
+        db.execute(
+            "UPDATE v_diskann_graph_nodes SET neighbors=? WHERE generation_id=?",
+            (oversized, generation),
+        )
+        with pytest.raises(sqlite3.DatabaseError) as error:
+            knn(db)
+        assert error.value.sqlite_errorcode == sqlite3.SQLITE_CORRUPT, error.value
+    finally:
+        db.close()
+    db = open_db(path)
+    try:
+        with pytest.raises(sqlite3.DatabaseError) as error:
+            get(db, 7)
+        assert error.value.sqlite_errorcode == sqlite3.SQLITE_CORRUPT, error.value
+        with pytest.raises(sqlite3.DatabaseError) as error:
+            knn(db)
+        assert error.value.sqlite_errorcode == sqlite3.SQLITE_CORRUPT, error.value
+        assert db.total_changes == 0
+    finally:
+        db.close()
+

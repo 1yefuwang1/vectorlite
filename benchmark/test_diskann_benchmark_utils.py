@@ -109,21 +109,21 @@ class StreamingUtilities(unittest.TestCase):
         finally:
             connection.close()
 
-    def format6_descriptor(self, dimension, quantization="auto"):
+    def format7_descriptor(self, dimension, quantization="auto"):
         config = self.config()
         options = {key: config[key] for key in ("degree", "build_list_size", "search_list_size",
                                                 "cache_bytes", "max_visits")}
         options["alpha"] = struct.unpack("<f", struct.pack("<f", config["alpha"]))[0]
         options["quantization"] = quantization
-        return {"backend": "diskann", "format_version": 6,
+        return {"backend": "diskann", "format_version": 7,
                 "quantization_layout": "v2-tagless", "dimension": dimension,
                 "metric": "l2_squared", "maintenance": "deferred-oneshot-v1",
                 "options": options}
 
     def test_truth_worker_scans_only_published_current_versions_without_extension(self):
-        description = self.format6_descriptor(2)
+        description = self.format7_descriptor(2)
         config = self.config(count=4, dim=2, queries=2, k=2, batch_size=1,
-                             storage_format_version=6, storage_descriptor=description)
+                             storage_format_version=7, storage_descriptor=description)
         connection = sqlite3.connect(":memory:", isolation_level=None)
         connection.executescript(
             f"CREATE TABLE {bench.MANIFEST}(singleton INTEGER,config TEXT);"
@@ -132,7 +132,7 @@ class StreamingUtilities(unittest.TestCase):
             f"CREATE TABLE {bench.TABLE}_diskann_entries(entry_id INTEGER,public_rowid INTEGER,vector BLOB);"
             f"CREATE TABLE {bench.TABLE}_diskann_graph_nodes(generation_id INTEGER,native_local_id INTEGER,entry_id INTEGER,state INTEGER);")
         connection.execute(f"INSERT INTO {bench.MANIFEST} VALUES(1,?)", (json.dumps({**config, "manifest_version": 1}),))
-        connection.execute(f"INSERT INTO {bench.TABLE}_diskann_meta VALUES(1,6,?,1)", (json.dumps(description),))
+        connection.execute(f"INSERT INTO {bench.TABLE}_diskann_meta VALUES(1,7,?,1)", (json.dumps(description),))
         vectors = {1: [0.0, 0.0], 3: [1.0, 1.0]}
         # entry 2 is superseded, entry 4 is pending, entry 5 belongs to a candidate.
         for entry, rowid, vector in [(1, 1, vectors[1]), (2, 2, [0, 0]), (3, 3, vectors[3]),
@@ -151,19 +151,19 @@ class StreamingUtilities(unittest.TestCase):
         self.assertEqual(result["rows_scanned"], 2)
         self.assertFalse(result["numpy"])
 
-    def test_storage_fixture_populates_format6_generation(self):
+    def test_storage_fixture_populates_format7_generation(self):
         config = self.config(fixture="storage-linear", count=5, dim=3, batch_size=2)
         connection = sqlite3.connect(":memory:", isolation_level=None)
         try:
             connection.executescript(
                 f"CREATE TABLE {bench.TABLE}_diskann_current(public_rowid INTEGER,entry_id INTEGER);"
                 f"CREATE TABLE {bench.TABLE}_diskann_meta(singleton INTEGER,format_version INTEGER,descriptor BLOB,revision INTEGER,next_generation_id INTEGER,next_job_id INTEGER,published_generation INTEGER);"
-                f"CREATE TABLE {bench.TABLE}_diskann_generations(generation_id INTEGER,job_id INTEGER,state INTEGER,source_revision INTEGER,source_hash BLOB,config_hash BLOB,total_count INTEGER,eligible_count INTEGER,root_local_id INTEGER);"
+                f"CREATE TABLE {bench.TABLE}_diskann_generations(generation_id INTEGER,job_id INTEGER,state INTEGER,source_revision INTEGER,source_hash BLOB,config_hash BLOB,total_count INTEGER,eligible_count INTEGER,root_local_id INTEGER,degree INTEGER,build_list_size INTEGER,alpha_bits INTEGER,quantization INTEGER);"
                 f"CREATE TABLE {bench.TABLE}_diskann_graph_nodes(node_key INTEGER PRIMARY KEY,generation_id INTEGER,native_local_id INTEGER,entry_id INTEGER,public_rowid INTEGER,state INTEGER,neighbors BLOB,vector BLOB);"
                 f"CREATE TABLE {bench.TABLE}_diskann_txn(singleton INTEGER,value INTEGER);"
                 f"INSERT INTO {bench.TABLE}_diskann_txn VALUES(1,0),(2,0);")
-            connection.execute(f"INSERT INTO {bench.TABLE}_diskann_meta VALUES(1,6,?,5,1,1,NULL)",
-                               (json.dumps(self.format6_descriptor(3, quantization="none")),))
+            connection.execute(f"INSERT INTO {bench.TABLE}_diskann_meta VALUES(1,7,?,5,1,1,NULL)",
+                               (json.dumps(self.format7_descriptor(3, quantization="none")),))
             connection.executemany(f"INSERT INTO {bench.TABLE}_diskann_current VALUES(?,?)",
                                    [(i, i + 10) for i in range(1, 6)])
             bench.build_storage_fixture(connection, config)
@@ -190,12 +190,12 @@ class StreamingUtilities(unittest.TestCase):
         db = sqlite3.connect(":memory:")
         try:
             db.execute(f"CREATE TABLE {bench.TABLE}_diskann_meta(singleton INTEGER,format_version INTEGER,descriptor BLOB)")
-            value = self.format6_descriptor(2)
-            db.execute(f"INSERT INTO {bench.TABLE}_diskann_meta VALUES(1,6,?)", (json.dumps(value),))
-            config = self.config(dim=2, storage_format_version=6, storage_descriptor=value)
-            self.assertEqual(bench.descriptor(db, config), (6, value))
+            value = self.format7_descriptor(2)
+            db.execute(f"INSERT INTO {bench.TABLE}_diskann_meta VALUES(1,7,?)", (json.dumps(value),))
+            config = self.config(dim=2, storage_format_version=7, storage_descriptor=value)
+            self.assertEqual(bench.descriptor(db, config), (7, value))
             with self.assertRaisesRegex(ValueError, "manifest"):
-                bench.descriptor(db, {**config, "storage_format_version": 5})
+                bench.descriptor(db, {**config, "storage_format_version": 6})
             with self.assertRaisesRegex(ValueError, "option mismatch"):
                 bench.descriptor(db, {**config, "degree": 32})
             # The synthetic fixture must declare the exact-float32 route, and a v1
@@ -204,7 +204,7 @@ class StreamingUtilities(unittest.TestCase):
                 bench.descriptor(db, {**config, "fixture": "storage-linear"})
             starred = dict(value, quantization_layout="v1-tagged")
             db.execute(f"UPDATE {bench.TABLE}_diskann_meta SET descriptor=?", (json.dumps(starred),))
-            with self.assertRaisesRegex(ValueError, "Format 6"):
+            with self.assertRaisesRegex(ValueError, "Format 7"):
                 bench.descriptor(db, {**config, "storage_descriptor": starred})
         finally:
             db.close()
