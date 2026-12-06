@@ -23,8 +23,8 @@ NODE24_ACTIONS = {
     "actions/download-artifact@v8",
     "actions/setup-node@v7",
     "jwlawson/actions-setup-cmake@v2",
-    "astral-sh/setup-uv@v10.4.2",
-    "benjlevesque/short-sha@v5.0",
+    "astral-sh/setup-uv@v8.2.0",
+    "benjlevesque/short-sha@v4.0",
     "peaceiris/actions-gh-pages@v4.1.0",
 }
 
