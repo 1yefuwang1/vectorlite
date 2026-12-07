@@ -8,7 +8,7 @@
     "LICENSE"
   ],
   "scripts": {
-    "test": "npm run test:platforms && node --test test/notices.test.js && npm run test:node-sqlite && node test/test.js",
+    "test": "npm run test:platforms && node --test test/notices.test.js && npm run test:node-sqlite",
     "test:platforms": "node --test test/platforms.test.js",
     "test:node-sqlite": "node --test test/node_sqlite.test.js"
   },
@@ -20,8 +20,8 @@
     "vector database",
     "vectordb"
   ],
-  "devDependencies": {
-    "better-sqlite3": "^13.2.0"
+  "engines": {
+    "node": ">=24.0.0"
   },
   "optionalDependencies": {
     "@1yefuwang1/vectorlite-darwin-arm64": "0.3.0",

@@ -50,11 +50,15 @@ test('built-in SQLite loads the selected HNSW extension', () => {
     const db = open(':memory:');
     try {
         db.exec('CREATE VIRTUAL TABLE h USING vectorlite(e float32[2],hnsw(max_elements=8))');
-        db.exec("INSERT INTO h(rowid,e) VALUES(1,vector_from_json('[1,0]')),(2,vector_from_json('[0,2]'))");
-        const rows = db.prepare("SELECT rowid,distance FROM h WHERE knn_search(e,knn_param(vector_from_json('[1,0]'),1))").all();
-        assert.equal(rows.length, 1);
-        assert.equal(rows[0].rowid, 1);
-        assert.equal(rows[0].distance, 0);
+        db.prepare('INSERT INTO h(rowid,e) VALUES(?,vector_from_json(?))').run(1, '[1,0]');
+        // Bind a raw float32 vector as a BLOB as well as the JSON form above.
+        db.prepare('INSERT INTO h(rowid,e) VALUES(?,?)').run(2, Buffer.from(Float32Array.from([0, 2]).buffer));
+        const query = Buffer.from(Float32Array.from([1, 0]).buffer);
+        const rows = db.prepare('SELECT rowid,distance FROM h WHERE knn_search(e,knn_param(?,2))').all(query);
+        assert.deepEqual(rows.map(row => row.rowid), [1, 2]);
+        assert.deepEqual(rows.map(row => row.distance), [0, 5]);
+        const filtered = db.prepare('SELECT rowid FROM h WHERE knn_search(e,knn_param(?,2)) AND rowid IN (2,3)').all(query);
+        assert.deepEqual(filtered.map(row => row.rowid), [2]);
     } finally {
         db.close();
     }
