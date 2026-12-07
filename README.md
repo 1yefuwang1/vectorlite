@@ -54,25 +54,90 @@ Vectorlite is currently in beta. There could be breaking changes.
 
 ## SQLite-backed DiskANN (experimental)
 
-Use `diskann(...)` for a SQLite-contained vector/graph backend with transactional
-INSERT/UPDATE/DELETE and explicit consolidation. The first milestone supports
-float32 squared L2/cosine and requires SQLite 3.38+. Native C/Rust clients can use
-[tagged-pointer batch INSERT](<doc/diskann.md#native-batch-insert>) with bounded
-working chunks and whole-statement rollback. HNSW remains available with its
-existing in-memory save/load behavior and nontransactional write policy.
+`diskann(...)` is an alternative to HNSW that keeps canonical vectors and the
+global graph in SQLite. INSERT/UPDATE/DELETE are transactional and commit
+immediately, but the graph is built by an explicit maintenance job; a vector is
+visible to `knn_search` only after its generation is published. The current build
+uses on-disk Format 7 and supports `float32` storage with squared L2 or cosine
+distance.
 
 ```sql
 CREATE VIRTUAL TABLE embeddings USING vectorlite(
-    embedding float32[768] cosine, diskann()
+    embedding float32[768] cosine, diskann(degree=32, build_list_size=100)
 );
+INSERT INTO embeddings(rowid, embedding) VALUES (123, ?);
 SELECT rowid, distance FROM embeddings
 WHERE knn_search(embedding, knn_param(?, 10));
-INSERT INTO embeddings(operation) VALUES ('consolidate');
 ```
 
-Use a file-backed database for disk storage; `:memory:` remains memory-backed.
+A Python quickstart is in [examples/diskann.py](<examples/diskann.py>) and an
+explicit maintenance walkthrough is in
+[examples/diskann_maintenance.py](<examples/diskann_maintenance.py>). The essential
+publication loop is:
+
+```python
+import json
+
+status = lambda conn: json.loads(conn.execute(
+    "SELECT vectorlite_index_status('main','embeddings')").fetchone()[0])
+control = lambda conn, operation, options={}: conn.execute(
+    "INSERT INTO embeddings(operation,path) VALUES(?,?)",
+    (operation, json.dumps(options))).fetchall()
+
+control(conn, 'index_prepare')                  # optional per-job tuning here
+job = status(conn)['current_job']
+while job['phase'] == 0:
+    control(conn, 'index_snapshot_step', {
+        'job_id': job['job_id'], 'fence': job['fence'], 'max_records': 256})
+    job = status(conn)['current_job']
+ids = {'job_id': job['job_id'], 'fence': job['fence']}
+control(conn, 'index_claim_build', ids)
+candidate = json.loads(conn.execute(
+    "SELECT vectorlite_index_build('main','embeddings',?)",
+    (json.dumps({**ids, 'memory_budget_bytes': 134217728}),)).fetchone()[0])
+step = {**ids, 'candidate_token': candidate['candidate_token'], 'max_records': 256}
+for phase, operation in ((2, 'index_import_step'), (3, 'index_validate_step')):
+    while status(conn)['current_job']['phase'] == phase:
+        control(conn, operation, step)
+control(conn, 'index_publish', {
+    **ids, 'candidate_token': candidate['candidate_token']})
+control(conn, 'index_cleanup_step')
+```
+
+Run each maintenance statement in autocommit mode; do not wrap the campaign in
+one `BEGIN`/`COMMIT`. Use a separate worker connection for a file-backed database.
+Rows written after the job's cutoff stay canonical, are counted in
+`pending_count`, and are picked up by the next maintenance cycle.
+
+DiskANN's named query option is a JSON object, not HNSW's numeric `ef`:
+
+```sql
+SELECT rowid, distance FROM embeddings
+WHERE knn_search(embedding, knn_param(?, 10, '{"search_list_size":100}'));
+```
+
+Format 7 also allows per-maintenance tuning of `degree`, `build_list_size`,
+`alpha` and `quantization` without re-ingesting canonical vectors:
+`INSERT INTO embeddings(operation,path) VALUES('index_prepare',
+'{"degree":64,"quantization":"none"}')`. Omitted fields inherit the
+`CREATE VIRTUAL TABLE` declaration. Query `vectorlite_index_status` for the
+published generation, pending count and effective `published_config`.
+
+DiskANN notes for Python callers:
+
+- The native `insert_batch` interface requires a tagged C pointer and cannot be
+  bound by Python's standard-library `sqlite3`; use `executemany` or ordinary
+  multi-row `INSERT` statements.
+- HNSW's `save`/`load` commands are not supported. The DiskANN graph is stored in
+  the SQLite database and survives reconnects automatically.
+- Use a file-backed database for data larger than memory. `:memory:` and `TEMP`
+  databases cannot be opened by a second worker connection.
+- Direct shadow-table edits are not a supported API.
+
 See the [DiskANN API and operational guide](<doc/diskann.md>) for tuning, resource
-budgets, atomicity, maintenance, and current limitations. No performance speedup
+budgets, atomicity, maintenance, and current limitations. The Node.js package
+documents the equivalent `node:sqlite` example in its
+[README](<bindings/nodejs/packages/vectorlite/README.md>). No performance speedup
 or production SLA is implied by the initial integration.
 
 ## API reference

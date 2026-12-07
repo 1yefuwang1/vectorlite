@@ -25,15 +25,18 @@ native graph construction (`workers` must be 1), inner-product indexing,
 Merged/partitioned building, or background daemons.
 
 The DiskANN deferred layout is **experimental and has never shipped**; this
-build's on-disk layout (its metadata records `format_version` 6, reported as
-`"format": 6` by `vectorlite_index_status`) is the only supported one. Because no
+build's on-disk layout (its metadata records `format_version` 7, reported as
+`"format": 7` by `vectorlite_index_status`) is the only supported one. Because no
 earlier format was ever released, there is no migration path: connecting a
-database created by an older experimental build - Format 1 through Format 5, or
+database created by an older experimental build - Format 1 through Format 6, or
 an unreleased Format-6 development build that wrote the v1 tagged-slab layout -
 fails closed at connect time with `SQLITE_CORRUPT`, before any mutation, and the
-index must be recreated (drop the table and rebuild it). Format 6 marks its
+index must be recreated (drop the table and rebuild it). Format 7 marks its
 descriptor with `"quantization_layout": "v2-tagless"`; a descriptor without that
 marker is rejected by `DiskAnnTable::open` before any row is read or written.
+Earlier Format-6 measurements later in this guide are retained as historical
+performance data; the storage and query design they describe otherwise carries
+forward to Format 7.
 
 The dependency is the published crates.io `diskann` / `diskann-providers` /
 `diskann-utils` / `diskann-vector` / `diskann-quantization` 0.60.0 packages,
@@ -76,6 +79,31 @@ List sizes must be positive and no greater than `max_visits`, which is at most
 `u32::MAX`. Cache values below 4096 are rejected. These options define the
 declaration descriptor; a graph built for one declaration is never published into
 a table with a different one.
+
+### Per-maintenance build parameters (Format 7)
+
+`index_prepare` (and its `consolidate` alias, and `index_restart`) accept an
+optional JSON object with any subset of `degree`, `build_list_size`, `alpha` and
+`quantization`:
+
+```sql
+INSERT INTO embeddings(operation, path) VALUES (
+    'index_prepare',
+    '{"degree":64,"build_list_size":150,"alpha":1.2,"quantization":"sq8"}'
+);
+```
+
+Omitted fields inherit the `CREATE VIRTUAL TABLE` declaration; `restart` also
+resets omitted fields to those declaration defaults rather than inheriting the
+cancelled job's overrides. The four values are stored on the job and the
+published generation, are covered by `config_hash`, and are reported as flat
+fields on `current_job` and as `published_config` in `index_status`. They change
+only graph construction and navigation-code policy for that generation: canonical
+vectors are not re-ingested, stored vectors and returned distances remain
+canonical FP32, and a later job with no overrides still uses the declaration.
+Raising `degree` or `build_list_size` is admitted only when the table's unchanged
+`cache_bytes` can still serve a minimal query; otherwise `prepare` and `publish`
+fail closed with `SQLITE_TOOBIG` and leave the prior publication serving.
 
 `quantization` chooses how the build stores **navigation** codes; it never changes
 stored vectors, eligibility, or the distance computed for a returned row - only
@@ -129,7 +157,7 @@ Two invariants matter:
 Everything remains inside your database file. There is no sidecar index file, no
 scratch directory, and no background thread started by the extension.
 
-### Published generations (Format 6)
+### Published generations (Format 7)
 
 Every published graph-node row is a single-table record:
 `<table>_diskann_graph_nodes` is an ordinary rowid table whose `node_key`
@@ -231,7 +259,7 @@ states exactly which post-publication code edits a query can and cannot observe.
 stores exactly one `effective_kind = 0` header row with no parameter or code
 slabs; both cases traverse with exact canonical FP32 vectors.
 
-Format 6 has ten shadow tables per index: `<table>_diskann_meta`,
+The deferred layout has ten shadow tables per index: `<table>_diskann_meta`,
 `_entries`, `_current`, `_generations`, `_graph_nodes`,
 `_generation_codes`, `_generation_retired`, `_jobs`, `_snapshot_map` and
 `_txn`. Format 5 had the same layout without `_generation_codes` (nine tables).
@@ -600,10 +628,11 @@ Read-only and bounded (no corpus count, no vector scan); it performs no recovery
 writes and can be called on a read-only connection:
 
 ```json
-{"format":6,"index_uuid":"idx:...","canonical_count":10100,
+{"format":7,"index_uuid":"idx:...","canonical_count":10100,
  "pending_count":100,"eligible_count":10000,"retired_count":3,"revision":412,
  "published_generation":7,"published_count":10000,"published_source_count":10000,
- "published_source_hash":"...","candidate_generation":null,"active_job":null,
+ "published_source_hash":"...","published_config":{"degree":32,"build_list_size":100,"alpha":1.2,"quantization":"auto"},
+ "candidate_generation":null,"active_job":null,
  "current_job":null,"phase":null,"fence":null,"failure":null,"cleanup_entry_id":0}
 ```
 
@@ -611,13 +640,14 @@ writes and can be called on a read-only connection:
 `parent_generation`, `phase`, `fence`, `cutoff_revision`, `cutoff_entry_id`,
 `expected_count`, `captured_count`, `scan_entry_id`, `import_cursor`,
 `validation_cursor`, `cleanup_cursor`, `source_hash`, `config_hash`,
-`candidate_hash`, `snapshot_chain` and `failure_code`.
+`candidate_hash`, `snapshot_chain` and `failure_code`, plus the effective
+`degree`, `build_list_size`, `alpha` and `quantization` selected for that job.
 
 `pending_count = canonical_count - eligible_count` is the number of stored rows
 that no published generation currently covers. It is the freshness backlog.
-`format` is the durable layout version (`6` for this build). The deferred layout
+`format` is the durable layout version (`7` for this build). The deferred layout
 is experimental and has never shipped, so a database from an older experimental
-build (Format 1 through Format 5, or an unreleased v1-tagged Format-6 development
+build (Format 1 through Format 6, or an unreleased v1-tagged Format-6 development
 build) fails closed at connect time with `SQLITE_CORRUPT` before any mutation and
 must be recreated.
 
@@ -658,7 +688,7 @@ fallback, so approximate and exact paths agree on eligibility. Navigation may
 read retired immutable vectors as bridges, but they cannot appear as results. An
 empty published population returns an empty result even when rows are pending.
 
-Format 6 changes how the graph route proves liveness and where a scored vector
+The current format changes how the graph route proves liveness and where a scored vector
 comes from. It reads the published node row (identity, state, adjacency), decides
 eligibility from the per-generation retired table instead of joining `entries` and
 `current` for every neighbour and every scored candidate, and reads a scored
@@ -727,7 +757,7 @@ isolation and `SQLITE_BUSY_SNAPSHOT` rules.
 
 Phase 3 adds a **bounded, connection-local, non-authoritative** navigation cache
 that lives between `knn_search` calls, in owned Rust buffers on the connection's
-`DiskAnnTable`. It keeps Format 6's on-disk layout, descriptor and query
+`DiskAnnTable`. It keeps the Format 7 on-disk layout, descriptor and query
 semantics exactly: no format bump, no new SQL or DDL option, no new PRAGMA for the
 application, and no background thread.
 The cache itself retains **zero** SQLite handles across queries - no `Statement`,
@@ -817,7 +847,7 @@ It is dropped or bypassed as soon as any of these is observed:
    `sqlite3_blob_write` or a `publish` (`PRAGMA <schema>.data_version` moves);
 6. a host authorizer denies `PRAGMA <schema>.data_version` or
    `PRAGMA <schema>.schema_version` with `SQLITE_AUTH`: the query degrades
-   cleanly to the uncached Format 6 path instead of failing;
+   cleanly to the uncached path instead of failing;
 7. the table's own write, maintenance or lifecycle hooks run - `arm_writer`,
    `suppress_writer_retention`, `select_rowids`, `destroy`, `rename` and
    `Drop` - each evicts before it changes or releases anything, and so do the
@@ -1004,7 +1034,7 @@ re-measured only when SQLite reports a transparent reprepare (the statement's
 before Tier-A - if the envelope grew; a re-measure that cannot produce a sample
 finalizes that statement. A host authorizer that denies
 `PRAGMA <schema>.data_version` or `PRAGMA <schema>.schema_version` with
-`SQLITE_AUTH` makes the pool drop that slot and degrade to the uncached Format 6
+`SQLITE_AUTH` makes the pool drop that slot and degrade to the uncached
 path instead of failing the query.
 
 Everything authoritative is still read per query: the snapshot anchor, the mutation
@@ -1014,7 +1044,7 @@ or liveness decision of its own.
 
 ## Payload authority and unsupported shadow edits
 
-Format 6 splits payload authority by field, independently of the route:
+The current format splits payload authority by field, independently of the route:
 
 * **Query-time payload authority:** the published node row is authoritative for
   `public_rowid`, `state` and adjacency on every route (including the
@@ -1070,7 +1100,7 @@ Everything below is reachable **only** by direct shadow-table writes,
 shadow-table DDL, or reentrant host callbacks. None of it is reachable through
 the supported API. The previous backend observed several of these through its
 per-read `entries`/`current` joins (typically by erroring or excluding a row);
-the rows below state what Format 6 does instead and where, if anywhere, the state
+the rows below state what the current format does instead and where, if anywhere, the state
 is caught. Phase 3's [navigation cache](#cross-query-navigation-cache) stores
 copies of navigation bytes and adds no authority of its own: it can only extend
 the window in which a hint that was already read is reused, and the last two rows

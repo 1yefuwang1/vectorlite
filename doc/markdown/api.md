@@ -105,3 +105,44 @@ select rowid, distance from my_vectorlite_table where knn_search(vector_name, kn
 -- An example of vector search query with pushed-down metadata(rowid) filter, requires sqlite_version >= 3.38 to run.
 select rowid, distance from my_vectorlite_table where knn_search(vector_name, knn_param({vector_blob}, {k})) and rowid in (1,2,3,4,5)
 ```
+
+## DiskANN backend (experimental)
+
+Use `diskann(...)` instead of `hnsw(...)` to store vectors and the graph in
+SQLite. DiskANN currently supports `float32` squared L2 or cosine tables and
+requires SQLite >= 3.38. `CREATE VIRTUAL TABLE` takes the same vector column
+syntax; all `diskann(...)` options are optional:
+
+```sql
+create virtual table embeddings using vectorlite(
+    embedding float32[768] cosine,
+    diskann(degree=32, build_list_size=100,
+            search_list_size=64, cache_bytes=67108864)
+);
+-- Optional per-maintenance graph-build overrides (Format 7):
+-- insert into embeddings(operation,path) values
+--   ('index_prepare','{"degree":64,"build_list_size":150,"quantization":"none"}');
+```
+
+Ingest works like HNSW, but `knn_search` sees only a published generation. After
+a quiescent bulk load, publish the graph with the explicit `index_prepare`,
+`index_snapshot_step`, `index_claim_build`, `vectorlite_index_build`,
+`index_import_step`, `index_validate_step` and `index_publish` SQL calls. Use a
+separate worker connection for a file-backed database and never wrap the campaign
+in one transaction. `select vectorlite_index_status('main','embeddings')` reports
+the published generation, pending count and effective build configuration.
+
+DiskANN accepts a JSON object as the third `knn_param` argument rather than
+HNSW's numeric `ef`:
+
+```sql
+select rowid, distance from embeddings
+where knn_search(embedding, knn_param(?, 10, '{"search_list_size":100}'));
+```
+
+The native tagged-pointer batch INSERT is not available through Python's
+standard-library `sqlite3`; use multi-row `INSERT`/`executemany` statements. The
+HNSW `save`/`load` file commands do not apply to DiskANN. See the
+[DiskANN operational guide](<../diskann.md>) and the Python
+[quickstart](<../../examples/diskann.py>) and
+[maintenance example](<../../examples/diskann_maintenance.py>).

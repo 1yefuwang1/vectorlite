@@ -10,7 +10,7 @@
   "scripts": {
     "test": "npm run test:platforms && node --test test/notices.test.js && npm run test:node-sqlite",
     "test:platforms": "node --test test/platforms.test.js",
-    "test:node-sqlite": "node --test test/node_sqlite.test.js"
+    "test:node-sqlite": "node --test test/node_sqlite.test.js test/diskann.test.js"
   },
   "author": "1yefuwang1@gmail.com",
   "license": "Apache-2.0",
