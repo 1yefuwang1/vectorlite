@@ -413,6 +413,10 @@ jobs:
       # cibuildwheel and actions/setup-python do not) and ships a recent SQLite.
       - name: Install uv
         uses: astral-sh/setup-uv@v8.2.0
+        with:
+          # The uv cache is shared across runner CPUs, so invalidate the old
+          # entries that may contain a native hnswlib wheel.
+          cache-suffix: hnswlib-no-native-v1
 
       - name: Set up Python 3.14 test environment
         shell: bash
@@ -445,7 +449,7 @@ jobs:
 
       - uses: actions/setup-node@v7
         with:
-          node-version: '22'
+          node-version: '26'
 
       - name: Test HNSW and DiskANN Node smoke against the built Rust wheel
         working-directory: bindings/nodejs/packages/vectorlite
@@ -490,6 +494,10 @@ jobs:
         env:
           NUM_ELEMENTS: '256'
           MPLBACKEND: Agg
+          # hnswlib's source build defaults to -march=native. Its wheel is kept
+          # in the shared uv cache, whose key does not include CPU features, so
+          # build a portable baseline wheel that every runner can import.
+          HNSWLIB_NO_NATIVE: '1'
         run: |
           uv pip install --python "$TEST_PYTHON" -r requirements.txt
           # Reinstall the freshly built wheel last so it wins over the PyPI copy.
@@ -613,13 +621,13 @@ jobs:
 
       - uses: actions/setup-node@v7
         with:
-          node-version: '22'
+          node-version: '26'
           registry-url: 'https://registry.npmjs.org'
 
       - name: Test locally
         working-directory: bindings/nodejs/packages/vectorlite
         run: |
-          npm i -D
+          npm install --omit=optional
           npm link ../vectorlite-linux-x64
           npm run test
 
