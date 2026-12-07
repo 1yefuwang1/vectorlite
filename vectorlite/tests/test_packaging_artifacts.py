@@ -218,12 +218,16 @@ def test_upstream_provenance_and_own_npm_license_remain_distinct():
         assert (directory / "LICENSE").read_bytes() == (ROOT / "LICENSE").read_bytes()
     manifest = json.loads((ROOT / "bindings/nodejs/packages/vectorlite/package.json").read_text())
     assert "notices.test.js" in manifest["scripts"]["test"]
-    assert "node test/test.js" in manifest["scripts"]["test"]
-    smoke = (ROOT / "bindings/nodejs/packages/vectorlite/test/test.js").read_text()
-    assert "hnsw(max_elements=100)" in smoke
+    assert "test:node-sqlite" in manifest["scripts"]
+    assert manifest["engines"]["node"] == ">=26.0.0"
+    assert "better-sqlite3" not in manifest.get("devDependencies", {})
+    smoke = (ROOT / "bindings/nodejs/packages/vectorlite/test/node_sqlite.test.js").read_text()
+    assert "require('node:sqlite')" in smoke
+    assert "new DatabaseSync" in smoke
+    assert "hnsw(max_elements=8)" in smoke
     assert "diskann()" in smoke
-    assert "assert.throws(failed" in smoke
-    assert "new sqlite3(databasePath)" in smoke
+    assert "late entry smoke" in smoke
+    assert "assert.throws" in smoke
 
 
 def test_runtime_inventory_is_registry_only_and_retains_every_exact_notice():
