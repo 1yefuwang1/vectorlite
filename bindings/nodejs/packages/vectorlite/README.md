@@ -4,7 +4,8 @@ For more info, please check https://github.com/1yefuwang1/vectorlite.
 
 Official npm releases support Linux x64, Windows x64 and macOS Apple Silicon (arm64) only. Intel macOS is not supported.
 
-Node.js 26 LTS or newer is required. The examples and tests use the built-in
+Node.js 24 LTS or newer is required. CI tests both Node 24 (Maintenance LTS)
+and Node 26 (Active LTS). The examples and tests use the built-in
 [`node:sqlite`](https://nodejs.org/api/sqlite.html) module, so no third-party
 SQLite driver is needed. Extension loading must be enabled with the
 `allowExtension` option before `loadExtension()` is called.

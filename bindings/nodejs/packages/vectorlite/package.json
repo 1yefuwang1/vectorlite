@@ -21,7 +21,7 @@
     "vectordb"
   ],
   "engines": {
-    "node": ">=26.0.0"
+    "node": ">=24.0.0"
   },
   "optionalDependencies": {
     "@1yefuwang1/vectorlite-darwin-arm64": "0.3.0",

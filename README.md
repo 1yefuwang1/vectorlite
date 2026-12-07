@@ -36,7 +36,7 @@ Official releases and CI support Linux x64, Windows x64 and macOS Apple Silicon 
 ```shell
 # For python
 pip install vectorlite-py
-# for nodejs (requires Node.js 26 LTS or newer)
+# for nodejs (requires Node.js 24 LTS or newer)
 npm i vectorlite
 ```
 For other languages, `vectorlite.[so|dll|dylib]` can be extracted from the wheel for your platform, given that a *.whl file is actually a zip archive.

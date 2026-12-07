@@ -219,7 +219,7 @@ def test_upstream_provenance_and_own_npm_license_remain_distinct():
     manifest = json.loads((ROOT / "bindings/nodejs/packages/vectorlite/package.json").read_text())
     assert "notices.test.js" in manifest["scripts"]["test"]
     assert "test:node-sqlite" in manifest["scripts"]
-    assert manifest["engines"]["node"] == ">=26.0.0"
+    assert manifest["engines"]["node"] == ">=24.0.0"
     assert "better-sqlite3" not in manifest.get("devDependencies", {})
     smoke = (ROOT / "bindings/nodejs/packages/vectorlite/test/node_sqlite.test.js").read_text()
     assert "require('node:sqlite')" in smoke

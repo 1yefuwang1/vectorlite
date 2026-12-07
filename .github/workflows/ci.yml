@@ -447,11 +447,7 @@ jobs:
             "$TEST_PYTHON" scripts/run_wheel_tests.py -n auto
           done
 
-      - uses: actions/setup-node@v7
-        with:
-          node-version: '26'
-
-      - name: Test HNSW and DiskANN Node smoke against the built Rust wheel
+      - name: Stage the built Rust extension and notices for Node smoke tests
         working-directory: bindings/nodejs/packages/vectorlite
         run: |
           "$TEST_PYTHON" - <<'PY'
@@ -469,8 +465,29 @@ jobs:
           shutil.copy2(source.parent / "licenses/LICENSE.txt", destination.parent.parent / "LICENSE")
           print(f"Testing Node package binary and bundled notices: {destination}")
           PY
+
+      # Exercise both supported LTS lines without rebuilding the native wheel
+      # twice. Node 26 remains the default for the npm publish job.
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+
+      - name: Test HNSW and DiskANN Node smoke on Node 24
+        working-directory: bindings/nodejs/packages/vectorlite
+        run: |
+          node --version
           npm install --include=dev --omit=optional
           npm link "../$NODE_PLATFORM_PACKAGE"
+          npm test
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '26'
+
+      - name: Test HNSW and DiskANN Node smoke on Node 26
+        working-directory: bindings/nodejs/packages/vectorlite
+        run: |
+          node --version
           npm test
 
 
