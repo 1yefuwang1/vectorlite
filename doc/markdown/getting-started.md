@@ -76,6 +76,68 @@ More examples can be found in the [examples](https://github.com/1yefuwang1/vecto
 
 **Breaking change for existing users:** the third file-path argument to `CREATE VIRTUAL TABLE` has been removed, along with automatic loading and saving. Remove that argument and explicitly `load` an existing index after creating the table. **Save changes before closing the connection**; otherwise, the in-memory changes are lost. See the [persistence migration guide](<api.md#breaking-change-explicit-index-persistence>) for before/after SQL and existing-database considerations.
 
+## DiskANN quickstart
+
+`diskann(...)` is the experimental SQLite-backed alternative to HNSW. Canonical
+vectors are stored transactionally in SQLite; the graph is built explicitly and
+published generation by generation. Until publication, new rows are readable by
+rowid but do not appear in `knn_search`. Use a file-backed database for disk
+storage and SQLite >= 3.38.
+
+```python
+import json
+import sqlite3
+import numpy as np
+import vectorlite_py
+
+conn = sqlite3.connect('vectors.db', isolation_level=None)
+conn.enable_load_extension(True)
+conn.load_extension(vectorlite_py.vectorlite_path())
+cur = conn.cursor()
+cur.execute(
+    'create virtual table embeddings using vectorlite('
+    'embedding float32[8] cosine, diskann(degree=16, build_list_size=32))')
+data = np.float32(np.random.default_rng(1).random((64, 8)))
+cur.executemany(
+    'insert into embeddings(rowid, embedding) values (?, ?)',
+    [(i, data[i].tobytes()) for i in range(64)])
+
+# Ingest is canonical; publish a graph generation before querying.
+control = lambda operation, options={}: cur.execute(
+    'insert into embeddings(operation,path) values (?,?)',
+    (operation, json.dumps(options))).fetchall()
+status = lambda: json.loads(cur.execute(
+    "select vectorlite_index_status('main','embeddings')").fetchone()[0])
+
+control('index_prepare')
+job = status()['current_job']
+while job['phase'] == 0:
+    control('index_snapshot_step', {
+        'job_id': job['job_id'], 'fence': job['fence'], 'max_records': 256})
+    job = status()['current_job']
+ids = {'job_id': job['job_id'], 'fence': job['fence']}
+control('index_claim_build', ids)
+candidate = json.loads(cur.execute(
+    "select vectorlite_index_build('main','embeddings',?)",
+    (json.dumps({**ids, 'memory_budget_bytes': 134217728}),)).fetchone()[0])
+step = {**ids, 'candidate_token': candidate['candidate_token'], 'max_records': 256}
+for phase, operation in ((2, 'index_import_step'), (3, 'index_validate_step')):
+    while status()['current_job']['phase'] == phase:
+        control(operation, step)
+control('index_publish', {**ids,
+                          'candidate_token': candidate['candidate_token']})
+
+print(cur.execute(
+    'select rowid, distance from embeddings '
+    'where knn_search(embedding, knn_param(?, 5, ?))',
+    (data[0].tobytes(), json.dumps({'search_list_size': 100}))).fetchall())
+```
+
+See [examples/diskann.py](https://github.com/1yefuwang1/vectorlite/blob/main/examples/diskann.py)
+and [examples/diskann_maintenance.py](https://github.com/1yefuwang1/vectorlite/blob/main/examples/diskann_maintenance.py).
+The full [DiskANN operational guide](<../diskann.md>) covers maintenance,
+per-generation tuning, budgets, atomicity and limitations.
+
 ## Building from source
 
 Source builds require latest stable Rust, C/C++17 compilers, CMake >= 3.22, Ninja, Git and vcpkg. The Cargo workspace uses root [Cargo.toml](<../../Cargo.toml>) and [Cargo.lock](<../../Cargo.lock>); Rust sources and retained native ops live under `vectorlite/`. See the [contributor guide](<../../vectorlite/README.md>) for the layout and direct Cargo checks. Run the following commands from the repository root:
