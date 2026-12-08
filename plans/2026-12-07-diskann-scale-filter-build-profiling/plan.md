@@ -2,7 +2,7 @@
 
 - **Canonical path:** `plans/2026-12-07-diskann-scale-filter-build-profiling/plan.md`
 - **Date:** 2026-12-07 (Asia/Shanghai)
-- **Status:** Planned — ready to execute (no datasets downloaded and no source code modified yet)
+- **Status:** Completed — Areas 1–3 measured on Linux (Release timings/RSS/CPU profiles, Debug counters); see [results.md](results.md). No extension source or build manifest was modified.
 - **Baseline commit:** `8c9ff7f0d5170179beaf0fc08dd14f18b50d4f1d` (`main`, Format 7 + Phase 4)
 
 ---
