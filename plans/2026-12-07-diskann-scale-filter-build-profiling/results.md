@@ -532,7 +532,7 @@ SIFT-100k, 1% uniform filter, L=100 — 1.8 s, 5.5 MiB trace
 - Filtered 50% is 5.3–26.2× slower than unfiltered at L=100 (SIFT-100k 11.34 vs 0.99 ms; ArXiv 13.77 vs 2.60 ms; SIFT-500k 47.99 vs 1.83 ms).
 - Debug counters show ~1.8k–2.3k `NodeIdentity` SQL executions per query under a 50% filter at L=100, versus 2 per unfiltered query; owner visits are unchanged (graph shape does not change), so the extra work is pure identity translation.
 - Recall collapses at low selectivity: 0.7265/0.6215/0.7080 at 1% (SIFT-100k/ArXiv/SIFT-500k), 0.742/0.621/0.652 for 1% clustered. Returned rows are in the filter, but they are not the true filtered top-10.
-- The exact-route cutoff (`ids.len() <= L`) is 5–25× too conservative: exact wins at 500 ids on SIFT-100k but is only selected at 100; at 0.1% (100 ids) L=100 exact is 0.31 ms vs 2.52 ms graph at L=50. A calibrated threshold is required.
+- The exact-route cutoff (`ids.len() <= L`) is 5–25× too conservative: exact wins at 500 ids on SIFT-100k but is only selected at 100; at 0.1% (100 ids) L=50 graph is 2.74 ms vs 0.33 ms exact. A calibrated threshold is required.
 
 ### H3 — `load_retired` tax and `MAX_READER_BYTES` cliff: **confirmed**
 
