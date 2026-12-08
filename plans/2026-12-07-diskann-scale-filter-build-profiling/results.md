@@ -21,7 +21,7 @@ All three areas were measured on real SIFT-100k, SIFT-500k and ArXiv-100k slices
 3. **P1 — parallel owned-RAM build** (H4): the serial native insert/prune phase is 96–99% of build time.
 4. **P1 — tiered/LRU NavCache** (H1): cap-driven streaming remains visible and larger SQLite pager/mmap settings helped 1.1–1.5× at 500k/ArXiv.
 
-- **Full-corpus BF baseline:** single-query NumPy float32 brute force (exact top-10) took 1.92 / 21.48 / 21.88 ms p50 on SIFT-100k / SIFT-500k / ArXiv-100k. Against the warm 64 MiB DiskANN cells, DiskANN was 2.1–13.4× faster at L=100 (1.5–8.1× at L=200, 3.1–18.6× at L=50) with 0.987–0.998 recall; a batched all-200 BF reduces the margin to 5.9×/1.4× on 500k/ArXiv. See §5.7.
+- **Full-corpus BF baselines:** single-query NumPy float32 BF took 1.92 / 21.48 / 21.88 ms p50 and vectorlite's own SQL SIMD BF (`vector_distance`) took 27.74 / 127.66 / 144.58 ms p50 on SIFT-100k / SIFT-500k / ArXiv-100k. Against the warm 64 MiB DiskANN cells at L=100, DiskANN was 2.1–13.4× faster than NumPy BF and 30.8–79.9× faster than vectorlite BF, with 0.987–0.998 recall. See §5.7.
 
 ## 2. Host, artifacts and measurement protocol
 
@@ -410,27 +410,44 @@ Key inclusive/self observations: SIFT-500k/64 MiB shows `LazyMissReader::read_bl
 
 ### 5.7 DiskANN vs brute-force search speedup
 
-Full-corpus brute force (BF) is a real timed baseline, not the GT helper: NumPy float32 GEMV/GEMM over the in-RAM `.npy` corpus, single-threaded OpenBLAS, one query at a time, top-10 by `argpartition` + sort. Each dataset used 50 warm-up queries followed by the same 200 evaluation queries and `k=10` as Area 2. BF Recall@10 against the exact ground truth is **1.0000** for every dataset, confirming the baseline returns the exact top-10.
+Two full-corpus brute-force baselines were timed with the same 200 evaluation queries and `k=10` as Area 2, after 50 warm-up queries, one query at a time:
 
-| Dataset | DiskANN L | BF p50 ms | BF p95 ms | DiskANN p50 ms | DiskANN p95 ms | DiskANN Recall@10 | Speedup BF/DiskANN |
-|---|---|---|---|---|---|---|---|
-| sift100k | 10 | 1.917 | 2.024 | 0.432 | 0.586 | 0.8905 | 4.44× |
-| sift100k | 50 | 1.917 | 2.024 | 0.610 | 0.766 | 0.9900 | 3.14× |
-| sift100k | 100 | 1.917 | 2.024 | 0.900 | 1.171 | 0.9975 | 2.13× |
-| sift100k | 200 | 1.917 | 2.024 | 1.309 | 1.705 | 1.0000 | 1.46× |
-| sift500k | 10 | 21.483 | 23.377 | 0.803 | 1.616 | 0.8250 | 26.74× |
-| sift500k | 50 | 21.483 | 23.377 | 1.154 | 1.563 | 0.9790 | 18.61× |
-| sift500k | 100 | 21.483 | 23.377 | 1.598 | 2.178 | 0.9935 | 13.44× |
-| sift500k | 200 | 21.483 | 23.377 | 2.642 | 3.742 | 0.9970 | 8.13× |
-| arxiv100k | 10 | 21.879 | 22.903 | 0.859 | 1.320 | 0.8105 | 25.48× |
-| arxiv100k | 50 | 21.879 | 22.903 | 1.360 | 1.697 | 0.9640 | 16.09× |
-| arxiv100k | 100 | 21.879 | 22.903 | 2.061 | 2.607 | 0.9870 | 10.62× |
-| arxiv100k | 200 | 21.879 | 22.903 | 3.593 | 4.515 | 0.9925 | 6.09× |
+- **NumPy BF:** float32 GEMV over the in-RAM `.npy` corpus, precomputed norms, top-10 via `argpartition` + `lexsort`, single-threaded OpenBLAS.
+- **vectorlite BF:** the extension's own `vector_distance` scalar over an ordinary SQLite table, i.e. the documented SQLite SIMD brute-force path. The Release extension was `build/release/vectorlite/vectorlite.so` (SHA-256 `018a1f5d4ccba2e7a89ab4d1cfad00e2f96529b1f2c1ae6c98671cb8c331c3df`). Schema: `CREATE TABLE bf(rowid INTEGER PRIMARY KEY, embedding BLOB NOT NULL)`; each row stores the little-endian C-order float32 vector BLOB. Exact SQL: `SELECT rowid FROM bf ORDER BY vector_distance(?, embedding, 'l2') ASC LIMIT 10` (metric `cosine` on ArXiv). Pragmas: WAL, `synchronous=FULL`, `cache_size=-2000` (2 MiB), `mmap_size=0`, `temp_store=MEMORY`; no index, so the plan is `SCAN bf` + `USE TEMP B-TREE FOR ORDER BY`. The fixture was loaded once with `synchronous=OFF`; timings use the pragmas above.
 
-DiskANN numbers are the warm `cache_bytes=64 MiB` cells from §5.1 (50-query warm-up, then 200 measured) on the existing DBs; the DB/file state is recorded above. L=50 is the default-ish cell (the declaration default is `search_list_size=64`); L=100 and L=200 are the high-recall cells. L=10 is included for completeness but is below the declaration default, has lower recall, and showed higher run-to-run variance. A contemporaneous re-time on the same existing DBs (separate process, 50-query warm-up, 200 measured) was within roughly 10–30% of §5.1 (e.g. SIFT-500k L=100 1.70 ms vs 1.60 ms; ArXiv L=100 2.60 ms vs 2.06 ms), confirming the ratios are not a build-time artifact.
+**Exact-BF sanity check (all 200 queries, 50-query warm-up)**
 
-**Batched BF (throughput reference, not interactive latency):** one GEMM over all 200 queries followed by top-10 selection.
-| Dataset | BF batched ms/query | DiskANN L | DiskANN p50 ms | DiskANN Recall@10 | Speedup batched BF/DiskANN |
+| Dataset | NumPy BF p50 ms | NumPy BF p95 ms | vectorlite BF p50 ms | vectorlite BF p95 ms | vectorlite BF Recall@10 | NumPy BF Recall@10 |
+|---|---|---|---|---|---|---|
+| sift100k | 1.917 | 2.024 | 27.741 | 30.743 | 1.0000 | 1.0000 |
+| sift500k | 21.483 | 23.377 | 127.658 | 150.593 | 0.9980 | 1.0000 |
+| arxiv100k | 21.879 | 22.903 | 144.577 | 150.843 | 1.0000 | 1.0000 |
+
+NumPy BF returns the exact top-10 (Recall@10 = 1.0000) on all three datasets. vectorlite BF is 1.0000 on SIFT-100k and ArXiv-100k, and 0.9980 on SIFT-500k because four queries have an exact tie at the 10th distance (query 9: 271832 vs 193016 both at 55063; query 93: 274770 vs 195954 both at 44631; query 113: 277079 vs 198263 both at 70466; query 117: 266446 vs 202168 both at 64462). vectorlite returns one of the tied rowids, so its distances are exact but its tie order is unspecified. This is not an approximation or a missed distance.
+
+Repeat runs of vectorlite BF varied by up to ~15% on SIFT-100k (23.95–27.74 ms p50) and by <5% on SIFT-500k/ArXiv; the table reports one clean serial 200-query run per dataset.
+
+**Three-way comparison at `cache_bytes = 64 MiB`** (DiskANN is the warm §5.1 cell; NumPy and vectorlite BF p50/p95 are dataset-wide and independent of L).
+
+| Dataset | DiskANN L | NumPy BF p50 ms | vectorlite BF p50 ms | DiskANN p50 ms | DiskANN p95 ms | DiskANN Recall@10 | DiskANN vs NumPy BF | DiskANN vs vectorlite BF |
+|---|---|---|---|---|---|---|---|---|
+| sift100k | 50 | 1.917 | 27.741 | 0.610 | 0.766 | 0.9900 | 3.14× | 45.49× |
+| sift100k | 100 | 1.917 | 27.741 | 0.900 | 1.171 | 0.9975 | 2.13× | 30.81× |
+| sift100k | 200 | 1.917 | 27.741 | 1.309 | 1.705 | 1.0000 | 1.46× | 21.20× |
+| sift500k | 50 | 21.483 | 127.658 | 1.154 | 1.563 | 0.9790 | 18.61× | 110.58× |
+| sift500k | 100 | 21.483 | 127.658 | 1.598 | 2.178 | 0.9935 | 13.44× | 79.88× |
+| sift500k | 200 | 21.483 | 127.658 | 2.642 | 3.742 | 0.9970 | 8.13× | 48.33× |
+| arxiv100k | 50 | 21.879 | 144.577 | 1.360 | 1.697 | 0.9640 | 16.09× | 106.32× |
+| arxiv100k | 100 | 21.879 | 144.577 | 2.061 | 2.607 | 0.9870 | 10.62× | 70.16× |
+| arxiv100k | 200 | 21.879 | 144.577 | 3.593 | 4.515 | 0.9925 | 6.09× | 40.24× |
+
+L=50 is the default-ish cell (declaration default `search_list_size=64`); L=100/200 are high-recall. At L=100 DiskANN is 2.1–13.4× faster than NumPy BF and **30.8–79.9× faster than vectorlite BF**, with 0.987–0.998 recall. At L=200 the margins are 1.5–8.1× (NumPy) and 21.2–48.3× (vectorlite BF). vectorlite BF is 5.9–14.5× slower than NumPy BF here because the SQLite scan decodes a BLOB and calls a scalar function per row; it is the honest SQL-level baseline, while NumPy keeps the corpus in RAM and uses a GEMV.
+
+A contemporaneous DiskANN re-time on the same existing DBs (separate process, 50-query warm-up, 200 measured) was within roughly 10–30% of §5.1 (e.g. SIFT-500k L=100 1.70 ms vs 1.60 ms; ArXiv L=100 2.60 ms vs 2.06 ms); the ratios above use the §5.1 cells as requested.
+
+**Batched NumPy BF (throughput reference, not interactive latency):** one GEMM over all 200 queries followed by top-10 selection. It is 2–7× faster per query on SIFT-500k/ArXiv because each corpus page is reused.
+
+| Dataset | NumPy BF batched ms/query | DiskANN L | DiskANN p50 ms | DiskANN Recall@10 | Speedup batched NumPy/DiskANN |
 |---|---|---|---|---|---|
 | sift100k | 1.858 | 50 | 0.610 | 0.9900 | 3.05× |
 | sift100k | 1.858 | 100 | 0.900 | 0.9975 | 2.06× |
@@ -441,8 +458,6 @@ DiskANN numbers are the warm `cache_bytes=64 MiB` cells from §5.1 (50-query war
 | arxiv100k | 2.944 | 50 | 1.360 | 0.9640 | 2.16× |
 | arxiv100k | 2.944 | 100 | 2.061 | 0.9870 | 1.43× |
 | arxiv100k | 2.944 | 200 | 3.593 | 0.9925 | 0.82× |
-
-Single-query BF is memory-bandwidth-bound on the 500k/768D matrices; batching all 200 queries reuses each corpus page and is 2–7× faster per query on SIFT-500k/ArXiv. Even against that stronger batched baseline, DiskANN remains faster at SIFT-500k L=100 (5.9×) and roughly comparable on ArXiv (1.4×), while at SIFT-100k the batched BF is about 2.1× slower than DiskANN L=100. Against the primary single-query baseline, DiskANN is 2.1–13.4× faster at L=100 and 1.5–8.1× at L=200 across the three datasets, with 0.987–1.000 recall.
 
 ## 6. Area 3 — filtered KNN and post-churn tombstones
 
