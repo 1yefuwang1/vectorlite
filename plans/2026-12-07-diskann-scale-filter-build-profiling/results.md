@@ -309,7 +309,7 @@ Each row is a fresh connection with no warmup, so query #1 includes SQLite pager
 | arxiv100k | 128 | 48-50 | 48 | 0 | 97001 | 8163 | 270 | 4752 | 40781044 | 8163 | 4752 | 1440 | 224246 |
 | arxiv100k | 128 | 198-200 | 150 | 0 | 323716 | 49 | 3171 | 12567 | 43881624 | 49 | 12567 | 4500 | 683092 |
 
-The gauge shows admit-until-full saturation: at SIFT-500k/64 MiB the cache reaches only 16.9 MiB before query #50 and stays there, while slab misses remain high; at 256 MiB it reaches 180 MiB and slab misses collapse. The same pattern appears at ArXiv-100k (6.6 MiB at 16 MiB; 43.9 MiB at 128 MiB, which fits entirely) and SIFT-100k (6.6 MiB at 16 MiB; 16.9 MiB at 64 MiB).
+The gauge shows admit-until-full saturation: at SIFT-500k/64 MiB the cache saturates at 56.95 MB (54.3 MiB) before query #50 and stays flat while slab misses remain high (34,205 over queries #51–200); at 256 MiB it grows to 70.14 MB (66.9 MiB) over 200 queries and slab misses collapse to 1,174. The same pattern appears at ArXiv-100k (6.58 MB at 16 MiB; 43.88 MB at 64/128 MiB, where slab misses drop to 49) and SIFT-100k (6.62 MB at 16 MiB; 16.94 MB at 64 MiB, where slab misses drop to 19).
 
 ### 5.4 Pager PRAGMA sensitivity (L=100, overflowing cache)
 | Dataset | cache MiB | PRAGMA | p50 | p95 | p99 |
@@ -319,7 +319,7 @@ The gauge shows admit-until-full saturation: at SIFT-500k/64 MiB the cache reach
 | arxiv100k | 16 | cache_size=-65536 | 3.780 | 5.341 | 5.846 |
 | arxiv100k | 16 | mmap_size=536870912 | 2.854 | 3.527 | 5.409 |
 
-A 64 MiB SQLite pager (`cache_size=-65536`) or `mmap_size=512 MiB` roughly halved SIFT-500k L=100 latency under `cache_bytes=64 MiB`; ArXiv-100k at 16 MiB improved more modestly.
+Relative to the §5.1 default-pager cells (SIFT-500k/64 MiB 1.598 ms; ArXiv-100k/16 MiB 4.263 ms), a 64 MiB SQLite pager (`cache_size=-65536`) or `mmap_size=512 MiB` gave a modest 1.09–1.14× gain on SIFT-500k/64 MiB (1.469 / 1.401 ms) and a larger 1.13–1.49× gain on ArXiv-100k/16 MiB (3.780 / 2.854 ms).
 
 ### 5.5 Quantizer Pareto (L=100)
 | Dataset | quantization | effective | code rows | p50 | p95 | Recall@10 |
@@ -521,7 +521,7 @@ A contemporaneous DiskANN re-time on the same existing DBs (separate process, 50
 
 Debug counters are deltas over 5 queries; latency/recall are 200-query Release runs. `node_identity` is the number of SQL `NodeIdentity` executions in those 5 queries (unfiltered = 2/query: one for the root, one for the returned candidates). Exact-reference cells marked `ERR` are the measured limitation, not a substitute number: unfiltered `k=N` hits `max_visits` at 100k and `cache_bytes` at 500k/ArXiv.
 
-**Crossover evidence (SIFT-100k, L=100):** exact filtered scan is already faster than graph search at 500 ids (3.25 ms exact vs 5.57 ms graph), while at 1,000 ids graph wins (4.51 ms graph vs 6.43 ms exact). The implementation only switches to exact when `ids.len() <= L` (100), so it pays graph + `NodeIdentity` for 100–1,000 ids where exact would win. On SIFT-500k the crossover is around 2,500 ids (u0.5: 9.53 ms graph vs 19.46 ms exact; u1: 6.64 ms graph vs 50.93 ms exact).
+**Crossover evidence (SIFT-100k, L=100):** exact filtered scan is already faster than graph search at 500 ids (3.25 ms exact vs 5.57 ms graph), while at 1,000 ids graph wins (4.51 ms graph vs 6.43 ms exact). The implementation only switches to exact when `ids.len() <= L` (100), so it pays graph + `NodeIdentity` for 100–500+ ids where exact would win. On SIFT-500k (L=100), exact still beats graph at 500 ids (`u0.1`: 3.96 ms exact vs 9.58 ms graph), while graph wins by 2,500 ids (`u0.5`: 9.53 ms graph vs 21.15 ms exact; `u1`: 6.64 ms graph vs 44.65 ms exact).
 
 ### 6.2 Post-churn retired set
 | Dataset | churn % | deleted | retired_count | delete s | p50 | p95 | Recall@10 | shortfall | errors | retired adm | retired fallback | fallback 3table | setup | retired gauge |
