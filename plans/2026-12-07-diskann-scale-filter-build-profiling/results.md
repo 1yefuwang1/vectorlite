@@ -254,18 +254,19 @@ The top self symbol is the AVX-512 distance kernel (39.7%), followed by the full
 | arxiv100k | 128 | 200 | 3.953 | 6.395 | 7.119 | 0.9925 | 0 |
 
 ### 5.2 Cold → warm → saturated trajectory
-| Dataset | cache MiB | query #1 ms | #2–50 p50 | #51–200 p50 | #51–200 p95 |
-|---|---|---|---|---|---|
-| sift100k | 16 | 0.835 | 1.645 | 1.657 | 2.299 |
-| sift100k | 64 | 0.682 | 0.660 | 0.966 | 1.210 |
-| sift500k | 16 | 1.080 | 3.205 | 3.030 | 4.041 |
-| sift500k | 64 | 1.055 | 1.028 | 1.705 | 2.192 |
-| sift500k | 256 | 1.064 | 0.995 | 1.426 | 1.683 |
-| arxiv100k | 16 | 1.976 | 4.204 | 4.276 | 5.311 |
-| arxiv100k | 32 | 2.086 | 3.353 | 3.285 | 4.340 |
-| arxiv100k | 64 | 1.878 | 1.844 | 2.141 | 2.650 |
-| arxiv100k | 128 | 3.636 | 2.200 | 2.294 | 2.877 |
+| Dataset | cache MiB | query #1 ms | #2–50 p50 | #51–200 p50 | #51–200 p95 | Recall@10 |
+|---|---|---|---|---|---|---|
+| arxiv100k | 128 | 15.238 | 3.653 | 2.596 | 3.089 | 0.9870 |
+| arxiv100k | 16 | 13.548 | 4.894 | 4.483 | 5.435 | 0.9870 |
+| arxiv100k | 32 | 14.486 | 4.204 | 3.619 | 4.412 | 0.9870 |
+| arxiv100k | 64 | 14.326 | 3.227 | 2.629 | 3.074 | 0.9870 |
+| sift100k | 16 | 9.949 | 2.029 | 1.698 | 2.414 | 0.9975 |
+| sift100k | 64 | 7.461 | 1.400 | 1.087 | 1.466 | 0.9975 |
+| sift500k | 16 | 11.268 | 4.348 | 3.436 | 4.575 | 0.9935 |
+| sift500k | 256 | 12.172 | 3.184 | 1.818 | 2.389 | 0.9935 |
+| sift500k | 64 | 11.940 | 3.216 | 1.997 | 2.524 | 0.9935 |
 
+Each row is a fresh connection with no warmup, so query #1 includes SQLite pager/statement warm-up; the 5.1 table uses a 50-query warmup before its 200 measured queries.
 ### 5.3 Debug nav-cache checkpoints (L=100)
 | Dataset | cache | window | hits | misses | slab hit | slab miss | adj hit | adj miss | cache bytes | blob reads | expand | rerank | visits |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|
@@ -532,7 +533,7 @@ SIFT-100k, 1% uniform filter, L=100 — 1.8 s, 5.5 MiB trace
 - Filtered 50% is 5.3–26.2× slower than unfiltered at L=100 (SIFT-100k 11.34 vs 0.99 ms; ArXiv 13.77 vs 2.60 ms; SIFT-500k 47.99 vs 1.83 ms).
 - Debug counters show ~1.8k–2.3k `NodeIdentity` SQL executions per query under a 50% filter at L=100, versus 2 per unfiltered query; owner visits are unchanged (graph shape does not change), so the extra work is pure identity translation.
 - Recall collapses at low selectivity: 0.7265/0.6215/0.7080 at 1% (SIFT-100k/ArXiv/SIFT-500k), 0.742/0.621/0.652 for 1% clustered. Returned rows are in the filter, but they are not the true filtered top-10.
-- The exact-route cutoff (`ids.len() <= L`) is 5–25× too conservative: exact wins at 500 ids on SIFT-100k but is only selected at 100; at 0.1% (100 ids) L=50 graph is 2.74 ms vs 0.33 ms exact. A calibrated threshold is required.
+- The exact-route cutoff (`ids.len() <= L`) is 5–25× too conservative: exact wins at 500 ids on SIFT-100k but is only selected at 100; at 0.1% (100 ids) L=100 graph is 2.74 ms vs 0.33 ms exact at L=50. A calibrated threshold is required.
 
 ### H3 — `load_retired` tax and `MAX_READER_BYTES` cliff: **confirmed**
 
