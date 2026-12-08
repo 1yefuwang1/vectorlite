@@ -21,6 +21,8 @@ All three areas were measured on real SIFT-100k, SIFT-500k and ArXiv-100k slices
 3. **P1 — parallel owned-RAM build** (H4): the serial native insert/prune phase is 96–99% of build time.
 4. **P1 — tiered/LRU NavCache** (H1): cap-driven streaming remains visible and larger SQLite pager/mmap settings helped 1.1–1.5× at 500k/ArXiv.
 
+- **Full-corpus BF baseline:** single-query NumPy float32 brute force (exact top-10) took 1.92 / 21.48 / 21.88 ms p50 on SIFT-100k / SIFT-500k / ArXiv-100k. Against the warm 64 MiB DiskANN cells, DiskANN was 2.1–13.4× faster at L=100 (1.5–8.1× at L=200, 3.1–18.6× at L=50) with 0.987–0.998 recall; a batched all-200 BF reduces the margin to 5.9×/1.4× on 500k/ArXiv. See §5.7.
+
 ## 2. Host, artifacts and measurement protocol
 
 | Item | Value |
@@ -405,6 +407,42 @@ A 64 MiB SQLite pager (`cache_size=-65536`) or `mmap_size=512 MiB` roughly halve
 | identity lookup | 0.00 |
 
 Key inclusive/self observations: SIFT-500k/64 MiB shows `LazyMissReader::read_blob` 6.4% inclusive, `sqlite3_blob_reopen` 5.5%, `sqlite3VdbeExec` 23.3%, and `ScalarScorer::score_code` 27.0% self; its 256 MiB twin has 0% blob streaming and 14.0% Vdbe. ArXiv/16 MiB shows `LazyMissReader::read_blob` 30.5% inclusive, `sqlite3_blob_reopen` 23.6%, Vdbe 30.5%, and 29.9% score_code self; the 128 MiB twin is 50.9% quantized-distance self with 0% blob streaming. The 1%-filter profile is dominated by `PublishedGraph::identity` (50.5% inclusive), `node_identity_of` (11.8%) and `sqlite3VdbeExec` (47.6%).
+
+### 5.7 DiskANN vs brute-force search speedup
+
+Full-corpus brute force (BF) is a real timed baseline, not the GT helper: NumPy float32 GEMV/GEMM over the in-RAM `.npy` corpus, single-threaded OpenBLAS, one query at a time, top-10 by `argpartition` + sort. Each dataset used 50 warm-up queries followed by the same 200 evaluation queries and `k=10` as Area 2. BF Recall@10 against the exact ground truth is **1.0000** for every dataset, confirming the baseline returns the exact top-10.
+
+| Dataset | DiskANN L | BF p50 ms | BF p95 ms | DiskANN p50 ms | DiskANN p95 ms | DiskANN Recall@10 | Speedup BF/DiskANN |
+|---|---|---|---|---|---|---|---|
+| sift100k | 10 | 1.917 | 2.024 | 0.432 | 0.586 | 0.8905 | 4.44× |
+| sift100k | 50 | 1.917 | 2.024 | 0.610 | 0.766 | 0.9900 | 3.14× |
+| sift100k | 100 | 1.917 | 2.024 | 0.900 | 1.171 | 0.9975 | 2.13× |
+| sift100k | 200 | 1.917 | 2.024 | 1.309 | 1.705 | 1.0000 | 1.46× |
+| sift500k | 10 | 21.483 | 23.377 | 0.803 | 1.616 | 0.8250 | 26.74× |
+| sift500k | 50 | 21.483 | 23.377 | 1.154 | 1.563 | 0.9790 | 18.61× |
+| sift500k | 100 | 21.483 | 23.377 | 1.598 | 2.178 | 0.9935 | 13.44× |
+| sift500k | 200 | 21.483 | 23.377 | 2.642 | 3.742 | 0.9970 | 8.13× |
+| arxiv100k | 10 | 21.879 | 22.903 | 0.859 | 1.320 | 0.8105 | 25.48× |
+| arxiv100k | 50 | 21.879 | 22.903 | 1.360 | 1.697 | 0.9640 | 16.09× |
+| arxiv100k | 100 | 21.879 | 22.903 | 2.061 | 2.607 | 0.9870 | 10.62× |
+| arxiv100k | 200 | 21.879 | 22.903 | 3.593 | 4.515 | 0.9925 | 6.09× |
+
+DiskANN numbers are the warm `cache_bytes=64 MiB` cells from §5.1 (50-query warm-up, then 200 measured) on the existing DBs; the DB/file state is recorded above. L=50 is the default-ish cell (the declaration default is `search_list_size=64`); L=100 and L=200 are the high-recall cells. L=10 is included for completeness but is below the declaration default, has lower recall, and showed higher run-to-run variance. A contemporaneous re-time on the same existing DBs (separate process, 50-query warm-up, 200 measured) was within roughly 10–30% of §5.1 (e.g. SIFT-500k L=100 1.70 ms vs 1.60 ms; ArXiv L=100 2.60 ms vs 2.06 ms), confirming the ratios are not a build-time artifact.
+
+**Batched BF (throughput reference, not interactive latency):** one GEMM over all 200 queries followed by top-10 selection.
+| Dataset | BF batched ms/query | DiskANN L | DiskANN p50 ms | DiskANN Recall@10 | Speedup batched BF/DiskANN |
+|---|---|---|---|---|---|
+| sift100k | 1.858 | 50 | 0.610 | 0.9900 | 3.05× |
+| sift100k | 1.858 | 100 | 0.900 | 0.9975 | 2.06× |
+| sift100k | 1.858 | 200 | 1.309 | 1.0000 | 1.42× |
+| sift500k | 9.468 | 50 | 1.154 | 0.9790 | 8.20× |
+| sift500k | 9.468 | 100 | 1.598 | 0.9935 | 5.92× |
+| sift500k | 9.468 | 200 | 2.642 | 0.9970 | 3.58× |
+| arxiv100k | 2.944 | 50 | 1.360 | 0.9640 | 2.16× |
+| arxiv100k | 2.944 | 100 | 2.061 | 0.9870 | 1.43× |
+| arxiv100k | 2.944 | 200 | 3.593 | 0.9925 | 0.82× |
+
+Single-query BF is memory-bandwidth-bound on the 500k/768D matrices; batching all 200 queries reuses each corpus page and is 2–7× faster per query on SIFT-500k/ArXiv. Even against that stronger batched baseline, DiskANN remains faster at SIFT-500k L=100 (5.9×) and roughly comparable on ArXiv (1.4×), while at SIFT-100k the batched BF is about 2.1× slower than DiskANN L=100. Against the primary single-query baseline, DiskANN is 2.1–13.4× faster at L=100 and 1.5–8.1× at L=200 across the three datasets, with 0.987–1.000 recall.
 
 ## 6. Area 3 — filtered KNN and post-churn tombstones
 
