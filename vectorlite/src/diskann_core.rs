@@ -4,7 +4,6 @@
 use std::cell::Cell;
 #[cfg(test)]
 use std::collections::HashMap;
-use std::collections::HashSet;
 use std::future::{ready, Future};
 use std::marker::PhantomData;
 use std::ptr::NonNull;
@@ -29,7 +28,7 @@ use diskann_utils::Reborrow;
 #[cfg(test)]
 use diskann_vector::DistanceFunction;
 
-use crate::core::SearchResult;
+use crate::core::{RowidSet, SearchResult};
 use crate::index_error::IndexError;
 use crate::ops;
 use crate::vector_space::DistanceType;
@@ -846,14 +845,14 @@ struct Accessor<'a> {
     context: OperationContext,
     query: OwnedVector,
     starts: Vec<u64>,
-    filter: Option<&'a HashSet<u64>>,
+    filter: Option<&'a RowidSet>,
     cache: DistanceCache,
 }
 impl<'a> Accessor<'a> {
     fn new(
         context: &OperationContext,
         query: &[f32],
-        filter: Option<&'a HashSet<u64>>,
+        filter: Option<&'a RowidSet>,
     ) -> ANNResult<Self> {
         let starts = with_store(context, |store| store.start_points()).map_err(ann)?;
         if starts.len() > 1 {
@@ -1551,7 +1550,7 @@ impl glue::PruneAccessor for PruneAccessor {
 struct Strategy;
 #[derive(Clone, Copy)]
 struct QueryStrategy<'a> {
-    filter: Option<&'a HashSet<u64>>,
+    filter: Option<&'a RowidSet>,
 }
 #[cfg(test)]
 impl<'a> glue::SearchStrategy<'a, Provider, &'a [f32]> for Strategy {
@@ -1705,7 +1704,7 @@ fn traverse<T>(
     query: &[f32],
     k: usize,
     search_l: Option<usize>,
-    filter: Option<&HashSet<u64>>,
+    filter: Option<&RowidSet>,
     output: impl FnOnce(&OperationContext, Vec<Neighbor<u64>>) -> StoreResult<T>,
 ) -> StoreResult<T> {
     let l = search_l.unwrap_or(config.search_l).max(k);
@@ -1746,7 +1745,7 @@ pub(crate) fn search(
     query: &[f32],
     k: usize,
     search_l: Option<usize>,
-    filter: Option<&HashSet<u64>>,
+    filter: Option<&RowidSet>,
 ) -> StoreResult<Vec<SearchResult>> {
     config.validate_vector(query)?;
     if k == 0 {
@@ -1787,7 +1786,7 @@ pub(crate) fn search_candidates(
     query: &[f32],
     k: usize,
     search_l: Option<usize>,
-    filter: Option<&HashSet<u64>>,
+    filter: Option<&RowidSet>,
 ) -> StoreResult<Vec<Neighbor<u64>>> {
     config.validate_vector(query)?;
     if k == 0 {

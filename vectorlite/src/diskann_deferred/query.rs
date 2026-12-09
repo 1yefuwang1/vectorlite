@@ -9,11 +9,10 @@
 //! the separate post-reader surplus slice, then reranks its bounded top-R
 //! candidates against canonical FP32 vectors; `quantization=none`, a declined
 //! slice and the three-table fallback all keep the exact FP32 traversal.
-use std::collections::HashSet;
 use std::mem::size_of;
 use std::os::raw::c_int;
 
-use crate::core::{SearchFilter, SearchResult};
+use crate::core::{RowidSet, SearchFilter, SearchResult};
 use crate::diskann_build::BuildMetric;
 use crate::diskann_core::{
     self, GraphConfig, GraphStore, NodeState, ResourceLimits, StoredVector, VectorBatchAction,
@@ -2274,7 +2273,9 @@ impl Budget {
                 .ok_or_else(|| too_big("DiskANN query identifier overflow"))
         })?;
         let filter_bytes = match filter {
-            SearchFilter::In(ids) => checked_product(ids.capacity(), 64, "query filter")?,
+            SearchFilter::In(ids) => {
+                checked_product(ids.capacity(), size_of::<u64>(), "query filter")?
+            }
             _ => 0,
         };
         let per_result = size_of::<SearchResult>()
@@ -3369,7 +3370,7 @@ struct PublishedGraph<'a, 'f> {
     /// `filter.contains` decision stays exact; without one, liveness is decided in
     /// RAM from the retire-maintained set and the native local id is a sufficient
     /// acceptance hint.
-    filter: Option<&'f HashSet<u64>>,
+    filter: Option<&'f RowidSet>,
     /// `(public_rowid, entry_id)` of every accepted quantized rerank row, so the
     /// accepted-row projection can prove the projected entry id is the scored one.
     scored_entries: Vec<(u64, u64)>,
@@ -3418,7 +3419,7 @@ impl<'a, 'f> PublishedGraph<'a, 'f> {
     }
 
     /// O(1) filter hint from the resident RowidMap, excluding retired bridges.
-    fn rowid_map_hint(&mut self, id: u64, set: &HashSet<u64>) -> Option<u64> {
+    fn rowid_map_hint(&mut self, id: u64, set: &RowidSet) -> Option<u64> {
         self.nav_cache.as_ref().and_then(NavCache::rowid_map)?;
         self.note_rowid_map_hit();
         let local = u32::try_from(id).ok()?;
@@ -4272,12 +4273,15 @@ impl<'a, 'f> PublishedGraph<'a, 'f> {
             schema_version,
             retired_count,
         );
-        // The retirement bitmap is leased into `self.retired` during the
-        // traversal, so its bytes are reserved out of the cache ceilings now.
-        // The cache may only fill with slabs/adjacency/RowidMap up to the rest,
-        // which is what keeps the post-commit total inside `surplus`.
-        self.nav_commit_cap = surplus;
-        let cache_surplus = surplus.saturating_sub(self.retired_reserved);
+        // The retirement bitmap has already been leased into `self.retired`
+        // before this point, and `graph_core_bytes()` already subtracted it from
+        // the core allowance, so `surplus` is the cache ceiling with the bitmap
+        // excluded. The cache may fill with slabs/adjacency/RowidMap up to it,
+        // and the post-commit ceiling adds the bitmap back exactly once, so
+        // `put_retired` on a warm churned commit never triggers a spurious
+        // `shrink_to` of the entry it has just restored.
+        self.nav_commit_cap = nav_commit_ceiling(surplus, self.retired_reserved);
+        let cache_surplus = surplus;
         // The cache geometry follows the PUBLISHED generation's quantization,
         // not the table declaration: a maintenance override may have switched
         // the serving graph between quantized and exact FP32 traversal.
@@ -6291,7 +6295,7 @@ fn is_auth_error(error: &IndexError) -> bool {
 fn ensure_rowid_map(
     table: &DiskAnnTable,
     generation: &Generation,
-    filter: Option<&HashSet<u64>>,
+    filter: Option<&RowidSet>,
     cache: &mut NavCache,
     nav_cap: usize,
 ) -> Result<()> {
@@ -6532,6 +6536,49 @@ fn finish_nav_cache(lease: Option<NavCacheLease<'_>>, cache: Option<NavCache>, v
             drop(lease);
             evict_nav_cache(cache);
         }
+    }
+}
+
+/// Commit ceiling for an entry whose retirement bitmap was leased out.
+///
+/// `surplus` comes from `PublishedGraph::graph_core_bytes()`, which already
+/// subtracted the leased bitmap exactly once, so the entry may fill `surplus`
+/// completely and still receive the bitmap back without a spurious shrink.
+fn nav_commit_ceiling(surplus: usize, retired_reserved: usize) -> usize {
+    surplus.saturating_add(retired_reserved)
+}
+
+/// Cache ceiling an exact route may keep while its whole reader allowance is
+/// still unspent.
+///
+/// The exact route prepares its readers after this pre-shrink, so the cache and
+/// the entire allowance plus the reprepare headroom must fit `head` at every
+/// instant - including during `admit_readers`, before the final, tighter cap is
+/// computed from the readers that were actually admitted.
+fn exact_pre_reader_cap(head: usize, allowance: usize) -> usize {
+    head.saturating_sub(allowance)
+        .saturating_sub(REPREPARE_HEADROOM)
+}
+
+/// Final exact-route cache ceiling once readers and stale pool slots are known.
+fn exact_nav_cache_cap(head: usize, allowance: usize, live_stmt_bytes: usize) -> usize {
+    head.saturating_sub(allowance.max(live_stmt_bytes))
+        .saturating_sub(REPREPARE_HEADROOM)
+}
+
+/// Shrinks a taken entry to `cap`, dropping it when even its base does not fit.
+fn keep_nav_cache_inside(taken: &mut Option<NavCache>, cap: usize) {
+    if taken
+        .as_ref()
+        .is_some_and(|entry| entry.retained_bytes() <= cap)
+    {
+        return;
+    }
+    let shrunk = taken
+        .as_mut()
+        .is_some_and(|entry| cap > 0 && entry.shrink_to(cap));
+    if !shrunk {
+        evict_nav_cache(taken.take());
     }
 }
 
@@ -8176,7 +8223,7 @@ pub(crate) fn knn(
                 base_l,
                 count,
                 eligible,
-                filtered_ids.map_or(0, HashSet::len),
+                filtered_ids.map_or(0, RowidSet::len),
                 project_vector,
             )
         } else {
@@ -8231,9 +8278,14 @@ pub(crate) fn knn(
                 if drop_stale {
                     evict_nav_cache(taken.take());
                 }
-                let _root_payload = read_root(table, &graph.generation)?;
                 let plan = exact_reader_plan(&filter, project_vector);
                 let allowance = graph.budget.reader_allowance(None);
+                // Pre-shrink the survivor to the exact envelope BEFORE any reader
+                // statement is prepared: a large-`IN` exact query must reserve its
+                // whole reader allowance plus the reprepare headroom, so no
+                // prepared statement can overlap retained cache bytes.
+                let pre_reader_cap = exact_pre_reader_cap(graph.budget.head_bytes(), allowance);
+                keep_nav_cache_inside(&mut taken, pre_reader_cap);
                 let mut cursor = ReaderAllowance::new(allowance);
                 graph.admit_readers(&plan, &mut cursor);
                 // Trim stale live slots outside this route's statement envelope
@@ -8249,21 +8301,15 @@ pub(crate) fn knn(
                         + graph.readers.retained_total
                         + guard.held_bytes()
                 };
-                let exact_nav_cap = graph
-                    .budget
-                    .head_bytes()
-                    .saturating_sub(allowance.max(live_stmt_bytes))
-                    .saturating_sub(REPREPARE_HEADROOM);
+                let exact_nav_cap =
+                    exact_nav_cache_cap(graph.budget.head_bytes(), allowance, live_stmt_bytes);
                 graph.nav_commit_cap = exact_nav_cap;
-                if let Some(mut entry) = taken.take() {
-                    let keep = entry.retained_bytes() <= exact_nav_cap
-                        || (exact_nav_cap > 0 && entry.shrink_to(exact_nav_cap));
-                    if keep {
-                        graph.nav_cache = Some(entry);
-                    } else {
-                        evict_nav_cache(Some(entry));
-                    }
-                }
+                keep_nav_cache_inside(&mut taken, exact_nav_cap);
+                graph.nav_cache = taken.take();
+                // Only now read the frozen root: the survivor above is already
+                // inside the exact envelope, so the root statement and payload
+                // never overlap bytes the cache is still holding.
+                let _root_payload = read_root(table, &graph.generation)?;
                 // D3.3: no navigation cache exists here, so the whole allowance
                 // is the statement envelope and Tier-B commits what is left. The
                 // cap is closed during the scan itself: the eager plan already
@@ -9431,7 +9477,7 @@ mod tests {
                 ReaderShape::ExactPoint
             ]
         );
-        let ids = HashSet::from([1u64, 2]);
+        let ids = RowidSet::from_unsorted_vec(vec![1u64, 2]);
         let plan = graph_reader_plan(&SearchFilter::In(&ids), false);
         assert_eq!(
             plan.as_slice(),
@@ -9471,7 +9517,7 @@ mod tests {
             exact_reader_plan(&SearchFilter::None, true).as_slice(),
             &[ReaderShape::ExactUnfiltered, ReaderShape::ExactPoint]
         );
-        let ids = HashSet::from([1u64, 2]);
+        let ids = RowidSet::from_unsorted_vec(vec![1u64, 2]);
         assert_eq!(
             exact_reader_plan(&SearchFilter::In(&ids), false).as_slice(),
             &[ReaderShape::ExactPoint]
@@ -9489,7 +9535,13 @@ mod tests {
     /// 16 published rows; binding shape "filter"). T6 asserts the database-level
     /// carry-on/off outcome at one byte below/at/above this value; the constant
     /// and the pure carry arithmetic are pinned here and never re-derived.
-    const T0_SMALL_BUDGET_MIN_ADMITTED_CACHE_BYTES: usize = 711_832;
+    ///
+    /// T8 re-pins it after the compact `RowidSet` filter: the 8-id `IN` list now
+    /// charges `16 * 8 = 128 B` of filter storage instead of the `HashSet`'s
+    /// `14 * 64 = 896 B`, so the binding "filter" owner drops by exactly `768 B`
+    /// (`711_832 - 768 = 711_064`), and the "project" shape now ties it. Measured
+    /// on the Debug artifact at `711_063` (rejected) / `711_064` (admitted).
+    const T0_SMALL_BUDGET_MIN_ADMITTED_CACHE_BYTES: usize = 711_064;
 
     /// The T0 small-budget fixture's core workspace floor, computed with the same
     /// formulas the query path uses (no reader measurements involved).
@@ -9677,7 +9729,7 @@ mod tests {
         // disabled; it is enabled only once the spare envelope covers its whole
         // shape, and the decline never closes admission. The database-level
         // outcome at MIN - 1 / MIN / MIN + 1 is measured in T6 because the
-        // owner reserve depends on runtime HashSet capacity.
+        // owner reserve depends on the runtime RowidSet capacity.
         let readers = 70_000usize;
         let mut off = ReaderAllowance::new(readers);
         assert_eq!(off.offer(Some(readers)), Some(readers));
@@ -10574,6 +10626,157 @@ mod tests {
         assert_eq!(instrumentation::vectorlite_test_nav_cache_evictions(), 2);
         assert_eq!(instrumentation::vectorlite_test_nav_cache_bytes(), 0);
         instrumentation::reset_nav_cache_counters();
+    }
+
+    // --- a92e8bb audit fixes (T8) -------------------------------------------
+
+    /// a92e8bb audit fix (A): a warm churned commit restores the leased bitmap
+    /// and commits the entry at `surplus + retired_reserved`.
+    #[test]
+    fn warm_churned_commit_keeps_the_whole_entry_after_put_retired() {
+        let key = nav_key(7);
+        let slab = [0x11u8; 4 * 1024];
+        let mut probe = quantized_cache(key);
+        assert!(probe.try_insert_slab(0, &slab, usize::MAX));
+        assert!(probe.try_insert_slab(1, &slab, usize::MAX));
+        // The cache-only ceiling its slabs were admitted against: the leased
+        // bitmap is already excluded through `graph_core_bytes()`.
+        let surplus = probe.retained_bytes();
+        let retired_bytes = RetiredBitmap::estimated_bytes(16).unwrap();
+        let cap = nav_commit_ceiling(surplus, retired_bytes);
+        assert_eq!(cap, surplus + retired_bytes);
+
+        let mut cache = quantized_cache(key);
+        assert!(cache.try_insert_slab(0, &slab, usize::MAX));
+        assert!(cache.try_insert_slab(1, &slab, usize::MAX));
+        assert!(cache.shrink_to(surplus));
+        let mut bitmap = RetiredBitmap::try_new(16).unwrap();
+        assert!(bitmap.insert(3));
+        assert_eq!(bitmap.retained_bytes(), retired_bytes);
+        cache.put_retired(bitmap);
+        assert_eq!(cache.retained_bytes(), surplus + retired_bytes);
+        // The commit ceiling admits the restored entry unchanged: the bitmap and
+        // both slabs survive with zero spurious shrink.
+        assert!(cache.shrink_to(cap));
+        assert_eq!(cache.retired_bytes(), retired_bytes);
+        assert!(cache.get_slab(0).is_some());
+        assert!(cache.get_slab(1).is_some());
+
+        // The pre-fix ceiling (`surplus` alone) evicts the newest slab instead.
+        let mut buggy = quantized_cache(key);
+        assert!(buggy.try_insert_slab(0, &slab, usize::MAX));
+        assert!(buggy.try_insert_slab(1, &slab, usize::MAX));
+        assert!(buggy.shrink_to(surplus));
+        let mut bitmap = RetiredBitmap::try_new(16).unwrap();
+        assert!(bitmap.insert(3));
+        buggy.put_retired(bitmap);
+        assert!(buggy.shrink_to(surplus));
+        assert!(
+            buggy.get_slab(1).is_none(),
+            "the pre-fix ceiling shrinks the entry it just restored"
+        );
+        assert_eq!(buggy.retired_bytes(), retired_bytes);
+    }
+
+    /// a92e8bb audit fix (B): the exact route reserves its whole reader
+    /// allowance plus the headroom before any reader or root statement exists.
+    #[test]
+    fn exact_route_reserves_its_envelope_before_reading_the_root() {
+        let slab = [0x22u8; 4 * 1024];
+        // A wide budget leaves the whole 256 KiB statement allowance, so the
+        // survivor keeps only `head - allowance - headroom` before admission.
+        let head = 300 * 1024;
+        let allowance = reader_allowance(head, None);
+        assert_eq!(allowance, MAX_READER_BYTES);
+        let pre_reader_cap = exact_pre_reader_cap(head, allowance);
+        assert_eq!(pre_reader_cap, head - MAX_READER_BYTES - REPREPARE_HEADROOM);
+        let mut taken = Some(quantized_cache(nav_key(7)));
+        let entry = taken.as_mut().unwrap();
+        for id in 0..8 {
+            assert!(entry.try_insert_slab(id, &slab, usize::MAX));
+        }
+        assert!(entry.retained_bytes() > pre_reader_cap);
+        keep_nav_cache_inside(&mut taken, pre_reader_cap);
+        let survivor = taken
+            .as_ref()
+            .expect("a wide budget keeps a shrunk survivor");
+        assert!(survivor.retained_bytes() <= pre_reader_cap);
+        // The reader admission and the root statement that follow both fit the
+        // same head, so `read_root()` never overlaps retained cache bytes.
+        assert!(survivor.retained_bytes() + allowance + REPREPARE_HEADROOM <= head);
+
+        // A tight budget leaves exactly the allowance and the headroom: the
+        // pre-reader ceiling is zero and the entry is evicted before the read.
+        let tight_head = REPREPARE_HEADROOM + MAX_READER_BYTES;
+        let tight_allowance = reader_allowance(tight_head, None);
+        assert_eq!(tight_allowance, MAX_READER_BYTES);
+        assert_eq!(exact_pre_reader_cap(tight_head, tight_allowance), 0);
+        let mut tight = Some(quantized_cache(nav_key(7)));
+        assert!(tight
+            .as_mut()
+            .unwrap()
+            .try_insert_slab(0, &slab, usize::MAX));
+        keep_nav_cache_inside(&mut tight, 0);
+        assert!(tight.is_none(), "a zero ceiling evicts the entry");
+
+        // The final cap uses the statements actually admitted, so a partially
+        // used envelope may keep more of the entry than the pre-shrink allowed.
+        let live = 4 * 1024;
+        let final_cap = exact_nav_cache_cap(head, allowance, live);
+        assert_eq!(final_cap, pre_reader_cap);
+        assert!(final_cap > 0);
+        let mut kept = Some(quantized_cache(nav_key(7)));
+        let entry = kept.as_mut().unwrap();
+        assert!(entry.try_insert_slab(0, &slab, usize::MAX));
+        assert!(entry.try_insert_slab(1, &slab, usize::MAX));
+        keep_nav_cache_inside(&mut kept, final_cap);
+        assert!(kept.is_some());
+    }
+
+    /// a92e8bb audit fix (B): the source order inside the exact branch is
+    /// pre-shrink, reader admission/trim, final shrink/evict, then `read_root`.
+    #[test]
+    fn exact_route_source_orders_the_root_read_after_the_shrink() {
+        let source = include_str!("query.rs");
+        let exact = source
+            .find("let mut results = if exact_route {")
+            .expect("the exact branch");
+        let rest = &source[exact..];
+        let pre = rest.find("exact_pre_reader_cap").expect("pre-shrink");
+        let trim = rest
+            .find("trim_to_cap_with_leased")
+            .expect("stale-slot trim");
+        let keep = rest
+            .find("keep_nav_cache_inside(&mut taken, exact_nav_cap)")
+            .expect("final shrink");
+        let root = rest
+            .find("read_root(table, &graph.generation)")
+            .expect("root read");
+        assert!(pre < trim, "the pre-shrink precedes the stale-slot trim");
+        assert!(trim < keep, "the trim precedes the final shrink");
+        assert!(
+            keep < root,
+            "the survivor is shrunk or evicted before the root is read"
+        );
+    }
+
+    #[test]
+    fn filtered_in_exact_iteration_is_deterministic_and_ascending() {
+        // `PublishedGraph::exact` walks `for &rowid in *ids`; two sets built from
+        // different SQLite list orders visit the same ascending sequence.
+        let first = RowidSet::from_unsorted_vec(vec![9u64, 2, 5, 2]);
+        let second = RowidSet::from_unsorted_vec(vec![5, 9, 2]);
+        assert_eq!(first.as_slice(), second.as_slice());
+        for set in [&first, &second] {
+            let filter = SearchFilter::In(set);
+            let mut visited = Vec::new();
+            if let SearchFilter::In(ids) = &filter {
+                for &rowid in *ids {
+                    visited.push(rowid);
+                }
+            }
+            assert_eq!(visited, vec![2, 5, 9]);
+        }
     }
 
     // --- retained query statements & lazy projection (Phase 4 T3) -----------

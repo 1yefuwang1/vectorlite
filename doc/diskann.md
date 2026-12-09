@@ -915,6 +915,23 @@ top-`R` rerank still validates the canonical three-table `RerankPoint` and, for 
 `IN` filter, its membership in the caller's set, so a stale or tampered map can
 never return a non-matching rowid, a retired row or an approximate distance.
 
+**Compact sorted `RowidSet`.** A `rowid IN (...)` filter is one compact
+`Vec<u64>` (`RowidSet`) rather than a `HashSet<u64>`, so a filter slot costs `8 B`
+of the owner reservation instead of `64 B` and materializing a literal list is one
+append per rowid: SQLite's all-at-once `IN` ephemeral index delivers non-negative
+rowids in ascending `i64` order, so the sorted fast path runs no hash and no sort.
+The set is always strictly ascending and duplicate-free. An adjacent duplicate is
+skipped in O(1), a decrease - which is also how a negative SQLite rowid wraps
+above `i64::MAX` through `int64() as u64` - opens the unsorted window, and that
+window is compacted in place every `limit * 2` rows, so a duplicate flood can
+never grow past the transient bound and a legitimate list is never rejected.
+Bounded growth uses `try_reserve_exact` clamped to `limit` (sorted) or `limit * 2`
+(unsorted); the HNSW path stays unbounded and fallible. Membership is an O(1)
+empty/min/max reject followed by one binary search, which keeps a `2,200`-candidate
+graph traversal cheap at `250,000` ids. `select_rowids()` and the exact `IN` scan
+iterate the set in its invariant order, so rowid probes are deterministic and
+ascending instead of following SQLite's list order or a process hash seed.
+
 **Calibrated exact cutoff and adaptive filter beam.** A filtered `rowid IN` set of
 at most `FILTERED_EXACT_MAX_IDS = 512` ids takes the exact route when the eligible
 population is larger than the cutoff and the visit budget covers every probe plus
@@ -931,8 +948,12 @@ reset - so tight `max_visits` fixtures stay at `base_l`, and an explicit
 too, trims stale retained statements to its own envelope, and preserves a
 key-matching entry when it fits `budget.head_bytes() - envelope - REPREPARE_HEADROOM`;
 it shrinks the entry when tight and drops it when even that cannot fit. The
-survivor travels in `PublishedGraph::nav_cache`, so it is committed only after
-`guard.verify()` and evicted on every error, `SQLITE_BUSY`, write transaction or
+survivor is pre-shrunk to `head_bytes - allowance - REPREPARE_HEADROOM` *before*
+any reader statement is prepared, so a large-`IN` exact query's whole statement
+allowance and its frozen-root read fit next to it, and it is shrunk or evicted
+again after the trim, immediately before the root is read. The survivor travels
+in `PublishedGraph::nav_cache`, so it is committed only after `guard.verify()`
+and evicted on every error, `SQLITE_BUSY`, write transaction or
 `force_nav_cache_off()` exit. This removes the cold-cache spikes that a raised
 exact cutoff would otherwise introduce on mixed exact/graph workloads.
 

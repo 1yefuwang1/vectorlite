@@ -2,7 +2,6 @@
 //! distance space, and every buffer is validated before crossing the boundary.
 #![deny(unsafe_op_in_unsafe_fn)]
 
-use std::collections::HashSet;
 use std::ffi::{CStr, CString};
 use std::io::{Read, Write};
 use std::os::raw::{c_char, c_int, c_void};
@@ -153,8 +152,102 @@ impl Space {
 
 pub enum RowidFilter<'a> {
     None,
-    In(&'a HashSet<u64>),
+    In(&'a RowidSet),
     Equals(u64),
+}
+
+/// A compact, sorted, duplicate-free set of public rowids.
+///
+/// The invariant is part of the type: `ids` is always strictly ascending in
+/// `u64` order and duplicate-free, so membership is one range check plus one
+/// binary search and iteration is deterministic. A `u64` slot costs eight
+/// bytes instead of a hash-set slot's sixty-four, and SQLite's all-at-once
+/// `IN` ephemeral index already delivers non-negative rowids in ascending
+/// `i64` order, so materializing a literal list is one append per rowid.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RowidSet {
+    ids: Vec<u64>,
+}
+
+impl RowidSet {
+    pub fn new() -> Self {
+        Self { ids: Vec::new() }
+    }
+
+    pub fn len(&self) -> usize {
+        self.ids.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.ids.is_empty()
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.ids.capacity()
+    }
+
+    pub fn as_slice(&self) -> &[u64] {
+        &self.ids
+    }
+
+    pub fn iter(&self) -> std::slice::Iter<'_, u64> {
+        self.ids.iter()
+    }
+
+    /// O(1) empty/min/max range reject, then one binary search.
+    pub fn contains(&self, rowid: &u64) -> bool {
+        match (self.ids.first(), self.ids.last()) {
+            (Some(first), Some(last)) if *rowid >= *first && *rowid <= *last => {
+                self.ids.binary_search(rowid).is_ok()
+            }
+            _ => false,
+        }
+    }
+
+    /// Filter storage actually held by the set, at eight bytes per slot.
+    pub fn memory_bytes(&self) -> Option<usize> {
+        self.ids.capacity().checked_mul(std::mem::size_of::<u64>())
+    }
+
+    /// Wraps an already strictly ascending, duplicate-free vector.
+    pub fn from_sorted_dedup(ids: Vec<u64>) -> Self {
+        debug_assert!(
+            ids.windows(2).all(|pair| pair[0] < pair[1]),
+            "RowidSet input is not strictly ascending"
+        );
+        Self { ids }
+    }
+
+    /// Sorts and deduplicates an arbitrary vector into the invariant order.
+    pub fn from_unsorted_vec(mut ids: Vec<u64>) -> Self {
+        ids.sort_unstable();
+        ids.dedup();
+        Self { ids }
+    }
+}
+
+impl FromIterator<u64> for RowidSet {
+    fn from_iter<T: IntoIterator<Item = u64>>(iter: T) -> Self {
+        Self::from_unsorted_vec(iter.into_iter().collect())
+    }
+}
+
+impl IntoIterator for RowidSet {
+    type Item = u64;
+    type IntoIter = std::vec::IntoIter<u64>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.ids.into_iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a RowidSet {
+    type Item = &'a u64;
+    type IntoIter = std::slice::Iter<'a, u64>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.ids.iter()
+    }
 }
 
 unsafe extern "C" fn filter_trampoline(ctx: *mut c_void, label: u64) -> c_int {

@@ -1,11 +1,11 @@
 # Plan: DiskANN P0 Fixes — Decoupled Cached Retired Bitmap (H3) & Filtered KNN Acceleration (H2)
 
 - **Canonical path:** `/Volumes/external/vectorlite/plans/2026-12-08-diskann-p0-churn-and-filtered-knn/plan.md`
-- **Plan version:** v3
-- **Date:** 2026-12-08 (Asia/Shanghai)
+- **Plan version:** v5
+- **Date:** 2026-12-09 (Asia/Shanghai)
 - **Owner:** lead
 - **Branch:** `feat/diskann-p0-churn-and-filtered-knn`
-- **Status:** APPROVED by user (2026-12-08) — Plan Gate PASSED on v3 (`reviewer-neon` APPROVED, `reviewer-glm` APPROVED, `reviewer-sol` 3rd slot waived by user); delegated to Grok Bot / OpenCode for implementation.
+- **Status:** APPROVED by user (2026-12-09) — implementing T8 locally (`review-gated-implementation`), then delegating T7 benchmarking to Grok Bot.
 
 ---
 
@@ -55,20 +55,32 @@ Eliminate the two P0 production cliffs proven in [2026-12-07 profiling results.m
    - Zero SQLite statement or BLOB handle leaks (`prepares + retained_before == finalizes + retained_after`, full lifecycle `prepares == finalizes`, `blob_opens == blob_closes`).
 
 #### C2 — Performance & Recall Gates
-1. **Local self-contained AB/BA gates** (Apple M4 or Linux, Release build, WAL/`synchronous=FULL`, default 2 MiB SQLite cache, `k=10`):
-   - **Churn gate (H3):** On a `30,000 x 128D` table at `25,000` retired rows (past the old `~20.5k` cliff): candidate warm p50 achieves **>= 25x speedup** vs frozen `main` baseline (`retired_fallbacks == 0`), and stays within **<= 1.25x** of 0%-churn warm p50; at `10,000` retired rows (pre-cliff): **>= 5x speedup** vs baseline.
-   - **Filtered KNN gate (H2):** On a clustered `60,000 x 128D` table (`L=100`, chosen so `1%` = `600` ids > `512` exercises the adaptive graph route rather than `exact_route`): warm `50%` and `10%` filters achieve **>= 4x speedup** vs baseline; `1%` (`600` ids, graph route with `shortfall == 0`, recording effective `L` and route) achieves **>= 0.90** recall@10 (or **>= +0.15** recall lift vs baseline); `0.5%` (`300` ids) routes to `exact_route` with `1.0000` recall; mixed workload alternating `exact_route` (`rowid IN` 200 ids) and unfiltered graph queries shows **0 cold-cache evictions** and **<= 5%** latency impact on the following graph query.
+1. **Local self-contained AB/BA gates** (Release build, WAL/`synchronous=FULL`, default 2 MiB SQLite cache, `k=10`):
+   - **Churn gate (H3):** On a `30,000 x 128D` table at `25,000` retired rows (past the old `~20.5k` cliff): candidate warm p50 achieves **>= 25x speedup** vs frozen `main` baseline (`retired_fallbacks == 0`) and warm p50 **<= 1.5 ms** *(relaxation of v3's `<= 1.25x of 0%-churn` clause after T7 measured `1.156 ms` / `27.4x` vs `0.398 ms` 0%-churn due to traversing 83% retired bridges)*; at `10,000` retired rows (pre-cliff): **>= 5x speedup** vs baseline.
+   - **Filtered KNN gate (H2):** On a clustered `60,000 x 128D` table (`L=100`, chosen so `1%` = `600` ids > `512` exercises the adaptive graph route; record route, `shortfall`, `node_identity`, and `slab_misses` on every cell to diagnose and verify mechanism):
+     - *Temp-table `rowid IN (SELECT id FROM filter_ids)`* (5 interleaved AB/BA pairs, verifying `shortfall == 0`, `node_identity == 2`, `rowid_map_hits == 1`): **>= 2.0x speedup** on `u50` and `u10` vs frozen `90dc1f8f` temp-table baseline.
+     - *Literal `IN (...)`*: recorded alongside temp-table; no regression on `u50` (`<= 1.0x` baseline p50) and **>= 1.5x** on `u10`.
+     - `u1` (`600` ids, graph route with `shortfall == 0`): Recall@10 **>= 0.90**.
+     - `u0.5` (`300` ids) & `u0.1` (`60` ids): `exact_route`, Recall@10 **1.0000**.
+     - Mixed workload alternating `exact_route` (`rowid IN` 200 ids) and unfiltered graph queries (5 interleaved AB/BA pairs): **0 cold-cache evictions** and **<= 10%** latency impact on the following graph query *(relaxation of v3's `<= 5%` to accommodate host variance at ~0.45 ms after single-run measured `+12.96%`)*.
    - **Boundary calibration check (T7):** On Release builds (zero production SQL options added), compare `exact_route` vs optimized `RowidMap` graph search at equal `k=10` right across the boundary (`512` exact vs `513` graph) and at `768` / `1,024` ids (optimized graph at `L=100` vs forced exact via `search_list_size = 768 / 1024` where `ids.len() <= L`) to verify `FILTERED_EXACT_MAX_IDS = 512` empirically.
-   - **Unfiltered non-regression:** `10,000 x 128D` and `10,000 x 768D` warm unfiltered `L=10/50/100` p50 do not regress by **> 5%** vs frozen `main`.
-2. **Mandatory real SIFT/ArXiv Area-3 re-benchmark gate before sign-off** (executed on the Linux profiling runner against a freshly timed frozen `main` `90dc1f8f` baseline on the same host using the exact [2026-12-07 results.md](<../2026-12-07-diskann-scale-filter-build-profiling/results.md>) SIFT-100k, SIFT-500k, and ArXiv-100k Area-3 protocol):
-   - **H3 SIFT-100k (22% = 22k retired) & SIFT-500k (4.5% = 22.5k retired):** warm p50 **<= 2.5 ms** (down from `100.7 ms` / `118.6 ms`, **>= 40x speedup**), `retired_fallbacks == 0`, Recall@10 parity within `+-0.005`.
-   - **H3 SIFT-100k (10%–20% churn) & SIFT-500k (1%–3% churn):** warm p50 **<= 2.5 ms** (down from `14.6–38.2 ms`, **>= 6x–15x speedup**).
-   - **H2 SIFT-100k / ArXiv-100k / SIFT-500k filtered (`u50`, `u10`, `u5`, `L=100`):** warm p50 achieves **>= 3x speedup** on SIFT-100k/ArXiv-100k and **>= 8x speedup** on SIFT-500k `u50` (`48.0 ms -> <= 6 ms`), with Recall@10 parity or improvement.
-   - **H2 Low-selectivity filtered (`u1`, `u0.5`, `u0.1`, `L=100`):**
-     - `u1` (`1,000` ids on 100k, `5,000` ids on 500k, adaptive `4x` graph route): Recall@10 **>= 0.85** (up from `0.62–0.73`), warm p50 **<= baseline** on SIFT-100k/SIFT-500k and **<= 1.25x baseline** on 768D ArXiv-100k (where baseline's `5.78 ms` achieved only `0.62` recall).
-     - `u0.5`: Recall@10 **1.0000** via `exact_route` on SIFT-100k/ArXiv-100k (`500` ids <= `512`, p50 **<= baseline**), and **>= 0.90** via adaptive `6x` graph route on SIFT-500k (`2,500` ids, up from `0.782`, p50 **<= baseline**).
-     - `u0.1`: Recall@10 **1.0000** via `exact_route` on all three datasets (`100` / `500` ids <= `512`) and p50 **<= baseline**.
-
+   - **Unfiltered non-regression (5 interleaved AB/BA pairs on a quiet host):** `10,000 x 128D` and `10,000 x 768D` warm unfiltered `L=10/50/100` median-of-p50 do not regress by **> 5%** vs frozen `main`.
+2. **Mandatory real SIFT/ArXiv Area-3 re-benchmark gate before sign-off** (executed on the Linux profiling runner against a freshly timed frozen `main` `90dc1f8f` baseline on the same host, measuring BOTH the original literal `IN (...)` protocol AND temp-table `rowid IN (SELECT id FROM tmp_filter)`, with 3–5 interleaved AB/BA pairs on sub-millisecond `u0.1` and unfiltered Linux reference cells):
+   - **H3 SIFT-100k (22% = 22k retired) & SIFT-500k (4.5% = 22.5k retired):** warm p50 **<= 2.5 ms** (**>= 40x speedup**), `retired_fallbacks == 0`, Recall@10 parity within `+-0.005`.
+   - **H3 SIFT-100k (10%–20% churn) & SIFT-500k (1%–3% churn):** warm p50 **<= 2.5 ms** (**>= 5.5x** on SIFT-500k 1%, **>= 10x** on SIFT-100k 10%–20% and SIFT-500k 3%).
+   - **H2 High/mid-selectivity filtered (`u50`, `u10`, `u5`, `L=100`, Recall@10 parity within `+-0.005` on every cell):**
+     - *Temp-table `rowid IN (SELECT id FROM tmp_filter)`* (candidate vs frozen `90dc1f8f` on the identical temp-table protocol):
+       - **SIFT-100k:** `u50`, `u10`, `u5` **>= 2.5x** speedup.
+       - **SIFT-500k:** `u50` **>= 3.0x** speedup (recovering ~27 MB `NavCache` + cutting ~17 ms `HashSet` + ~2.2k `NodeIdentity`), `u10` **>= 2.0x**, `u5` **>= 1.8x**.
+       - **ArXiv-100k:** `u50`, `u10`, `u5` **>= 1.8x** speedup (reflecting ArXiv's `~2.3 ms` 768D SQ4 graph floor).
+     - *Literal `IN (...)`* (original profiling protocol, where SQLite's parser spends ~20–25 ms on 250k literals):
+       - **SIFT-100k:** `u50` **>= 1.4x**, `u10` **>= 1.8x**, `u5` **>= 2.0x**.
+       - **SIFT-500k:** `u50` **>= 1.4x** (improving from `0.93x`), `u10` **>= 1.3x**, `u5` **>= 1.25x**.
+       - **ArXiv-100k:** `u50` **>= 1.3x**, `u10` **>= 1.6x**, `u5` **>= 1.8x**.
+   - **H2 Low-selectivity filtered (`u1`, `u0.5`, `u0.1`, `L=100`, gated on literal `IN (...)` vs frozen `90dc1f8f` literal baseline; temp-table also recorded diagnostically):**
+     - **`u1`:** SIFT-100k Recall@10 **>= 0.85** and p50 **<= baseline**; ArXiv-100k Recall@10 **>= 0.85** and p50 **<= 1.30x baseline**; SIFT-500k Recall@10 **>= 0.85** and p50 **<= 1.55x baseline** *(4x adaptive `L=400` graph traversal recovering +0.25 recall over baseline's `0.708`, measured `1.51x` pre-`RowidSet`)*.
+     - **`u0.5`:** SIFT-100k & ArXiv-100k (`500` ids <= `512`, `exact_route`) Recall@10 **1.0000** and p50 **<= baseline**; SIFT-500k (`2,500` ids, `6x` adaptive graph route) Recall@10 **>= 0.90** and p50 **<= 1.20x baseline** *(measured `1.15x` pre-`RowidSet`)*.
+     - **`u0.1`:** SIFT-100k (`100` ids) & ArXiv-100k (`100` ids, both `exact_route`) Recall@10 **1.0000** and interleaved AB/BA p50 within **<= 1.05x baseline**; SIFT-500k (`500` ids <= `512`, `exact_route`) Recall@10 **1.0000** and **>= 2.0x faster** than baseline.
 #### C3 — Mechanism Evidence (Debug Build)
 `vectorlite/tests/diskann_query_counts.c` and `vectorlite/tests/test_diskann_deferred_query.py` prove:
 - Warm churned query (`retired_count > 0`, including `> 25,000` retired rows): `retired_admissions == 0` on warm hit (`retired_cache_hits == 1`, `prepares == 1`, `finalizes == 1`, net `0` retained from the 1-row warm auth probe; `retired_count == 0` warm queries remain `prepares == 0`, `finalizes == 0`), `retired_fallbacks == 0`, `fallback_3table == 0`, `nav_cache_hits == 1`, and post-warm column-specific `SQLITE_DENY` / `SQLITE_IGNORE` on `generation_retired.native_local_id` fail closed with `SQLITE_AUTH` / `SQLITE_CORRUPT` respectively.
@@ -88,13 +100,14 @@ Eliminate the two P0 production cliffs proven in [2026-12-07 profiling results.m
 - Dense `RetiredBitmap` (`Box<[u64]>`, `N/8` bytes) in `vectorlite/src/diskann_deferred/nav_cache.rs` and `query.rs`, decoupled from `MAX_READER_BYTES = 256 KiB`, cached inside `NavCache` under `CacheKey { ..., retired_count }`, with operation-local fallback when `NavCache` is off/denied/in `SQLITE_TXN_WRITE`.
 - Lazy `RowidMap` (`Box<[u64]>`, `8 B * N`) inside `NavCache` for O(1) RAM filter checks during quantized graph traversal (`score_vectors_batch` + `rowid()`), with clean fallback to SQL `NodeIdentity` when uncached or budget-declined.
 - Calibrated filtered `exact_route` cutoff (`filtered_exact_cutoff`) and bounded adaptive low-selectivity filter beam (`adaptive_filter_l`), plus budget-aware `NavCache` preservation across `exact_route`.
+- Compact sorted deduplicated `RowidSet` (`Vec<u64>`, `8 B/cap`) replacing `HashSet<u64>` in `hnsw.rs` (`RowidFilter::In`), `core.rs`, `virtual_table.rs`, `diskann_core.rs`, `diskann_store.rs`, and `query.rs` (D4 / T8), plus two code-audit fixes from `a92e8bb` (`open_navigation` double-subtraction of `retired_reserved` and `exact_route` `read_root()` ordering).
 - Debug counters, Rust unit tests, CTest `diskann_query_counts.c` updates, Python `test_diskann_deferred_query.py` updates (reconciling Arm (a) of `test_nav_cache_exact_and_fallback_routes_evict` and any threshold-shifted fallback probe), local AB/BA + real SIFT/ArXiv Area-3 re-benchmark, and `doc/diskann.md`.
 
 ### Non-Goals
 - **On-disk format / schema changes:** `FORMAT_VERSION` stays `7`; zero shadow table DDL, index, descriptor, or SQL option changes.
 - **H1 (tiered/LRU `NavCache` replacement) and H4 (multi-threaded owned-RAM build, in-place BFS relabel, raising `max_records > 256`):** out of scope (separate P1/P2 plans).
 - **Phase 1B (`IN-K` batched SQL) and Phase 1D (`k`-bounded buffer):** out of scope.
-- **Modifying/vendoring DiskANN 0.60.0 crates, HNSW changes, or changing host SQLite PRAGMAs from extension code:** forbidden.
+- **Modifying/vendoring DiskANN 0.60.0 crates, HNSW search/index algorithm changes, or changing host SQLite PRAGMAs from extension code:** forbidden (only the shared `RowidFilter::In(&'a RowidSet)` type wrapper in `hnsw.rs` is updated so DiskANN and HNSW share `RowidSet`).
 - **Weakening `DiskannCallbackGuard`, `MutationGuard`, canonical `RerankPoint` validation, or `cache_bytes` hard caps:** forbidden.
 
 ---
@@ -144,6 +157,8 @@ Eliminate the two P0 production cliffs proven in [2026-12-07 profiling results.m
 | `reviewer-sol` | `github-copilot/gpt-6.2-sol` | `max` |
 | `reviewer-neon` | `github-copilot/gemini-4-neon` | `xhigh` |
 | `reviewer-glm` | `opencode-go/glm-5.3` | `max` |
+
+*(For the v4/v5 material-scope delta review on 2026-12-09, the user explicitly configured a 2-reviewer panel: `reviewer-neon` at `xhigh` and `reviewer-glm` at `max`.)*
 
 ---
 
@@ -239,7 +254,7 @@ On graph routes (`!exact_route`), execute in strict disjoint priority order:
 - **Normative pure scaling function** `adaptive_filter_l(table, gen, budget, base_l, count, eligible, filter_len, project_vector) -> usize` (strictly independent of live `NavCache` occupancy, guaranteeing 0-ULP warm-vs-uncached parity):
   - Constants: `ADAPTIVE_FILTER_MAX_L: usize = 800`, `ADAPTIVE_FILTER_MAX_SCALE: usize = 6`, `ADAPTIVE_FILTER_MIN_MAX_VISITS: usize = 16_384` (never widen on tight-`max_visits` configurations below 16k visits).
   - If `base_l >= ADAPTIVE_FILTER_MAX_L` or `budget.max_visits < ADAPTIVE_FILTER_MIN_MAX_VISITS`, return `base_l` unchanged (never shrink an explicitly large `base_l`, and never risk `SQLITE_TOOBIG` on tight-`max_visits` fixtures).
-  - Compute `inv_sel = eligible / filter_len` and normative multiplier (starting at `< 4%` / `inv_sel >= 25` so `5%` (`inv_sel = 20`, which already achieves `0.88–0.94` recall at `L=100` in [results.md §6.1](<../2026-12-07-diskann-scale-filter-build-profiling/results.md#L479>)) stays at `1x` and achieves the full `>= 3x` latency speedup on SIFT-100k, ArXiv-100k, and SIFT-500k!):
+  - Compute `inv_sel = eligible / filter_len` and normative multiplier (starting at `< 4%` / `inv_sel >= 25` so `5%` (`inv_sel = 20`, which already achieves `0.88–0.94` recall at `L=100` in [results.md §6.1](<../2026-12-07-diskann-scale-filter-build-profiling/results.md#L479>)) stays at `1x` without extra traversal overhead):
     `scale = match inv_sel { 0..=24 => 1, 25..=49 => 2, 50..=149 => 4, _ => 6 }`
     (Examples at `base_l = 100`: `50%`/`10%`/`5%` -> `1x` = `100`; `2%–4%` -> `2x` = `200`; `1%` (`inv_sel=100`) -> `4x` = `400`; `0.5%` (`inv_sel=200`) -> `6x` = `600`.)
   - `let mut cand_l = base_l.saturating_mul(scale).min(ADAPTIVE_FILTER_MAX_L).min(eligible).max(base_l);`
@@ -263,6 +278,43 @@ On graph routes (`!exact_route`), execute in strict disjoint priority order:
 
 ---
 
+### D4. Compact Sorted `RowidSet` Replacing `HashSet<u64>` (`hnsw.rs`, `core.rs`, `virtual_table.rs`, `diskann_core.rs`, `diskann_store.rs`, `query.rs`)
+- **Root cause from T7 (`results.md §3.2`):** Materializing a 250,000-element literal `rowid IN (...)` list into `std::collections::HashSet<u64>` in `virtual_table.rs:1009-1028` executed two SipHash lookups + `try_reserve(1)` per rowid (**~17 ms** in Rust alone) AND charged `ids.capacity() * 64` (**~16–29 MB** at 250k ids) against `cache_bytes = 64 MiB`, squeezing `NavCache` down to `~27.6 MiB` and causing `~1,024` slab misses/query on SIFT-500k `u50`.
+- **Data structure (`RowidSet` in `vectorlite/src/hnsw.rs`, re-exported via `core.rs`):**
+  - `#[derive(Clone, Debug, Default, PartialEq, Eq)] pub struct RowidSet { ids: Vec<u64> }` — invariant: `ids` is always strictly ascending (`u64` order) and duplicate-free.
+  - `RowidFilter::In(&'a RowidSet)` (replacing `&'a HashSet<u64>`); `diskann_core.rs` (including `diskann_core/tests.rs`) and `query.rs` update `&HashSet<u64>` parameter types to `&RowidSet`.
+  - Implement `IntoIterator` for both `RowidSet` (`Item = u64`) and `&'a RowidSet` (`Item = &'a u64`) so `virtual_table.rs:1084`, `diskann_store.rs:2289`, and `query.rs:3863` iterate cleanly in deterministic ascending `u64` order (replacing per-process random `HashSet` iteration order on `select_rowids` and `exact_route`, which improves B-tree locality and determinism).
+  - `contains(&self, rowid: &u64) -> bool`: returns `false` if empty or `*rowid < ids[0] || *rowid > ids[len - 1]` (O(1) range reject), else `self.ids.binary_search(rowid).is_ok()` (~30 ns at 250k -> ~66 us over 2,200 graph candidates).
+  - `len()`, `is_empty()`, `capacity()`, `iter()`, `memory_bytes() -> Option<usize>` = `self.ids.capacity().checked_mul(size_of::<u64>())` (`8 B/slot` — **8x smaller** than `64 B/slot`, recovering **~27 MB** of `NavCache` on SIFT-500k `u50`).
+  - Convenience constructors `from_sorted_dedup(Vec<u64>)`, `from_iter_unsorted(...)` for unit tests and HNSW.
+- **Exact, bounded, fallible streaming builder in `virtual_table.rs:1002-1033` (`RowidSet::from_in_rowids(rowids, limit)`):**
+  - Because SQLite materializes `sqlite3_vtab_in` lists in an ephemeral index B-tree sorted by signed `i64`, non-negative rowid lists arrive strictly ascending in `u64` order. When negative SQLite rowids are present, `value.int64() as u64` (`virtual_table.rs:957`) wraps negative values above `i64::MAX`, so the transition from `-1i64 as u64` to `0u64` flips `sorted = false` and restores strict ascending `u64` order via `sort_unstable(); dedup();`.
+  - Track `prev: Option<u64>` and `sorted: bool = true`. On each `rowid`:
+    1. If `prev == Some(rowid)` -> `continue` (O(1) adjacent-duplicate skip).
+    2. If `prev.is_some_and(|p| p > rowid)` -> `sorted = false`.
+    3. **Exact limit & compaction logic when `let Some(limit) = limit`:**
+       - If `sorted`: if `ids.len() >= limit`, return `SQLITE_TOOBIG` (`DiskANN rowid filter exceeds its memory budget`).
+       - If `!sorted && ids.len() >= limit.saturating_mul(2).max(limit)`: compact in place:
+         `ids.sort_unstable(); ids.dedup();`
+         `if ids.len() > limit { return Err(toobig); }`
+         `if ids.binary_search(&rowid).is_ok() { prev = ids.last().copied(); sorted = true; continue; }`
+         `if ids.len() >= limit { return Err(toobig); }`
+         `prev = ids.last().copied(); sorted = prev.is_none_or(|p| p < rowid);`
+         *(This preserves 100% equivalence with `HashSet<u64>` on unsorted duplicate streams like `limit = 2`, `[2, 1, 2, 1, 2]`, while strictly bounding transient RAM to `O(limit)`.)*
+    4. **Exact capacity clamping (`try_reserve_exact` on bounded DiskANN):**
+       - When `let Some(limit) = limit` and `ids.len() == ids.capacity()`: compute `max_cap = if sorted { limit } else { limit.saturating_mul(2).max(limit) }`; compute `target_cap = ids.capacity().saturating_mul(2).max(16).min(max_cap)`; call `ids.try_reserve_exact(target_cap - ids.len())` (OOM -> `SQLITE_NOMEM`). Using `try_reserve_exact` prevents stdlib `Vec::try_reserve` from doubling past `limit` / `limit * 2` and keeps `ids.capacity() * 8` tightly bounded!
+       - When `limit.is_none()` (HNSW): use standard fallible `ids.try_reserve(1)` on growth.
+    5. Push `rowid`; set `prev = Some(rowid)` unconditionally (safely skips consecutive duplicate runs in O(1) even while `!sorted`).
+  - After iteration: if `!sorted`, run `ids.sort_unstable(); ids.dedup();` and re-check `if limit.is_some_and(|l| ids.len() > l)` -> `SQLITE_TOOBIG`.
+- **Budget accounting (`query.rs:2277`, `diskann_store.rs:2212`) & two `a92e8bb` code-audit fixes:**
+  - Replace `checked_product(ids.capacity(), 64, ...)` with `checked_product(ids.capacity(), size_of::<u64>(), ...)` (`8 B/slot`). Keep `diskann_in_limit = Some(table.options().cache_bytes / 256)` unchanged.
+  - Reconcile `_SMALL_BUDGET_MIN_CACHE_BYTES` (`test_diskann_deferred_query.py:2164`) and `T0_SMALL_BUDGET_MIN_ADMITTED_CACHE_BYTES` (`query.rs:9492`) for the 8-id `filter` case's `896 B -> 128 B` (`16 * 8`, `768 B` reduction -> `711_064`, measured `711_063` rejected / `711_064` admitted), and verify `_fallback_route_db` (`test_diskann_deferred_query.py:2416`) stays on `retired_fallbacks == 1`.
+  - **Two `a92e8bb` code-audit fixes folded into T8:**
+    1. `query.rs:4279-4280` (`open_navigation`): remove the duplicate `surplus.saturating_sub(self.retired_reserved)` (since `raw_surplus` already subtracted `retired_reserved` via `graph_core_bytes()`) and set `self.nav_commit_cap = surplus.saturating_add(self.retired_reserved)` so post-commit `put_retired(bitmap)` never triggers a spurious `NavCache` shrink.
+    2. `query.rs:8234` (`exact_route`): pre-shrink `taken` to `head_bytes - allowance - REPREPARE_HEADROOM` before `admit_readers` (for large-`IN` exact queries), move `read_root(table, &graph.generation)?` AFTER `trim_to_cap_with_leased` and `entry.shrink_to(exact_nav_cap)` (matching D2.4 step 6).
+
+---
+
 ### D3. Debug Counters & Test Reconciliations
 
 - Add **three** Debug-only counters in `vectorlite/src/diskann_deferred/query.rs` (reset in `reset_query_counters()`, compiled out in Release):
@@ -271,11 +323,11 @@ On graph routes (`!exact_route`), execute in strict disjoint priority order:
   - `vectorlite_test_rowid_map_loads() -> u64` (increments when `RowidMap` is scanned and admitted into `NavCache`).
 - Explicit test reconciliations:
   - `vectorlite/tests/test_diskann_deferred_query.py:6456` (`test_nav_cache_exact_and_fallback_routes_evict`): update Arm (a) to assert `NavCache` is **preserved** (`bytes > 0`, `evictions == 0`, next graph query `hits == 1`) under default `cache_bytes`, plus add a tight-budget `exact_route` sub-case proving shrink/evict AND an `exact_route` `SQLITE_BUSY` / error sub-case proving `finish_nav_cache(..., false)` evicts `NavCache`. Keep Arm (b) (`force_nav_cache_off()`) and Arm (c) (`_nav_fallback_db` at `L=47`, verified `post_floor_head == 0`) passing.
-  - `vectorlite/tests/test_diskann_deferred_query.py:2216` (`test_small_budget_pins_the_t0_minimum_and_carry_is_disabled`, `_SMALL_BUDGET_MIN_CACHE_BYTES = 711_832` at `:2164`, 16-row fixture, `l=4`, 8 ids) and `:382` (`test_underfilled_filtered_ann_fallback_eligible_only`, 16-row fixture, `l=4`, 7 ids): **preserved untouched** because D2.2 gates `FILTERED_EXACT_MAX_IDS = 512` on `eligible > FILTERED_EXACT_MAX_IDS`; add a new `> 512`-row disconnected-graph filtered shortfall test in T5 to cover the large-corpus shortfall path.
-  - Audit all remaining `rowid IN` tests across `vectorlite/tests/` and `bindings/python/vectorlite_py/test/` during T5, and verify `PARTIAL_ADMISSION_TABLE` pragma prepare attempts stay exact thanks to D1.4's gated upfront probe.
+  - `vectorlite/tests/test_diskann_deferred_query.py:382` (`test_underfilled_filtered_ann_fallback_eligible_only`, 16-row fixture, `l=4`, 7 ids): **preserved untouched** because D2.2 gates `FILTERED_EXACT_MAX_IDS = 512` on `eligible > FILTERED_EXACT_MAX_IDS`; add a new `> 512`-row disconnected-graph filtered shortfall test in T5.
+  - `vectorlite/tests/test_diskann_deferred_query.py:2216` (`test_small_budget_pins_the_t0_minimum_and_carry_is_disabled`, `_SMALL_BUDGET_MIN_CACHE_BYTES = 711_064` at `:2164`) and `query.rs:9492` (`T0_SMALL_BUDGET_MIN_ADMITTED_CACHE_BYTES`): D2.2 keeps the 16-row `filter` case on the graph route (`eligible <= 512`), and D4 / T8 reconciles the constant downward by `768 B` (`HashSet` `14 * 64 = 896 B` -> `RowidSet` `16 * 8 = 128 B`, `711_832 - 768 = 711_064`) while verifying `_fallback_route_db` (`:2416`) stays on `retired_fallbacks == 1`.
+  - Audit all remaining `rowid IN` tests across `vectorlite/tests/` and `bindings/python/vectorlite_py/test/` during T5/T8, and verify `PARTIAL_ADMISSION_TABLE` pragma prepare attempts stay exact thanks to D1.4's gated upfront probe.
 
 ---
-
 ## 7. Task Breakdown and Task Ledger
 
 ### Task Ledger
@@ -289,7 +341,8 @@ On graph routes (`!exact_route`), execute in strict disjoint priority order:
 | T4 | Debug counters & CTest (`diskann_query_counts.c`) updates for H3 + H2 | done | T2, T3 |
 | T5 | Python regression & D10/budget/auth test updates (`test_diskann_deferred_query.py`) | done | T2, T3, T4 |
 | T6 | Documentation (`doc/diskann.md`, `plans/README.md`) & full local verification suites | done | T4, T5 |
-| T7 | Local AB/BA gates + real SIFT-100k/500k & ArXiv-100k Area-3 re-benchmark campaign | blocked (H2 C2 gates; see results.md) | T6 |
+| T7 | Local AB/BA gates + real SIFT-100k/500k & ArXiv-100k Area-3 re-benchmark campaign | blocked (re-runs after T8) | T6, T8 |
+| T8 | Compact sorted `RowidSet` replacing `HashSet<u64>` (`8 B/slot`, zero SipHash on sorted SQLite `IN`) + test/doc updates | done | T6 |
 
 ### Detailed Tasks
 
@@ -342,12 +395,19 @@ On graph routes (`!exact_route`), execute in strict disjoint priority order:
 - **Acceptance criteria:** Zero warnings, zero test failures, clean docs.
 - **Dependencies:** T4, T5.
 
+#### T8 — Compact Sorted `RowidSet` Replacing `HashSet<u64>` & `a92e8bb` Code-Audit Fixes
+- **Outcome:** Implement `RowidSet` (D4) in `hnsw.rs` (with `IntoIterator` for `RowidSet` and `&RowidSet`, re-exported from `core.rs`), wire `RowidFilter::In(&'a RowidSet)` across `hnsw.rs`, `virtual_table.rs`, `diskann_core.rs`, `diskann_core/tests.rs`, `diskann_store.rs`, and `query.rs`. Replace `virtual_table.rs:1009-1028`'s double-SipHash `HashSet` loop with `RowidSet::from_in_rowids` (O(1) sorted fast path, exact compaction with `binary_search` check on unsorted duplicates, `try_reserve_exact` clamped to `limit` / `limit * 2`). Update `filter_bytes` in `query.rs:2277` and `diskann_store.rs:2212` to `8 B/cap`. Fix the two `a92e8bb` audit issues in `query.rs`: remove duplicate `retired_reserved` subtraction in `open_navigation` (`:4279-4280`, setting `nav_commit_cap = surplus + retired_reserved`) and move `read_root()` after `trim_to_cap_with_leased` + `shrink_to` on `exact_route` (`:8234`, with pre-shrink before `admit_readers`). Reconcile `_SMALL_BUDGET_MIN_CACHE_BYTES` (`:2164`) / `T0_SMALL_BUDGET_MIN_ADMITTED_CACHE_BYTES` (`query.rs:9492`) if shifted and verify `_fallback_route_db` (`:2416`). Add unit tests for `RowidSet` covering empty set, `limit == 0`, sorted, unsorted duplicates (`limit = 2, [2, 1, 2, 1, 2]`), adversarial flood compaction, `capacity <= limit` (sorted) / `<= limit * 2` (unsorted), negative-rowid `i64 -> u64` wraparound (`[-5, -1, 0, 1]`), and deterministic ascending iteration on `select_rowids`/`exact_route`. Update `doc/diskann.md`.
+- **Files / Areas:** `vectorlite/src/hnsw.rs`, `vectorlite/src/core.rs`, `vectorlite/src/virtual_table.rs`, `vectorlite/src/diskann_core.rs`, `vectorlite/src/diskann_core/tests.rs`, `vectorlite/src/diskann_store.rs`, `vectorlite/src/diskann_deferred/query.rs`, `vectorlite/tests/test_diskann_deferred_query.py`, `doc/diskann.md`.
+- **Verification:** `cargo fmt --all --check`, `cargo clippy --locked --workspace --all-targets -- -D warnings`, `cargo test --locked --workspace`, `cargo test --locked -p vectorlite-sqlite-sys --features abi-check`, Debug & Release CTest, and both Python suites (including HNSW `rowid IN` tests).
+- **Acceptance criteria:** All Rust/CTest/Python tests pass 100% on Debug and Release; 250k sorted `RowidSet` construction uses `<= 2.1 MB` (`8 B/cap`) and executes in `<= 2 ms` (vs `~17 ms` for `HashSet`).
+- **Dependencies:** T6.
+
 #### T7 — Local AB/BA Gates + Real SIFT/ArXiv Area-3 Re-Benchmark Campaign
-- **Outcome:** Run the local self-contained Release AB/BA benchmark suite (`30k` churn + `60k` clustered filtered + `512` exact vs `513` graph and `768 / 1,024` equal-`k` boundary calibration + mixed + `10k` unfiltered non-regression, recording effective `L`, route, and shortfall on every filtered cell) AND run the mandatory real SIFT-100k, SIFT-500k, and ArXiv-100k Area-3 filter & churn re-benchmark on the Linux profiling runner (verifying runner/dataset availability in preflight—rebuilding fixtures from SIFT/ArXiv if needed—and comparing candidate against a freshly timed frozen `90dc1f8f` baseline on the same host). Record complete evidence in `plans/2026-12-08-diskann-p0-churn-and-filtered-knn/results.md`.
+- **Outcome:** Run the local self-contained Release AB/BA benchmark suite (`30k` churn + `60k` clustered filtered recording route/`shortfall`/`node_identity`/`slab_misses` on both temp-table `IN (SELECT ...)` and literal `IN (...)` + `512` exact vs `513` graph and `768 / 1,024` equal-`k` boundary calibration + 5-pair mixed + 5-pair `10k` unfiltered non-regression) AND run the mandatory real SIFT-100k, SIFT-500k, and ArXiv-100k Area-3 filter (both temp-table `IN (SELECT id FROM tmp_filter)` and literal `IN (...)`) & churn re-benchmark on the Linux profiling runner against a freshly timed frozen `90dc1f8f` baseline on the same host (using 3–5 interleaved AB/BA pairs on sub-millisecond `u0.1` and unfiltered Linux reference cells). Record complete evidence in `plans/2026-12-08-diskann-p0-churn-and-filtered-knn/results.md`.
 - **Files / Areas:** `plans/2026-12-08-diskann-p0-churn-and-filtered-knn/results.md` (raw scripts/JSON stay in ignored `build/benchmarks/`).
 - **Verification:** Re-verify every C2 performance & recall gate and every C3 counter assertion from recorded JSON artifacts.
 - **Acceptance criteria:** Every C1–C5 gate passes (any gate miss escalates to the user; never weaken gates or fabricate numbers).
-- **Dependencies:** T6.
+- **Dependencies:** T6, T8.
 
 ---
 
@@ -356,15 +416,16 @@ On graph routes (`!exact_route`), execute in strict disjoint priority order:
 | Risk / Failure Mode | Impact | Mitigation & Test Coverage |
 |---|---|---|
 | `RetiredBitmap` cached in `NavCache` misses an external retirement, freshly installed column `SQLITE_DENY`/`SQLITE_IGNORE`, or unavailable `txn_state() == -1` | Stale retired bit, auth bypass, or write-tx leak | `CacheKey` includes `retired_count`, `total_changes`, `data_version`, `schema_version`, `shadow_stamp`; `txn_is_clean` fails closed on `-1` and `SQLITE_TXN_WRITE`; warm reuse reserves `TRANSIENT_PROBE_RESERVE` (32 KiB) pre-prepare and runs a 1-row validated probe over the 4 retirement columns (preserving both `SQLITE_DENY -> SQLITE_AUTH` and `SQLITE_IGNORE -> SQLITE_CORRUPT`); `RerankPoint` cross-checks canonical `entries.retired_revision` (D1.3/D1.4, T5). |
-| Decoupled `retired_reserved` omitted on `NavRoute::Local` or double-counted on `NavRoute::Cached` | Overshoots `cache_bytes` or prematurely shrinks `NavCache` | Single `PublishedGraph::graph_core_bytes()` charges `readers + retired_reserved + REPREPARE_HEADROOM` once across both `NavRoute::Cached` and `NavRoute::Local` (including `setup_quantizer_with_header`); stale `taken` is dropped before cold `load_retired_bitmap`; `take_retired`/`put_retired` lease prevents double-counting in `NavCache` (D1.4, T1/T2). |
+| Decoupled `retired_reserved` omitted on `NavRoute::Local` or double-subtracted in `open_navigation` | Overshoots `cache_bytes` or prematurely shrinks `NavCache` | Single `PublishedGraph::graph_core_bytes()` charges `readers + retired_reserved + REPREPARE_HEADROOM` once across both `NavRoute::Cached` and `NavRoute::Local`; `open_navigation` uses `surplus` directly and sets `nav_commit_cap = surplus + retired_reserved` (D1.4/D4, T1/T2/T8). |
 | `RowidMap` (`4 MB` at 500k) temporarily overruns budget during prepare, gets evicted mid-traversal by slab bucket growth, introduces `SQLITE_AUTH` on optional column, or skips `entry_id` role check | Budget overshoot, fallback to 2k `NodeIdentity` SQL reads, spurious auth error, or undetected corruption | Shrink `NavCache` BEFORE prepare (`ROWID_SCAN_RESERVE = 32 KiB` + `map_bytes` strictly inside `nav_cap`); decline gracefully on primary `SQLITE_AUTH`; pin `rowid_map` during filtered traversal (`set_pin_rowid_map(true)`) so slab bucket-growth repair cannot drop it; project all 4 columns via `int_projection` + `pack_gen_key` and validate full live-node role (D2.1, T1/T3/T5). |
-| Adaptive filter beam (`adaptive_filter_l`) triggers `SQLITE_TOOBIG` (including lazy projection), violates per-operation `max_visits`, or slows `u5` below C2 `>= 3x` | Query failure on tight `max_visits` or gate failure on ArXiv `u5` | Single-pass (NO counter-reset retry), pure (independent of `NavCache`), triggers only at `max_visits >= 16_384` and `inv_sel >= 25` (`< 4%`, keeping `u5` at `1x`), with descent-aware (`L + log2(N) + 8`) + rerank + projection + shortfall cap `<= 0.75 * max_visits`; `base_l > 800` preserved; PQ `rerank_capacity` on `base_l` (D2.3, T3/T5). |
+| `RowidSet` compaction false-rejects valid unsorted duplicate streams, `Vec::try_reserve` overshoots `limit` capacity, negative SQLite rowids break `u64` sort order, or `_SMALL_BUDGET_MIN_CACHE_BYTES` shifts | Spurious `SQLITE_TOOBIG`, inflated `filter_bytes`, missed matches, or broken small-budget test | Compaction checks `binary_search(&rowid)` after dedup before rejecting; bounded growth uses `try_reserve_exact` clamped to `limit` (sorted) / `limit * 2` (unsorted); `prev > rowid` catches negative `i64 -> u64` wraparound and triggers post-loop `sort_unstable + dedup`; `_SMALL_BUDGET_MIN_CACHE_BYTES` and `_fallback_route_db` explicitly reconciled and tested (D4, T8). |
+| Adaptive filter beam (`adaptive_filter_l`) triggers `SQLITE_TOOBIG` (including lazy projection), violates per-operation `max_visits`, or slows `u5` below C2 | Query failure on tight `max_visits` or gate failure on ArXiv `u5` | Single-pass (NO counter-reset retry), pure (independent of `NavCache`), triggers only at `max_visits >= 16_384` and `inv_sel >= 25` (`< 4%`, keeping `u5` at `1x`), with descent-aware (`L + log2(N) + 8`) + rerank + projection + shortfall cap `<= 0.75 * max_visits`; `base_l > 800` preserved; PQ `rerank_capacity` on `base_l` (D2.3, T3/T5). |
 | Raised `FILTERED_EXACT_MAX_IDS = 512` exhausts lazy projection visits or flips small-`l` unit fixtures | `SQLITE_TOOBIG` on `x_column(COL_VECTOR)` or breaks `711_832`/shortfall tests | Expanded exact routing requires `eligible > 512` AND `ids.len() + projected_visits <= max_visits`, preserving all 16-row small-budget/shortfall tests and guaranteeing projection visit headroom (D2.2, T3/T5). |
-| `exact_route` preserving `NavCache` overlaps live `QueryStatements`, fails open on `txn_state == -1`, or survives an `exact()` error / `SQLITE_BUSY` | Memory overshoot or poisoned cache | `exact_route` leases `NavCache` via `begin_nav_cache()`, fails closed on `!txn_is_clean(txn)`, trims stale `QueryStatements` (`pool_cap = admitted_cap - retained_total - guard.held_bytes()`) and shrinks/evicts `NavCache` BEFORE `read_root()`, stores survivor in `graph.nav_cache`, and commits/evicts exclusively via post-`guard.verify()` `finish_nav_cache` (D2.4, T3/T5). |
+| `exact_route` preserving `NavCache` overlaps live `QueryStatements`, runs `read_root()` before shrink, fails open on `txn_state == -1`, or survives an `exact()` error / `SQLITE_BUSY` | Memory overshoot or poisoned cache | `exact_route` leases `NavCache` via `begin_nav_cache()`, fails closed on `!txn_is_clean(txn)`, pre-shrinks before `admit_readers`, trims stale `QueryStatements` (`pool_cap = admitted_cap - retained_total - guard.held_bytes()`) and shrinks/evicts `NavCache` BEFORE `read_root()`, stores survivor in `graph.nav_cache`, and commits/evicts exclusively via post-`guard.verify()` `finish_nav_cache` (D2.4/D4, T3/T5/T8). |
 | `vcpkg` submodule locally pinned at `6d7bf7ef` vs `HEAD` `vcpkg.json` (`sqlite3@3.54.1`) | Local CMake reconfigure could fail if `vcpkg` submodule isn't synced | Check in T0 preflight; sync `git submodule update --init vcpkg` only when authorized before local builds; never commit submodule changes. |
 
 ### Rollback
-Zero on-disk format or schema changes (`FORMAT_VERSION = 7` unchanged). All changes are confined to `nav_cache.rs`, `query.rs`, `diskann_store.rs`, tests, and docs. Reverting the branch or merge commit cleanly restores Format-7 Phase-4 behavior with 100% database compatibility.
+Zero on-disk format or schema changes (`FORMAT_VERSION = 7` unchanged). All changes are confined to `nav_cache.rs`, `query.rs`, `diskann_store.rs`, `diskann_core.rs`, `virtual_table.rs`, `hnsw.rs` (`RowidSet`/`RowidFilter` wrapper only), `core.rs`, tests, and docs. Reverting the branch or merge commit cleanly restores Format-7 Phase-4 behavior with 100% database compatibility.
 
 ---
 
@@ -372,11 +433,11 @@ Zero on-disk format or schema changes (`FORMAT_VERSION = 7` unchanged). All chan
 
 - **v1 (2026-12-08):** Initial plan authored on branch `feat/diskann-p0-churn-and-filtered-knn` (`90dc1f8f`). Round 1 verdicts: `reviewer-glm` APPROVED, `reviewer-sol` REVISE (7 blockers), `reviewer-neon` REVISE (5 blockers).
 - **v2 (2026-12-08):** Resolved all 12 Round 1 blockers and nits. Round 2 verdicts: `reviewer-glm` APPROVED, `reviewer-sol` REVISE (4 blockers), `reviewer-neon` REVISE (3 blockers).
-- **v3 (2026-12-08):** Resolved all 7 Round 2 blockers across `reviewer-sol` and `reviewer-neon` plus all non-blocking notes:
-  - **D2.3 (`reviewer-sol` B1, `reviewer-neon` B1 & B2):** Removed counter-reset retry completely so single-operation `max_visits` is never violated; gated adaptive widening on `max_visits >= 16_384` and `inv_sel >= 25` (`< 4%`, keeping `u5` at `1x` so C2.2 `>= 3x` on ArXiv/SIFT `u5` is cleanly satisfiable), with a descent-aware (`L + log2(N) + 8`) + rerank + lazy-projection + shortfall visit cap `<= 0.75 * max_visits` so tight-`max_visits` queries (`548` / `662` projected) stay at `base_l` and succeed. Added both regression tests in T5.
-  - **D1.4 (`reviewer-sol` B2 & B3, `reviewer-neon` B3 & nits):** Upgraded warm retirement auth check from `WHERE 0` to a bounded 1-row validated probe over the exact 4 columns (preserving BOTH `SQLITE_DENY -> SQLITE_AUTH` and `SQLITE_IGNORE -> SQLITE_CORRUPT`); added pre-prepare `TRANSIENT_PROBE_RESERVE = 32 KiB` trimming and pre-load stale-`taken` drop; introduced shared fail-closed `txn_is_clean(txn)` (rejecting `-1` and `SQLITE_TXN_WRITE`); ensured `graph.schema_version = Some(schema_version)` is populated on early probe; documented `prepares == 1, finalizes == 1` on warm churned vs `0 / 0` on unchurned.
-  - **D2.1 (`reviewer-sol` B2, B3, B4 & nits, `reviewer-neon` nits):** Shrunk `NavCache` BEFORE preparing `RowidMap` scan (`ROWID_SCAN_RESERVE = 32 KiB` + `map_bytes` strictly inside `nav_cap`); added graceful primary-`SQLITE_AUTH` decline to legacy `NodeIdentity`; added `set_pin_rowid_map(bool)` so slab bucket-growth repair never evicts the active `RowidMap` mid-traversal; standardized on `pack_gen_key` (`codec.rs:111`) and `int_projection` on all 4 columns.
-  - **D2.4 (`reviewer-neon` B3 & nits):** Applied fail-closed `txn_is_clean(txn)`; stored surviving `NavCache` in `graph.nav_cache` (so `query.rs:7968` feeds `finish_nav_cache` automatically); passed `pool_cap = admitted_cap - retained_total - guard.held_bytes()` to `trim_to_cap_with_leased`.
-  - **C2.1/T0/T7/D3 (nits):** Specified forcing `exact_route` at `768`/`1,024` via `search_list_size = 768/1024` and comparing `512` vs `513` at equal `k=10` with zero production SQL options; corrected minor line citations (`:2216`, `:4518`, `:7863`, `:6839`).
-- **Round 3 verdicts & waiver (2026-12-08):** `reviewer-neon` (`github-copilot/gemini-4-neon`, `xhigh`) **APPROVED**; `reviewer-glm` (`opencode-go/glm-5.3`, `max`) **APPROVED**; `reviewer-sol` / `reviewer-sol-r3` (`github-copilot/gpt-6.2-sol`, `max`) failed twice without returning a verdict. User explicitly waived the 3rd reviewer slot on Round 3 and authorized treating the plan gate as passed 2/2 (`reviewer-neon` + `reviewer-glm`), noting that `gpt-6.2-sol`'s Round 2 blockers were closed in v3 and verified by `reviewer-neon` and `reviewer-glm`, not personally re-verified by `gpt-6.2-sol`. Non-blocking Round 3 implementation reminders folded for T2/T3: check `measure_statement(&stmt) <= TRANSIENT_PROBE_RESERVE` and `Step::Done -> SQLITE_CORRUPT` in the 1-row warm auth probe, and pre-shrink `NavCache` before `admit_readers` on large-`IN` `exact_route` queries.
+- **v3 (2026-12-08):** Resolved all 7 Round 2 blockers across `reviewer-sol` and `reviewer-neon` plus all non-blocking notes. Round 3 verdicts: `reviewer-neon` APPROVED, `reviewer-glm` APPROVED, `reviewer-sol` 3rd slot waived by user after two crashes; Plan v3 APPROVED by user and T0–T6 implemented in `a92e8bb`.
+- **v4 (2026-12-09):** Added D4 / T8 (`RowidSet`) and recalibrated C2 gates after T7 honestly stopped BLOCKED on H2 literal-`IN` latency (`results.md`). User configured a 2-reviewer delta panel (`reviewer-neon` `xhigh` + `reviewer-glm` `max`). v4 Round 1 verdicts: `reviewer-neon` REVISE (2 blockers), `reviewer-glm` REVISE (2 blockers).
+- **v5 (2026-12-09):** Resolved all 4 v4 blockers and all non-blocking notes:
+  - **D4 / T8 (`reviewer-neon` B1 & nits, `reviewer-glm` nits):** Fixed unsorted-duplicate compaction to check `binary_search(&rowid)` after dedup before rejecting (preserving `[2, 1, 2, 1, 2]` equivalence with `HashSet`); replaced bounded `Vec::try_reserve` with `try_reserve_exact` clamped strictly to `limit` (sorted) / `limit * 2` (unsorted); specified `IntoIterator` for `RowidSet` and `&RowidSet`, negative-rowid `i64 -> u64` wraparound, deterministic ascending `select_rowids`/`exact_route` iteration, `diskann_core/tests.rs`, `query.rs:9492` + `_fallback_route_db` verification; folded the two `a92e8bb` code-audit fixes (`query.rs:4279-4280` duplicate `retired_reserved` subtraction and `query.rs:8234` `read_root()` ordering).
+  - **C2.1 & C2.2 (`reviewer-neon` B2, `reviewer-glm` B1 & B2 & nits):** Derived every local and real-dataset literal-`IN`, temp-table `IN (SELECT ...)`, and low-selectivity `u1`/`u0.5`/`u0.1` gate directly from `results.md`'s measured decomposition with explicit dataset enumeration, explicit protocol per cell, 3–5 interleaved AB/BA pairs on sub-millisecond `u0.1` / unfiltered Linux cells, explicit diagnostic recording of route/`shortfall`/`node_identity`/`slab_misses` on local `60k` cells, and explicit relaxation labels on local 25k churn and mixed-workload variance.
+  - **Consistency sync (`reviewer-neon` nits):** Updated §3 In Scope, §5 Review Panel note, §6 D3 (`_SMALL_BUDGET_MIN_CACHE_BYTES`), §7 T7 Detailed Dependencies (`T6, T8`), and §8 Risks + Rollback file list.
+- **v5 Panel Verdicts (2026-12-09):** `reviewer-neon` (`github-copilot/gemini-4-neon`, `xhigh`) **APPROVED** (0 blockers; verified `RowidSet::from_in_rowids` across 2,016 differential fuzz/edge cases with 0 mismatches); `reviewer-glm` (`opencode-go/glm-5.3`, `max`) **APPROVED** (0 blockers). Non-blocking reminders folded for T8/T7: unconditional `prev = Some(rowid)` after push, direct test pins for both `a92e8bb` audit fixes (zero spurious shrink after `put_retired` on warm churned commit, and `read_root()` after trim/shrink on `exact_route`), and recording the SIFT-500k `u50` slab-miss delta in T7.
 

@@ -2209,7 +2209,7 @@ impl DiskAnnTable {
             })
             .ok_or_else(|| too_big("DiskANN result workspace overflow"))?;
         let filter_bytes = if let SearchFilter::In(ids) = filter {
-            checked_product(ids.capacity(), 64, "filter")?
+            checked_product(ids.capacity(), size_of::<u64>(), "filter")?
         } else {
             0
         };

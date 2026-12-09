@@ -17,7 +17,7 @@ use crate::hnsw::{Hnsw, Space};
 use crate::ops;
 use crate::vector_space::{DistanceType, VectorType};
 
-pub use crate::hnsw::{RowidFilter as SearchFilter, SearchResult};
+pub use crate::hnsw::{RowidFilter as SearchFilter, RowidSet, SearchResult};
 
 /// A vector encoded into the index's stored element type. Unmodified f32
 /// input is borrowed, so L2/IP insertions and queries do not copy it again.

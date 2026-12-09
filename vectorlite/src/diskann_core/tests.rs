@@ -248,7 +248,7 @@ fn real_graph_search_filter_delete_and_reinsert() {
     let mut store = populated();
     let results = search(&mut store, &config(), &[7.0, 0.0], 3, None, None).unwrap();
     assert_eq!(results[0], SearchResult::new(0.0, 7));
-    let filter = HashSet::from([17, 19]);
+    let filter = RowidSet::from_unsorted_vec(vec![17, 19]);
     let results = search(&mut store, &config(), &[7.0, 0.0], 2, None, Some(&filter)).unwrap();
     assert_eq!(
         results.iter().map(|r| r.rowid).collect::<Vec<_>>(),
@@ -283,7 +283,7 @@ fn rejected_live_nodes_still_bridge_filtered_search() {
         &[3.0, 0.0],
         1,
         None,
-        Some(&HashSet::from([3])),
+        Some(&RowidSet::from_unsorted_vec(vec![3])),
     )
     .unwrap();
     assert_eq!(results, vec![SearchResult::new(0.0, 3)]);
@@ -626,7 +626,7 @@ fn explicit_nonzero_frozen_root_keeps_native_zero_live_and_filterable() {
     store.starts = Some(vec![9]);
     store.set_neighbors(9, &[0]).unwrap();
     store.set_neighbors(0, &[9]).unwrap();
-    for filter in [None, Some(HashSet::from([7]))] {
+    for filter in [None, Some(RowidSet::from_unsorted_vec(vec![7]))] {
         assert_eq!(
             search(&mut store, &config(), &[7.0, 0.0], 1, None, filter.as_ref()).unwrap(),
             vec![SearchResult::new(0.0, 7)]
@@ -638,7 +638,7 @@ fn explicit_nonzero_frozen_root_keeps_native_zero_live_and_filterable() {
         &[7.0, 0.0],
         1,
         None,
-        Some(&HashSet::from([8])),
+        Some(&RowidSet::from_unsorted_vec(vec![8])),
     )
     .unwrap()
     .is_empty());
@@ -839,7 +839,7 @@ fn filtered_search_keeps_raw_provider_validation_and_cleanup_priority() {
             store.set_neighbors(0, &[bad, good]).unwrap();
             store.nodes.get_mut(&bad).unwrap().vector = invalid.clone();
             store.fail_cleanup_after_vector = cleanup.then_some(bad);
-            let filter = HashSet::from([1, 2]);
+            let filter = RowidSet::from_unsorted_vec(vec![1, 2]);
             let error =
                 search(&mut store, &config(), &[0.0, 0.0], 1, None, Some(&filter)).unwrap_err();
             assert_eq!(

@@ -2160,8 +2160,12 @@ def test_terminal_reprepare_failure_after_reader_use_is_fail_closed(tmp_path):
 _SMALL_BUDGET_OPTIONS = "degree=4,build_list_size=4,search_list_size=4,max_visits=4096"
 # T0 fixed baseline-derived minimum (16-row small-budget fixture; binding shape
 # "filter"). D6 freezes it: tests probe one byte below/at/above this constant
-# instead of re-deriving a per-artifact threshold.
-_SMALL_BUDGET_MIN_CACHE_BYTES = 711_832
+# instead of re-deriving a per-artifact threshold. T8 re-pins it after the
+# compact RowidSet filter: the 8-id IN list now charges 16 * 8 = 128 B of
+# filter storage instead of the HashSet's 14 * 64 = 896 B, so the binding
+# "filter" owner (and the "project" shape, which ties it) drops by 768 B:
+# 711,832 - 768 = 711,064. Measured on the Debug artifact at 711,063/711,064.
+_SMALL_BUDGET_MIN_CACHE_BYTES = 711_064
 _SMALL_BUDGET_CASES = [
     ("plain", dict(vector=[0, 0], k=2, l=4, project=False)),
     (
@@ -2400,10 +2404,12 @@ def _fallback_route_db(rows=16, deleted=15):
     """Churned fixture at the pinned minimum budget: the retired shape is declined.
 
     With retired entries present, the D3 load cannot be admitted inside the
-    zero reader allowance that the 711,832-byte budget leaves, so the whole
-    query keeps HEAD's three-table fallback reader. The ring adjacency makes the
-    deleted row's retired entry reachable (and therefore scored) within a small
-    effective L, which the retirement-tamper pins below rely on.
+    zero reader allowance that the pinned 711,064-byte budget leaves (T8
+    lowered it by the 768-byte RowidSet filter charge, which only tightens this
+    head), so the whole query keeps HEAD's three-table fallback reader. The ring
+    adjacency makes the deleted row's retired entry reachable (and therefore
+    scored) within a small effective L, which the retirement-tamper pins below
+    rely on.
     """
     db = open_db()
     try:
