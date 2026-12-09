@@ -24,14 +24,15 @@ use crate::diskann_quant::{
 };
 use crate::diskann_store::codec::{
     blob_projection, bounded_blob, checked_id, checked_product, corrupt, decode_u32_ids,
-    decode_vector_into, gen_key_bounds, nonnegative, normalize_input, pack_gen_key, reserve,
-    too_big, with_decoded_vector,
+    decode_vector_into, gen_key_bounds, int_projection, nonnegative, normalize_input, pack_gen_key,
+    reserve, too_big, with_decoded_vector,
 };
 // The navigation cache owns the one canonical definition of both geometry types
 // and of the mutation stamp, so `CacheKey`/`NavCache` and this adapter can never
 // drift apart (D2/D3).
 use crate::diskann_store::nav_cache::{
-    CacheKey, CodeSlabs, NavCache, ShadowStamp, ADJ_ENTRY_OVERHEAD, SLAB_ENTRY_OVERHEAD,
+    CacheKey, CodeSlabs, NavCache, RetiredBitmap, RowidMap, ShadowStamp, ADJ_ENTRY_OVERHEAD,
+    SLAB_ENTRY_OVERHEAD,
 };
 use crate::diskann_store::{
     generation_sql, metadata_sql, AnchorLease, DiskAnnTable, Generation, LazyProjection, Metadata,
@@ -84,6 +85,23 @@ const MEMOIZED_BULK_THRESHOLD: usize = 1_500_000;
 /// Retained bytes of one uncached streaming slab reader: the current slab's
 /// scratch plus its live BLOB handle or SQL statement VM.
 const STREAMING_RETAINED_BYTES: usize = SLAB_MAX_BYTES + SLAB_READER_OVERHEAD;
+/// Pre-prepare upper bound for the bounded 1-row warm retirement authentication
+/// probe. The probe is prepared only after the cache entry has been trimmed so
+/// this reserve still fits the post-floor head.
+const TRANSIENT_PROBE_RESERVE: usize = 32 * 1024;
+/// Pre-prepare upper bound for the four-column lazy rowid map scan.
+const ROWID_SCAN_RESERVE: usize = 32 * 1024;
+/// Calibrated filtered `exact_route` cutoff: a `rowid IN` set of at most this
+/// many ids runs the exact point probes instead of a filtered graph traversal
+/// whenever the visit budget can cover every probe and projection.
+const FILTERED_EXACT_MAX_IDS: usize = 512;
+/// Largest effective search list the low-selectivity adaptive beam may choose.
+const ADAPTIVE_FILTER_MAX_L: usize = 800;
+/// Largest multiplicative widening the low-selectivity adaptive beam may apply.
+const ADAPTIVE_FILTER_MAX_SCALE: usize = 6;
+/// Adaptive widening is disabled below this per-operation visit cap, so tight
+/// `max_visits` fixtures always keep their exact `base_l` behaviour.
+const ADAPTIVE_FILTER_MIN_MAX_VISITS: usize = 16_384;
 
 // --- debug-only adapter instrumentation ---
 //
@@ -131,6 +149,12 @@ mod instrumentation {
     static RETIRED_ADMISSIONS: AtomicU64 = AtomicU64::new(0);
     /// Operations whose retired set could not be admitted (whole-query fallback).
     static RETIRED_FALLBACKS: AtomicU64 = AtomicU64::new(0);
+    /// Graph operations served from a cached, authenticated RetiredBitmap.
+    static RETIRED_CACHE_HITS: AtomicU64 = AtomicU64::new(0);
+    /// Filtered quantized operations served from a cached RowidMap.
+    static ROWID_MAP_HITS: AtomicU64 = AtomicU64::new(0);
+    /// RowidMap scans admitted into the navigation cache.
+    static ROWID_MAP_LOADS: AtomicU64 = AtomicU64::new(0);
     /// Retired-entry set size resolved by the most recent graph-route query
     /// (zero when no member exists, the count when the set fell back).
     static RETIRED_SIZE: AtomicU64 = AtomicU64::new(0);
@@ -321,6 +345,9 @@ mod instrumentation {
             super::Verb::Setup => &SETUP_READS,
             super::Verb::RetiredAdmission => &RETIRED_ADMISSIONS,
             super::Verb::RetiredFallback => &RETIRED_FALLBACKS,
+            super::Verb::RetiredCacheHit => &RETIRED_CACHE_HITS,
+            super::Verb::RowidMapHit => &ROWID_MAP_HITS,
+            super::Verb::RowidMapLoad => &ROWID_MAP_LOADS,
             super::Verb::Decision => &DECISION_READS,
             super::Verb::Expansion => &EXPANSIONS,
             super::Verb::Scored => &SCORED_CANDIDATES,
@@ -464,6 +491,12 @@ mod instrumentation {
         POINT_SLOT_NODE_SCORE.store(0, Ordering::Relaxed);
         POINT_SLOT_RERANK_POINT.store(0, Ordering::Relaxed);
     }
+    /// Zeroes the retired-cache and rowid-map counters with the others.
+    pub(super) fn reset_retired_map_counters() {
+        RETIRED_CACHE_HITS.store(0, Ordering::Relaxed);
+        ROWID_MAP_HITS.store(0, Ordering::Relaxed);
+        ROWID_MAP_LOADS.store(0, Ordering::Relaxed);
+    }
     /// Reports single-table NodeIdentity executions.
     ///
     /// Debug builds only; release artifacts export no instrumentation.
@@ -498,6 +531,27 @@ mod instrumentation {
     #[no_mangle]
     pub extern "C" fn vectorlite_test_retired_size() -> u64 {
         RETIRED_SIZE.load(Ordering::Relaxed)
+    }
+    /// Reports graph operations served from a cached RetiredBitmap.
+    ///
+    /// Debug builds only; release artifacts export no instrumentation.
+    #[no_mangle]
+    pub extern "C" fn vectorlite_test_retired_cache_hits() -> u64 {
+        RETIRED_CACHE_HITS.load(Ordering::Relaxed)
+    }
+    /// Reports filtered quantized operations served from a cached RowidMap.
+    ///
+    /// Debug builds only; release artifacts export no instrumentation.
+    #[no_mangle]
+    pub extern "C" fn vectorlite_test_rowid_map_hits() -> u64 {
+        ROWID_MAP_HITS.load(Ordering::Relaxed)
+    }
+    /// Reports RowidMap scans admitted into the navigation cache.
+    ///
+    /// Debug builds only; release artifacts export no instrumentation.
+    #[no_mangle]
+    pub extern "C" fn vectorlite_test_rowid_map_loads() -> u64 {
+        ROWID_MAP_LOADS.load(Ordering::Relaxed)
     }
     /// Reports post-processing decision reads.
     ///
@@ -905,6 +959,12 @@ enum Verb {
     Setup,
     RetiredAdmission,
     RetiredFallback,
+    /// Noted when a warm navigation-cache entry supplies the certified bitmap.
+    RetiredCacheHit,
+    /// Noted once per filtered quantized query served by the cached RowidMap.
+    RowidMapHit,
+    /// Noted when a RowidMap scan is admitted into the navigation cache.
+    RowidMapLoad,
     // Noted only from Debug-only phase instrumentation, so it is never
     // constructed by a release build.
     #[cfg_attr(not(debug_assertions), allow(dead_code))]
@@ -972,6 +1032,7 @@ fn note_point_slot(with_current: bool) {
 pub(crate) fn reset_query_counters() {
     instrumentation::reset_memused_samples();
     instrumentation::reset_quant_counters();
+    instrumentation::reset_retired_map_counters();
     // All eight D7 navigation-cache counters, so one native measurement covers
     // exactly one operation (D7).
     instrumentation::reset_nav_cache_counters();
@@ -1202,10 +1263,23 @@ impl PendingSetupStmts {
     /// Offers each staged statement inside `cursor` and admits it within the
     /// pool's `admitted_cap`, finalizing anything that does not fit (D3.3 P5).
     fn commit(&mut self, pool: &mut QueryStatements, cursor: &mut ReaderAllowance) {
-        for item in self.items.drain(..) {
+        for mut item in self.items.drain(..) {
             let Some(statement) = item.statement else {
                 continue;
             };
+            // A transparent reprepare during the read can move the compiled
+            // footprint after the admission sample. Re-measure it here so the
+            // retained record carries the counter and bytes it will be reused
+            // with; an unmeasurable statement is finalized instead.
+            let current = statement.reprepares();
+            if current != item.reprepares {
+                let Some(bytes) = statement.memory_used() else {
+                    let _ = statement.finish();
+                    continue;
+                };
+                item.bytes = bytes;
+                item.reprepares = current;
+            }
             if cursor.offer_non_closing(Some(item.bytes)).is_none() {
                 let _ = statement.finish();
                 continue;
@@ -2566,7 +2640,9 @@ fn node_identity_of(
     }
     let entry = entry.ok_or_else(|| corrupt("DiskANN query node entry ID missing"))?;
     let rowid = rowid.ok_or_else(|| corrupt("DiskANN query node rowid missing"))?;
-    if retired.contains(entry) {
+    let native =
+        u32::try_from(id).map_err(|_| corrupt("DiskANN query local ID exceeds generation"))?;
+    if retired.contains_native(native) {
         Ok((NodeState::Deleted, None, Some(entry)))
     } else {
         Ok((NodeState::Live, Some(rowid), Some(entry)))
@@ -2923,12 +2999,14 @@ fn rerank_point_of(
     }
     let created = nonnegative(statement, 5, "query creation revision")?;
     let retired_revision = optional_id(statement, 6, "query retirement revision")?;
+    let native =
+        u32::try_from(id).map_err(|_| corrupt("DiskANN query local ID exceeds generation"))?;
     // Intervals first, then exact agreement with the retire-maintained set, so a
     // retired navigation bridge stays readable but is never returned.
     let state = fast_retirement_state(
         created,
         retired_revision,
-        retired.contains(entry),
+        retired.contains_native(native),
         generation.source_revision,
         revision,
     )?;
@@ -3199,35 +3277,51 @@ type QueryOutcome = (Vec<SearchResult>, QueryProjection);
 enum Retired {
     /// The invariant count was zero: every state-0 node is live, no reads.
     Empty,
-    /// Sorted entry IDs and the sorted native local ids they occupy, admitted
-    /// through the reader allowance; bytes are pinned.
+    /// A dense `N/8`-byte authenticated bitmap, admitted either from the warm
+    /// navigation cache (`from_cache`) or from the cold decoupled loader.
     Admitted {
-        ids: Vec<u64>,
-        native_ids: Vec<u32>,
-        bytes: usize,
+        bitmap: RetiredBitmap,
+        from_cache: bool,
     },
     /// The set could not be admitted: the whole query uses the three-table path.
     Unavailable,
 }
 impl Retired {
-    fn contains(&self, entry: u64) -> bool {
-        match self {
-            Self::Empty => false,
-            Self::Admitted { ids, .. } => ids.binary_search(&entry).is_ok(),
-            Self::Unavailable => false,
-        }
-    }
     /// Whether this native local id is a retired navigation bridge.
     ///
-    /// A quantized traversal decides liveness in RAM from this set, so the
-    /// unfiltered route needs no per-candidate SQL read at all. The ids are
-    /// sorted and duplicate-free (both proven by `load_retired`), so one binary
-    /// search answers membership exactly.
+    /// The loader proves the bitmap is dense, unique and inside the published
+    /// population, so one O(1) bit lookup answers membership exactly.
     fn contains_native(&self, native: u32) -> bool {
         match self {
             Self::Empty => false,
-            Self::Admitted { native_ids, .. } => native_ids.binary_search(&native).is_ok(),
+            Self::Admitted { bitmap, .. } => bitmap.contains_native(native),
             Self::Unavailable => false,
+        }
+    }
+    fn retained_bytes(&self) -> usize {
+        match self {
+            Self::Admitted { bitmap, .. } => bitmap.retained_bytes(),
+            _ => 0,
+        }
+    }
+    fn is_from_cache(&self) -> bool {
+        matches!(
+            self,
+            Self::Admitted {
+                from_cache: true,
+                ..
+            }
+        )
+    }
+    /// Takes the bitmap for the navigation-cache commit; membership is no longer
+    /// consulted after the traversal and rerank completed.
+    fn take_bitmap(&mut self) -> Option<RetiredBitmap> {
+        match std::mem::replace(self, Self::Empty) {
+            Self::Admitted { bitmap, .. } => Some(bitmap),
+            other => {
+                *self = other;
+                None
+            }
         }
     }
     fn is_unavailable(&self) -> bool {
@@ -3245,6 +3339,10 @@ struct PublishedGraph<'a, 'f> {
     readers: Readers,
     decode: Vec<f32>,
     retired: Retired,
+    /// Bytes charged to the retired bitmap for the copied core allowance. It is
+    /// separate from `readers.pinned_total` so the bitmap is subtracted exactly
+    /// once on both `NavRoute::Cached` and `NavRoute::Local`.
+    retired_reserved: usize,
     /// True when the retired set could not be admitted: every traversal read
     /// uses the three-table scalar path so eligibility never weakens.
     fallback: bool,
@@ -3261,6 +3359,11 @@ struct PublishedGraph<'a, 'f> {
     nav_cache: Option<NavCache>,
     /// Byte ceiling this entry was shrunk to; every lazy admission honours it.
     nav_cap: usize,
+    /// Total navigation-cache ceiling the operation may commit (including a
+    /// retirement bitmap that is currently leased into `retired`).
+    nav_commit_cap: usize,
+    /// Whether the cached RowidMap hit was already noted for this operation.
+    rowid_map_hit_noted: bool,
     /// The SQL filter set the quantized traversal serves. With a set, both the
     /// scored batch and `rowid()` resolve the real public rowid so core's
     /// `filter.contains` decision stays exact; without one, liveness is decided in
@@ -3296,6 +3399,46 @@ struct PublishedGraph<'a, 'f> {
 }
 
 impl<'a, 'f> PublishedGraph<'a, 'f> {
+    /// Copied core allowance: readers and the retired bitmap are disjoint from
+    /// `REPREPARE_HEADROOM`, and both are charged exactly once on every route.
+    fn graph_core_bytes(&self) -> usize {
+        self.budget.core_bytes(
+            self.readers
+                .admitted_total()
+                .saturating_add(self.retired_reserved),
+        )
+    }
+
+    /// Notes the cached-RowidMap hit once per operation.
+    fn note_rowid_map_hit(&mut self) {
+        if !self.rowid_map_hit_noted {
+            self.rowid_map_hit_noted = true;
+            note(Verb::RowidMapHit);
+        }
+    }
+
+    /// O(1) filter hint from the resident RowidMap, excluding retired bridges.
+    fn rowid_map_hint(&mut self, id: u64, set: &HashSet<u64>) -> Option<u64> {
+        self.nav_cache.as_ref().and_then(NavCache::rowid_map)?;
+        self.note_rowid_map_hit();
+        let local = u32::try_from(id).ok()?;
+        if self.retired.contains_native(local) {
+            return None;
+        }
+        self.nav_cache
+            .as_ref()
+            .and_then(NavCache::rowid_map)
+            .and_then(|map| map.get(local))
+            .filter(|rowid| set.contains(rowid))
+    }
+
+    /// Releases the filtered traversal's RowidMap pin after search completion.
+    fn clear_rowid_map_pin(&mut self) {
+        if let Some(cache) = self.nav_cache.as_mut() {
+            cache.set_pin_rowid_map(false);
+        }
+    }
+
     /// Prepares and measures only the route's needed readers against the shared
     /// admission cursor, in priority order.
     ///
@@ -3983,7 +4126,8 @@ impl<'a, 'f> PublishedGraph<'a, 'f> {
         config: &mut GraphConfig,
         normalized: &[f32],
         count: usize,
-        effective_l: usize,
+        base_l: usize,
+        search_l: usize,
         core_floor: Option<usize>,
         force_blob_open_fail: bool,
         header: Option<&CodeHeader>,
@@ -4004,7 +4148,7 @@ impl<'a, 'f> PublishedGraph<'a, 'f> {
                     normalized,
                     root_payload,
                     count,
-                    effective_l,
+                    base_l,
                     core_floor,
                     force_blob_open_fail,
                 )?,
@@ -4012,7 +4156,7 @@ impl<'a, 'f> PublishedGraph<'a, 'f> {
                     normalized,
                     root_payload,
                     count,
-                    effective_l,
+                    base_l,
                     core_floor,
                     force_blob_open_fail,
                 )?,
@@ -4030,7 +4174,7 @@ impl<'a, 'f> PublishedGraph<'a, 'f> {
             _ => None,
         };
         let search =
-            diskann_core::search_candidates(self, config, normalized, count, override_l, set);
+            diskann_core::search_candidates(self, config, normalized, count, Some(search_l), set);
         // Explicit cleanup on BOTH paths: the BLOB handle, the SQL slab
         // statement and every resident code byte are released before the rerank
         // reads any canonical row.
@@ -4063,11 +4207,13 @@ impl<'a, 'f> PublishedGraph<'a, 'f> {
         identity: &NavIdentity,
         query: &[f32],
         count: usize,
-        effective_l: usize,
+        base_l: usize,
         eligible: usize,
         surplus: usize,
         core_floor: usize,
         force_blob_open_fail: bool,
+        early_probe: Option<(Option<i64>, Option<i64>)>,
+        retired_count: u64,
         pending: &mut PendingSetupStmts,
     ) -> Result<NavRoute<'a>> {
         let mut taken = taken;
@@ -4082,24 +4228,34 @@ impl<'a, 'f> PublishedGraph<'a, 'f> {
         }
         // The two cache-key probes run once, inside the open anchor. Only a
         // primary SQLITE_AUTH degrades; every other status propagates verbatim
-        // after the taken entry is released.
-        let data_version = match read_data_version(self.table, self.retain, pending) {
-            Ok(value) => value,
-            Err(error) => {
-                evict_nav_cache(taken.take());
-                return Err(error);
-            }
-        };
-        let schema_version = match read_schema_version(self.table, self.retain, pending) {
-            Ok(value) => value,
-            Err(error) => {
-                evict_nav_cache(taken.take());
-                return Err(error);
+        // after the taken entry is released. An early warm-retirement probe that
+        // already read them is reused verbatim, so the same operation never
+        // prepares the two pragmas twice.
+        let (data_version, schema_version) = match early_probe {
+            Some(probed) => probed,
+            None => {
+                let data_version = match read_data_version(self.table, self.retain, pending) {
+                    Ok(value) => value,
+                    Err(error) => {
+                        evict_nav_cache(taken.take());
+                        return Err(error);
+                    }
+                };
+                let schema_version = match read_schema_version(self.table, self.retain, pending) {
+                    Ok(value) => value,
+                    Err(error) => {
+                        evict_nav_cache(taken.take());
+                        return Err(error);
+                    }
+                };
+                (data_version, schema_version)
             }
         };
         // The lazy projection's fast-path mid-cursor guard re-steps this exact
         // value later, so it is captured here instead of being read twice.
-        self.schema_version = schema_version;
+        if schema_version.is_some() {
+            self.schema_version = schema_version;
+        }
         let (Some(data_version), Some(schema_version)) = (data_version, schema_version) else {
             // A host authorizer denied a probe: cross-query caching is off for
             // this operation, which still succeeds through Format 6.
@@ -4109,21 +4265,19 @@ impl<'a, 'f> PublishedGraph<'a, 'f> {
                 read_root(self.table, &self.generation)?,
             ));
         };
-        let current_key = CacheKey {
-            instance_id: identity.instance_id,
-            generation_id: self.generation.generation_id,
-            source_revision: self.generation.source_revision,
-            // A published generation always stores its source hash: the schema
-            // requires it for state 1 and read_generation validates it.
-            source_hash: self.generation.source_hash.unwrap_or_default(),
-            config_hash: self.generation.config_hash,
-            total_count: self.generation.total_count,
-            root_local_id: self.generation.root_local_id.unwrap_or_default(),
-            total_changes: identity.total_changes,
-            shadow_stamp: identity.shadow_stamp,
+        let current_key = navigation_key(
+            identity,
+            &self.generation,
             data_version,
             schema_version,
-        };
+            retired_count,
+        );
+        // The retirement bitmap is leased into `self.retired` during the
+        // traversal, so its bytes are reserved out of the cache ceilings now.
+        // The cache may only fill with slabs/adjacency/RowidMap up to the rest,
+        // which is what keeps the post-commit total inside `surplus`.
+        self.nav_commit_cap = surplus;
+        let cache_surplus = surplus.saturating_sub(self.retired_reserved);
         // The cache geometry follows the PUBLISHED generation's quantization,
         // not the table declaration: a maintenance override may have switched
         // the serving graph between quantized and exact FP32 traversal.
@@ -4134,14 +4288,21 @@ impl<'a, 'f> PublishedGraph<'a, 'f> {
             &mut taken,
             &current_key,
             unquantized_table,
-            surplus,
+            cache_surplus,
             count,
-            effective_l,
+            base_l,
             eligible,
         )?;
         if let Some((nav_cap, r_cap)) = warm {
             note(Verb::NavCacheHit);
-            let cache = taken.take().expect("a warm hit takes the entry");
+            let mut cache = taken.take().expect("a warm hit takes the entry");
+            ensure_rowid_map(
+                self.table,
+                &self.generation,
+                self.filter,
+                &mut cache,
+                nav_cap,
+            )?;
             // A quantized entry rebuilds only the per-query scorer: the frozen
             // root encoding and the parsed parameters come from the cache, and no
             // root, header or parameter read happens at all.
@@ -4173,6 +4334,11 @@ impl<'a, 'f> PublishedGraph<'a, 'f> {
             };
             self.nav_cache = Some(cache);
             self.nav_cap = nav_cap;
+            if self.filter.is_some() {
+                if let Some(cache) = self.nav_cache.as_mut() {
+                    cache.set_pin_rowid_map(true);
+                }
+            }
             // An adjacency-only entry keeps the exact FP32 traversal but still
             // hands the core exactly the floor its cache does not occupy.
             return Ok(NavRoute::Cached(traversal, core_floor));
@@ -4183,7 +4349,12 @@ impl<'a, 'f> PublishedGraph<'a, 'f> {
         let root_payload = read_root(self.table, &self.generation)?;
         if unquantized_table {
             // quantization=none stores no codes at all: adjacency only.
-            return Ok(self.cold_unquantized_cache(current_key, surplus, core_floor, root_payload));
+            return Ok(self.cold_unquantized_cache(
+                current_key,
+                cache_surplus,
+                core_floor,
+                root_payload,
+            ));
         }
         // A quantized table validates the header and the trailing-slab geometry
         // exactly once, then decides from the header alone (D5).
@@ -4193,7 +4364,8 @@ impl<'a, 'f> PublishedGraph<'a, 'f> {
             // A valid one-row kind-0 overflow fallback: adjacency only, and
             // Format 6 never reads a code slab for it either. The validated header
             // still travels on so the operation-local path never re-reads it.
-            let route = self.cold_unquantized_cache(current_key, surplus, core_floor, root_payload);
+            let route =
+                self.cold_unquantized_cache(current_key, cache_surplus, core_floor, root_payload);
             return Ok(match route {
                 NavRoute::Local(None, payload) => NavRoute::Local(Some(header), payload),
                 other => other,
@@ -4202,7 +4374,7 @@ impl<'a, 'f> PublishedGraph<'a, 'f> {
         let Some(payload) = root_payload.as_deref() else {
             return Ok(NavRoute::Local(Some(header), root_payload));
         };
-        let r_cap = rerank_capacity(header.effective_kind, count, effective_l, eligible)?;
+        let r_cap = rerank_capacity(header.effective_kind, count, base_l, eligible)?;
         if r_cap == 0 {
             return Ok(NavRoute::Local(Some(header), root_payload));
         }
@@ -4211,7 +4383,7 @@ impl<'a, 'f> PublishedGraph<'a, 'f> {
         let query_fixed = quant_lut_bytes(&header)?
             .saturating_add(top_r_bytes(r_cap)?)
             .saturating_add(STREAMING_RETAINED_BYTES);
-        let nav_cap = surplus.saturating_sub(query_fixed);
+        let nav_cap = cache_surplus.saturating_sub(query_fixed);
         let setup_peak =
             setup_peak_bytes(&header, r_cap).map_err(|error| too_big(error.to_string()))?;
         let build_peak = CachedQuantParams::build_peak_bytes(&header, r_cap)
@@ -4221,8 +4393,8 @@ impl<'a, 'f> PublishedGraph<'a, 'f> {
         // Every cold gate is decided BEFORE the parameter block is read, and the
         // validated header travels on so the operation-local setup never repeats
         // the header or trailing-slab reads.
-        if setup_peak > surplus
-            || build_peak > surplus
+        if setup_peak > cache_surplus
+            || build_peak > cache_surplus
             || base
                 .saturating_add(SLAB_MAX_BYTES)
                 .saturating_add(SLAB_ENTRY_OVERHEAD)
@@ -4253,7 +4425,8 @@ impl<'a, 'f> PublishedGraph<'a, 'f> {
         let first_code_slab = 1u32
             .checked_add(header.param_chunks)
             .ok_or_else(|| corrupt("DiskANN code slab key overflow"))?;
-        let cache = NavCache::new_quantized(current_key, header, first_code_slab, layout, params);
+        let mut cache =
+            NavCache::new_quantized(current_key, header, first_code_slab, layout, params);
         // Defense in depth: the retained base must still fit the slice it was
         // admitted against before anything is attached to the traversal.
         if cache
@@ -4264,6 +4437,13 @@ impl<'a, 'f> PublishedGraph<'a, 'f> {
         {
             return Ok(NavRoute::Local(Some(header), root_payload));
         }
+        ensure_rowid_map(
+            self.table,
+            &self.generation,
+            self.filter,
+            &mut cache,
+            nav_cap,
+        )?;
         let Some((_, _, _, params)) = cache.quant_params() else {
             return Ok(NavRoute::Local(Some(header), root_payload));
         };
@@ -4291,6 +4471,11 @@ impl<'a, 'f> PublishedGraph<'a, 'f> {
         };
         self.nav_cache = Some(cache);
         self.nav_cap = nav_cap;
+        if self.filter.is_some() {
+            if let Some(cache) = self.nav_cache.as_mut() {
+                cache.set_pin_rowid_map(true);
+            }
+        }
         Ok(NavRoute::Cached(Some(traversal), core_floor))
     }
     /// Scores one batch from the warm navigation cache's slabs (D6.2).
@@ -4530,10 +4715,7 @@ impl<'a, 'f> PublishedGraph<'a, 'f> {
         }
         let metric = build_metric(self.table.space().distance_type)?;
         let dimension = self.table.space().dim;
-        let post_reader_core = self
-            .budget
-            .core_bytes(self.readers.admitted_total())
-            .saturating_sub(self.reserved_tier_b);
+        let post_reader_core = self.graph_core_bytes().saturating_sub(self.reserved_tier_b);
         let quant_surplus = post_reader_core.saturating_sub(core_floor);
         let eligible = usize::try_from(self.generation.eligible_count)
             .map_err(|_| too_big("DiskANN eligible population overflow"))?;
@@ -4715,6 +4897,14 @@ impl<'a, 'f> PublishedGraph<'a, 'f> {
                 |state: NodeState, rowid: u64, entry: u64, vector: StoredVector<'_>| {
                     if state != NodeState::Live {
                         return Ok(());
+                    }
+                    // Authoritative D10 membership check: a tampered or stale
+                    // navigation hint can never return a rowid outside the
+                    // caller's filter even if it reached top-R.
+                    if let SearchFilter::In(set) = filter {
+                        if !set.contains(&rowid) {
+                            return Ok(());
+                        }
                     }
                     let vector = vector
                         .validate(dimension)
@@ -5971,6 +6161,14 @@ fn read_root(table: &DiskAnnTable, generation: &Generation) -> Result<Option<Vec
     Ok(record.frozen_vector)
 }
 
+/// Whether the connection is outside an uncommitted write transaction.
+///
+/// `-1` means the host could not report a state, which fails closed exactly like
+/// `SQLITE_TXN_WRITE`: no cached navigation state may be probed or committed.
+fn txn_is_clean(txn: c_int) -> bool {
+    txn == ffi::SQLITE_TXN_NONE as c_int || txn == ffi::SQLITE_TXN_READ as c_int
+}
+
 /// Whether this operation may probe the navigation cache at all (D2.2/D5).
 ///
 /// Every clause must hold before either cache-key pragma is prepared: a real
@@ -5989,10 +6187,204 @@ fn nav_cache_allowed(
     let Some(floor) = floor else {
         return false;
     };
-    post_reader_core > floor
-        && !forced_off
-        && leased
-        && (txn == ffi::SQLITE_TXN_NONE as c_int || txn == ffi::SQLITE_TXN_READ as c_int)
+    post_reader_core > floor && !forced_off && leased && txn_is_clean(txn)
+}
+
+/// The canonical key one navigation-cache entry is tagged with.
+fn navigation_key(
+    identity: &NavIdentity,
+    generation: &Generation,
+    data_version: i64,
+    schema_version: i64,
+    retired_count: u64,
+) -> CacheKey {
+    CacheKey {
+        instance_id: identity.instance_id,
+        generation_id: generation.generation_id,
+        source_revision: generation.source_revision,
+        // A published generation always stores its source hash: the schema
+        // requires it for state 1 and read_generation validates it.
+        source_hash: generation.source_hash.unwrap_or_default(),
+        config_hash: generation.config_hash,
+        total_count: generation.total_count,
+        root_local_id: generation.root_local_id.unwrap_or_default(),
+        total_changes: identity.total_changes,
+        shadow_stamp: identity.shadow_stamp,
+        data_version,
+        schema_version,
+        retired_count,
+    }
+}
+
+/// Authenticates one warmed retirement bitmap with a bounded 1-row probe.
+///
+/// The probe runs the exact four retirement columns through the host authorizer
+/// and the same typed validation as the cold loader, so `SQLITE_DENY` still
+/// fails closed with `SQLITE_AUTH` at prepare time and `SQLITE_IGNORE` masks a
+/// column to NULL and fails closed with `SQLITE_CORRUPT`. A statement whose
+/// measurement exceeds the reserved transient budget is declined (the caller
+/// falls back to the cold loader) rather than admitted outside the envelope.
+fn warm_retired_probe(
+    table: &DiskAnnTable,
+    generation: &Generation,
+    bitmap: &RetiredBitmap,
+) -> Result<bool> {
+    let mut statement = table.connection().prepare(&format!(
+        "SELECT r.entry_id,r.native_local_id,n.native_local_id,n.state FROM {} r LEFT JOIN {} n ON n.generation_id=r.generation_id AND n.entry_id=r.entry_id WHERE r.generation_id=?1 ORDER BY r.entry_id LIMIT 1",
+        table.names().generation_retired,
+        table.names().graph_nodes
+    ))?;
+    let Some(measured) = measure_statement(&statement) else {
+        let _ = statement.finish();
+        return Ok(false);
+    };
+    if measured > TRANSIENT_PROBE_RESERVE {
+        let _ = statement.finish();
+        return Ok(false);
+    }
+    let outcome = (|| {
+        statement.bind_i64(1, checked_id(generation.generation_id)?)?;
+        if statement.step()? != Step::Row {
+            return Err(corrupt("DiskANN retirement probe returned no row"));
+        }
+        let entry = nonnegative(&statement, 0, "retired entry ID")?;
+        let native = nonnegative(&statement, 1, "retired native local ID")?;
+        let published = optional_id(&statement, 2, "retired graph native local ID")?;
+        let state = optional_id(&statement, 3, "retired graph state")?;
+        if entry == 0
+            || published != Some(native)
+            || state != Some(0)
+            || native >= generation.total_count
+        {
+            return Err(corrupt(
+                "DiskANN retirement probe disagrees with the published graph node",
+            ));
+        }
+        let native = u32::try_from(native)
+            .map_err(|_| corrupt("DiskANN retired native local ID exceeds u32"))?;
+        if !bitmap.contains_native(native) {
+            return Err(corrupt(
+                "DiskANN cached retirement bitmap disagrees with storage",
+            ));
+        }
+        if statement.step()? != Step::Done {
+            return Err(corrupt("DiskANN retirement probe is not unique"));
+        }
+        Ok(())
+    })();
+    finish(statement, outcome)?;
+    Ok(true)
+}
+
+/// Whether one prepared scan error is the optional projection's auth denial.
+fn is_auth_error(error: &IndexError) -> bool {
+    error.code & 0xff == ffi::SQLITE_AUTH as i32
+}
+
+/// Lazily scans and admits the dense native-local-id to public-rowid map.
+///
+/// Runs only for a filtered quantized graph route. The cache is shrunk BEFORE
+/// the scan is prepared, so `retained + statement + map` stays inside `nav_cap`
+/// at every instant. A primary `SQLITE_AUTH` on the optional scan declines the
+/// map and leaves the legacy `NodeIdentity` reader in charge; every other error
+/// propagates verbatim.
+fn ensure_rowid_map(
+    table: &DiskAnnTable,
+    generation: &Generation,
+    filter: Option<&HashSet<u64>>,
+    cache: &mut NavCache,
+    nav_cap: usize,
+) -> Result<()> {
+    if filter.is_none() || cache.rowid_map().is_some() || generation.total_count == 0 {
+        return Ok(());
+    }
+    let map_bytes = RowidMap::estimated_bytes(generation.total_count)
+        .map_err(|error| too_big(error.to_string()))?;
+    let base = cache.base_bytes();
+    if map_bytes > nav_cap / 2
+        || base
+            .saturating_add(map_bytes)
+            .saturating_add(SLAB_MAX_BYTES)
+            .saturating_add(SLAB_ENTRY_OVERHEAD)
+            > nav_cap
+        || base
+            .saturating_add(map_bytes)
+            .saturating_add(ROWID_SCAN_RESERVE)
+            > nav_cap
+    {
+        return Ok(());
+    }
+    let pre_scan_target = nav_cap
+        .saturating_sub(map_bytes)
+        .saturating_sub(ROWID_SCAN_RESERVE);
+    if !cache.shrink_to(pre_scan_target) {
+        return Ok(());
+    }
+    let last = u32::try_from(generation.total_count - 1)
+        .map_err(|_| corrupt("DiskANN generation population exceeds u32"))?;
+    let sql = format!(
+        "SELECT {},{},{},{} FROM {} WHERE node_key BETWEEN ?1 AND ?2 ORDER BY node_key",
+        int_projection("native_local_id"),
+        int_projection("entry_id"),
+        int_projection("public_rowid"),
+        int_projection("state"),
+        table.names().graph_nodes
+    );
+    let mut statement = match table.connection().prepare(&sql) {
+        Ok(statement) => statement,
+        Err(error) if is_auth_error(&error) => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    let Some(measured) = measure_statement(&statement) else {
+        let _ = statement.finish();
+        return Ok(());
+    };
+    if measured > ROWID_SCAN_RESERVE {
+        let _ = statement.finish();
+        return Ok(());
+    }
+    let expected =
+        usize::try_from(generation.total_count).map_err(|_| too_big("rowid map overflow"))?;
+    let outcome = (|| {
+        statement.bind_i64(1, pack_gen_key(generation.generation_id, 0)?)?;
+        statement.bind_i64(2, pack_gen_key(generation.generation_id, last)?)?;
+        let mut rowids = Vec::new();
+        reserve(&mut rowids, expected)?;
+        while statement.step()? == Step::Row {
+            if rowids.len() >= expected {
+                return Err(corrupt("DiskANN rowid map has too many rows"));
+            }
+            let local = nonnegative(&statement, 0, "rowid map native local ID")?;
+            let entry = nonnegative(&statement, 1, "rowid map entry ID")?;
+            let rowid = nonnegative(&statement, 2, "rowid map public rowid")?;
+            let state = nonnegative(&statement, 3, "rowid map node state")?;
+            if local != rowids.len() as u64 || entry == 0 || state != 0 {
+                return Err(corrupt("DiskANN rowid map role/order invalid"));
+            }
+            rowids.push(rowid);
+        }
+        if rowids.len() != expected {
+            return Err(corrupt("DiskANN rowid map population changed"));
+        }
+        Ok(rowids)
+    })();
+    let rowids = match outcome {
+        Ok(rowids) => rowids,
+        Err(error) if is_auth_error(&error) => {
+            let _ = statement.finish();
+            return Ok(());
+        }
+        Err(error) => {
+            let _ = statement.finish();
+            return Err(error);
+        }
+    };
+    finish(statement, Ok(()))?;
+    let map = RowidMap::try_from_vec(rowids).map_err(|error| too_big(error.to_string()))?;
+    debug_assert_eq!(map.len(), expected);
+    cache.set_rowid_map(map);
+    note(Verb::RowidMapLoad);
+    Ok(())
 }
 
 /// Releases one taken navigation-cache entry and records the D7 eviction.
@@ -6187,82 +6579,44 @@ fn retired_count(
     Ok(count)
 }
 
-/// Charged bytes per admitted retired row: the owned `u64` entry id plus the
-/// owned `u32` native local id that addresses its published node.
-const RETIRED_ROW_BYTES: usize = size_of::<u64>() + size_of::<u32>();
-
-/// Enforces the admitted retired-set population and ordering before one loaded
-/// row is appended.
-///
-/// Admission charged exactly `expected * 12` bytes (both owned columns), so the
-/// Vecs may never grow past `expected`: a reentrant writer that makes the load
-/// statement return an extra row for this generation fails closed here instead of
-/// materializing bytes outside the admitted shape. The bound is checked before the
-/// ordering rules so no rejected row can be appended either way.
-fn push_retired_row(
-    ids: &mut Vec<u64>,
-    native_ids: &mut Vec<u32>,
-    expected: usize,
-    entry: u64,
-    native: u32,
-    previous: &mut u64,
-) -> Result<()> {
-    if ids.len() >= expected {
-        return Err(corrupt(
-            "DiskANN retired entry set grew beyond its admitted population",
-        ));
-    }
-    if entry == 0 || entry <= *previous {
-        return Err(corrupt("DiskANN retired entry set is not ordered"));
-    }
-    *previous = entry;
-    ids.push(entry);
-    native_ids.push(native);
-    Ok(())
-}
-
-/// Admits, loads and validates the published generation's retired-entry set.
+/// Admits, loads and authenticates the published generation's retired-entry set.
 ///
 /// Zero means no membership storage and no further eligibility reads. A set that
 /// cannot be admitted makes the whole query take the three-table path, so no
-/// eligibility rule weakens at any budget. The load/validation charges zero
-/// visits; its measured statement bytes plus `count * 12` are pinned
-/// non-demotably. The per-row bound in `push_retired_row` keeps the owned Vecs
-/// inside that admitted byte count even if a reentrant callback grows the set
-/// mid-load.
+/// eligibility rule weakens at any budget. Admission is decoupled from
+/// `MAX_READER_BYTES`: the measured statement plus the dense `N/8`-byte bitmap
+/// must fit the post-floor head, which is why a generation with more than
+/// ~20.5k retired rows keeps the fast graph route.
 ///
 /// Every row is authenticated against the published graph through
 /// `UNIQUE(generation_id, entry_id)`: the retired row's `native_local_id` must be
-/// the one and only live node that entry occupies, and it must be a real local id
-/// inside the frozen population. A swapped or forged retirement mapping therefore
-/// fails closed here instead of silently repointing liveness.
-fn load_retired(
+/// the one and only live node that entry occupies, it must be a real local id
+/// inside the frozen population, and the bitmap rejects a duplicate mapping in
+/// O(1). A swapped or forged retirement mapping therefore fails closed here
+/// instead of silently repointing liveness.
+fn load_retired_bitmap(
     table: &DiskAnnTable,
     generation: &Generation,
-    cursor: &mut ReaderAllowance,
-    retain: bool,
-    pending: &mut PendingSetupStmts,
+    count: u64,
+    head_budget: usize,
 ) -> Result<Retired> {
-    let count = retired_count(table, generation, retain, pending)?;
     note_retired_size(count);
     if count == 0 {
         return Ok(Retired::Empty);
     }
+    let total_count = u32::try_from(generation.total_count)
+        .map_err(|_| corrupt("DiskANN generation population exceeds u32"))?;
     let mut statement = table.connection().prepare(&format!(
         "SELECT r.entry_id,r.native_local_id,n.native_local_id,n.state FROM {} r LEFT JOIN {} n ON n.generation_id=r.generation_id AND n.entry_id=r.entry_id WHERE r.generation_id=?1 ORDER BY r.entry_id",
         table.names().generation_retired,
         table.names().graph_nodes
     ))?;
-    let measured = usize::try_from(count)
-        .ok()
-        .and_then(|count| count.checked_mul(RETIRED_ROW_BYTES))
-        .and_then(|bytes| measure_statement(&statement).and_then(|held| held.checked_add(bytes)));
-    let Some(measured) = measured else {
-        let _ = statement.finish();
-        note(Verb::RetiredFallback);
-        return Ok(Retired::Unavailable);
-    };
-    let Some(admitted) = cursor.offer(Some(measured)) else {
+    let bitmap_bytes = RetiredBitmap::estimated_bytes(generation.total_count)
+        .map_err(|error| too_big(error.to_string()))?;
+    let admitted = measure_statement(&statement)
+        .and_then(|held| held.checked_add(bitmap_bytes))
+        .filter(|bytes| head_budget > 0 && *bytes <= head_budget);
+    let Some(_admitted) = admitted else {
         let _ = statement.finish();
         note(Verb::RetiredFallback);
         return Ok(Retired::Unavailable);
@@ -6272,11 +6626,10 @@ fn load_retired(
         statement.bind_i64(1, checked_id(generation.generation_id)?)?;
         let capacity =
             usize::try_from(count).map_err(|_| too_big("DiskANN retired entry count overflow"))?;
-        let mut ids = Vec::new();
-        reserve(&mut ids, capacity)?;
-        let mut native_ids: Vec<u32> = Vec::new();
-        reserve(&mut native_ids, capacity)?;
+        let mut bitmap =
+            RetiredBitmap::try_new(total_count).map_err(|error| too_big(error.to_string()))?;
         let mut previous = 0u64;
+        let mut loaded = 0usize;
         while statement.step()? == Step::Row {
             let entry = nonnegative(&statement, 0, "retired entry ID")?;
             let native = nonnegative(&statement, 1, "retired native local ID")?;
@@ -6290,36 +6643,29 @@ fn load_retired(
                     "DiskANN retirement bookkeeping disagrees with the published graph node",
                 ));
             }
+            if entry == 0 || entry <= previous || loaded >= capacity {
+                return Err(corrupt("DiskANN retired entry set is not ordered"));
+            }
+            previous = entry;
             let native = u32::try_from(native)
                 .map_err(|_| corrupt("DiskANN retired native local ID exceeds u32"))?;
-            push_retired_row(
-                &mut ids,
-                &mut native_ids,
-                capacity,
-                entry,
-                native,
-                &mut previous,
-            )?;
+            if !bitmap.insert(native) {
+                return Err(corrupt(
+                    "DiskANN retirement bookkeeping maps two entries onto one node",
+                ));
+            }
+            loaded += 1;
         }
-        if ids.len() != capacity {
+        if loaded != capacity || bitmap.count() != count {
             return Err(corrupt("DiskANN retired entry count changed"));
         }
-        // The loader orders by entry id, not by local id, so the RAM liveness
-        // probe sorts once here. Two entries may never share a live node.
-        native_ids.sort_unstable();
-        if native_ids.windows(2).any(|pair| pair[0] == pair[1]) {
-            return Err(corrupt(
-                "DiskANN retirement bookkeeping maps two entries onto one node",
-            ));
-        }
-        Ok((ids, native_ids))
+        Ok(bitmap)
     })();
-    let (ids, native_ids) = finish(statement, outcome)?;
+    let bitmap = finish(statement, outcome)?;
     note(Verb::Setup);
     Ok(Retired::Admitted {
-        ids,
-        native_ids,
-        bytes: admitted,
+        bitmap,
+        from_cache: false,
     })
 }
 
@@ -6622,7 +6968,19 @@ impl GraphStore for PublishedGraph<'_, '_> {
             if self.filter.is_none() {
                 return Ok(live_hint(&self.generation, &self.retired, id));
             }
-            // A filter set is compared against the real public rowid.
+            // A filter set is compared against the real public rowid. The
+            // resident RowidMap answers in O(1) RAM; otherwise the legacy
+            // NodeIdentity reader is unchanged.
+            if let Some(set) = self.filter {
+                if self
+                    .nav_cache
+                    .as_ref()
+                    .and_then(NavCache::rowid_map)
+                    .is_some()
+                {
+                    return Ok(self.rowid_map_hint(id, set));
+                }
+            }
             return self.identity(id).map(|(_, rowid)| rowid);
         }
         // Every caller consults the carry first; only a post-processing decision
@@ -6714,8 +7072,18 @@ impl GraphStore for PublishedGraph<'_, '_> {
             } else if let Some(set) = self.filter {
                 // The hint is the real public rowid, and the collector only
                 // accepts candidates core would also accept: liveness plus
-                // exact filter-set membership.
-                hints.push(self.identity(id)?.1.filter(|rowid| set.contains(rowid)));
+                // exact filter-set membership. A resident RowidMap answers in
+                // O(1) RAM with zero per-candidate NodeIdentity SQL reads.
+                if self
+                    .nav_cache
+                    .as_ref()
+                    .and_then(NavCache::rowid_map)
+                    .is_some()
+                {
+                    hints.push(self.rowid_map_hint(id, set));
+                } else {
+                    hints.push(self.identity(id)?.1.filter(|rowid| set.contains(rowid)));
+                }
             } else {
                 hints.push(live_hint(&self.generation, &self.retired, id));
             }
@@ -6862,6 +7230,87 @@ impl GraphStore for PublishedGraph<'_, '_> {
         {
             self.phase = Phase::Final;
         }
+    }
+}
+
+/// Bounded adaptive low-selectivity filter beam (D2.3).
+///
+/// Pure function of the operation's canonical inputs: it deliberately ignores
+/// live `NavCache` occupancy, so a warm and an uncached run choose the same
+/// search list and return 0-ULP identical rows. Widening is a single-pass choice
+/// made before the traversal: the per-operation `max_visits` counter is never
+/// reset and the descent-, rerank-, projection- and shortfall-aware cap proves
+/// the whole widened pass fits inside `0.75 * max_visits`.
+#[allow(clippy::too_many_arguments)]
+fn adaptive_filter_l(
+    table: &DiskAnnTable,
+    generation: &Generation,
+    budget: &Budget,
+    base_l: usize,
+    count: usize,
+    eligible: usize,
+    filter_len: usize,
+    project_vector: bool,
+) -> usize {
+    if base_l >= ADAPTIVE_FILTER_MAX_L
+        || budget.max_visits < ADAPTIVE_FILTER_MIN_MAX_VISITS
+        || filter_len == 0
+        || eligible == 0
+    {
+        return base_l;
+    }
+    let inv_sel = eligible / filter_len;
+    let scale = match inv_sel {
+        0..=24 => 1,
+        25..=49 => 2,
+        50..=149 => 4,
+        _ => ADAPTIVE_FILTER_MAX_SCALE,
+    };
+    if scale <= 1 {
+        return base_l;
+    }
+    let mut cand_l = base_l
+        .saturating_mul(scale)
+        .min(ADAPTIVE_FILTER_MAX_L)
+        .min(eligible)
+        .max(base_l);
+    let descent_hops = (64 - (eligible.max(1) as u64).leading_zeros()) as usize + 8;
+    let physical_degree = generation.build.physical_degree();
+    let per_exp = physical_degree
+        .saturating_add(physical_degree / 2)
+        .saturating_add(4);
+    let rerank_reserve = (4 * count)
+        .max(base_l)
+        .saturating_add(if project_vector { count } else { 0 })
+        .saturating_add(64);
+    let shortfall_reserve = filter_len.min(budget.max_visits / 4);
+    let visit_cap = budget.max_visits * 3 / 4;
+    let retired_estimate = match RetiredBitmap::estimated_bytes(generation.total_count) {
+        Ok(bytes) => bytes,
+        Err(_) => return base_l,
+    };
+    let memory_reserve = REPREPARE_HEADROOM
+        .saturating_add(retired_estimate)
+        .saturating_add(MAX_READER_BYTES)
+        .saturating_add(SLAB_MAX_BYTES)
+        .saturating_add(SLAB_ENTRY_OVERHEAD);
+    loop {
+        let visits_fit = cand_l
+            .saturating_add(descent_hops)
+            .saturating_mul(per_exp)
+            .saturating_add(rerank_reserve)
+            .saturating_add(shortfall_reserve)
+            <= visit_cap;
+        let memory_fit = workspace_floor_for(table, &generation.build, budget, cand_l)
+            .ok()
+            .is_some_and(|floor| budget.head_bytes().saturating_sub(floor) >= memory_reserve);
+        if visits_fit && memory_fit {
+            return cand_l;
+        }
+        if cand_l <= base_l {
+            return base_l;
+        }
+        cand_l = (cand_l / 2).max(base_l);
     }
 }
 
@@ -7337,6 +7786,27 @@ fn anchor_lease_charges(lease: &AnchorLease, pool_epoch: u64) -> bool {
     lease.tier_b_epoch == pool_epoch
 }
 
+/// Refreshes admission-time bytes/counter after a transparent reprepare.
+///
+/// Returns `false` when SQLite no longer measures the statement, so the caller
+/// finalizes it instead of retaining an unknown footprint.
+fn refresh_retained_measurement(
+    statement: &Statement<'static>,
+    bytes: &mut usize,
+    reprepares: &mut i32,
+) -> bool {
+    let current = statement.reprepares();
+    if current == *reprepares {
+        return true;
+    }
+    let Some(measured) = statement.memory_used() else {
+        return false;
+    };
+    *bytes = measured;
+    *reprepares = current;
+    true
+}
+
 /// Commits this operation's survived statements after `guard.verify` (D3.3 P5).
 ///
 /// Every admission is bounded twice: by the fresh Tier-B cursor (`tier_b_budget`)
@@ -7364,7 +7834,11 @@ fn commit_query_statements(
     let mut pool = table.query_statements();
     pool.set_admitted_cap(admitted_cap);
     pool.set_generation_id(generation_id);
-    for (shape, statement, bytes, reprepares, pooled) in survivors {
+    for (shape, statement, mut bytes, mut reprepares, pooled) in survivors {
+        if !refresh_retained_measurement(&statement, &mut bytes, &mut reprepares) {
+            let _ = statement.finish();
+            continue;
+        }
         let retained = RetainedQueryStmt {
             statement,
             bytes,
@@ -7411,6 +7885,10 @@ fn commit_query_statements(
         let Some(statement) = entry.statement.take() else {
             continue;
         };
+        if !refresh_retained_measurement(&statement, &mut entry.bytes, &mut entry.reprepares) {
+            let _ = statement.finish();
+            continue;
+        }
         let retained = RetainedQueryStmt {
             statement,
             bytes: entry.bytes,
@@ -7490,6 +7968,10 @@ fn commit_query_statements(
         let Some(statement) = entry.statement.take() else {
             continue;
         };
+        if !refresh_retained_measurement(&statement, &mut entry.bytes, &mut entry.reprepares) {
+            let _ = statement.finish();
+            continue;
+        }
         if !commit_admits(CommitStage::TierB, tier_b_budget)
             || cursor.offer_non_closing(Some(entry.bytes)).is_none()
         {
@@ -7662,14 +8144,45 @@ pub(crate) fn knn(
             table.evict_query_statements();
             return Ok((Vec::new(), QueryProjection::None));
         }
-        let l = effective_l(override_l, table.options().search_list_size, count);
-        record_search_l(l);
-        let filtered_small = match &filter {
+        let base_l = effective_l(override_l, table.options().search_list_size, count);
+        let filtered_ids = match &filter {
+            SearchFilter::In(ids) => Some(*ids),
+            _ => None,
+        };
+        let base_filtered_small = match &filter {
             SearchFilter::Equals(_) => true,
-            SearchFilter::In(ids) => ids.len() <= l,
+            SearchFilter::In(ids) => ids.len() <= base_l,
             SearchFilter::None => false,
         };
-        let exact_route = eligible <= l || count >= eligible || filtered_small;
+        let expanded_filtered_small = filtered_ids.is_some_and(|ids| {
+            eligible > FILTERED_EXACT_MAX_IDS
+                && ids.len() <= FILTERED_EXACT_MAX_IDS
+                && ids.len().saturating_add(if project_vector {
+                    count.min(ids.len())
+                } else {
+                    0
+                }) <= table.options().max_visits
+        });
+        let filtered_small = base_filtered_small || expanded_filtered_small;
+        let exact_route = eligible <= base_l || count >= eligible || filtered_small;
+        let search_l = if !exact_route
+            && generation.build.quantization != QuantizationMode::None
+            && filtered_ids.is_some_and(|ids| !ids.is_empty() && ids.len() < eligible)
+        {
+            adaptive_filter_l(
+                table,
+                &generation,
+                &budget,
+                base_l,
+                count,
+                eligible,
+                filtered_ids.map_or(0, HashSet::len),
+                project_vector,
+            )
+        } else {
+            base_l
+        };
+        record_search_l(search_l);
         let mut readers = Readers::new();
         readers.arm_force_demote(force_demote);
         let mut graph = PublishedGraph {
@@ -7680,15 +8193,15 @@ pub(crate) fn knn(
             readers,
             decode: Vec::new(),
             retired: Retired::Empty,
+            retired_reserved: 0,
             fallback: false,
             carry: None,
             quant: None,
             nav_cache: None,
             nav_cap: 0,
-            filter: match &filter {
-                SearchFilter::In(ids) => Some(*ids),
-                _ => None,
-            },
+            nav_commit_cap: 0,
+            rowid_map_hit_noted: false,
+            filter: filtered_ids,
             scored_entries: Vec::new(),
             in_post_process: false,
             retain,
@@ -7704,14 +8217,53 @@ pub(crate) fn knn(
                 // the exact/shared readers and the headroom inside cache_bytes.
                 // There is no core call and no final top-k loop, so no carry.
                 // D6.1 keeps Format 6's frozen-root read for validation only.
-                // D7: this route takes no lease and can never commit an entry,
-                // so a retained one is dropped before the exact read.
-                table.evict_nav_cache();
+                // D2.4: a warm NavCache is preserved through the exact scan when
+                // it fits the exact envelope; a tight budget shrinks or drops it,
+                // and any error/BUSY exit evicts it through finish_nav_cache.
+                nav_lease = table.begin_nav_cache();
+                let mut taken = nav_lease.as_mut().and_then(|lease| lease.take());
+                let drop_stale = force_nav_cache_off
+                    || !txn_is_clean(table.connection().txn_state())
+                    || taken.as_ref().is_some_and(|entry| {
+                        entry.key().generation_id != graph.generation.generation_id
+                            || entry.key().instance_id != metadata.instance_id
+                    });
+                if drop_stale {
+                    evict_nav_cache(taken.take());
+                }
                 let _root_payload = read_root(table, &graph.generation)?;
                 let plan = exact_reader_plan(&filter, project_vector);
                 let allowance = graph.budget.reader_allowance(None);
                 let mut cursor = ReaderAllowance::new(allowance);
                 graph.admit_readers(&plan, &mut cursor);
+                // Trim stale live slots outside this route's statement envelope
+                // BEFORE deciding whether the cache can survive alongside them.
+                let pool_cap = allowance
+                    .saturating_sub(graph.readers.retained_total)
+                    .saturating_sub(guard.held_bytes());
+                table.query_statements().trim_to_cap_with_leased(pool_cap);
+                let live_stmt_bytes = {
+                    let pool = table.query_statements();
+                    pool.aggregate()
+                        + pool.leased_anchor_bytes()
+                        + graph.readers.retained_total
+                        + guard.held_bytes()
+                };
+                let exact_nav_cap = graph
+                    .budget
+                    .head_bytes()
+                    .saturating_sub(allowance.max(live_stmt_bytes))
+                    .saturating_sub(REPREPARE_HEADROOM);
+                graph.nav_commit_cap = exact_nav_cap;
+                if let Some(mut entry) = taken.take() {
+                    let keep = entry.retained_bytes() <= exact_nav_cap
+                        || (exact_nav_cap > 0 && entry.shrink_to(exact_nav_cap));
+                    if keep {
+                        graph.nav_cache = Some(entry);
+                    } else {
+                        evict_nav_cache(Some(entry));
+                    }
+                }
                 // D3.3: no navigation cache exists here, so the whole allowance
                 // is the statement envelope and Tier-B commits what is left. The
                 // cap is closed during the scan itself: the eager plan already
@@ -7724,193 +8276,308 @@ pub(crate) fn knn(
             } else {
                 // Eager route-aware envelope: the whole core floor and the
                 // reprepare headroom are reserved before GraphConfig copies its
-                // allowance. D6 value order: the retired shape first, then the
-                // node readers, then the carry; every shape shares one cursor.
-                // When the retired shape cannot be admitted the whole query keeps
-                // HEAD's three-table eligibility path.
+                // allowance. D1.4 value order: the warm/cold retired bitmap
+                // first, then the node readers, then the carry; every shape
+                // shares one cursor. When the retired set cannot be admitted the
+                // whole query keeps HEAD's three-table eligibility path.
                 let floor =
-                    workspace_floor_for(table, &graph.generation.build, &graph.budget, l).ok();
-                let allowance = floor.map_or(0, |floor| graph.budget.reader_allowance(Some(floor)));
-                let mut cursor = ReaderAllowance::new(allowance);
-                if allowance == 0 {
-                    // D3.3: a budget with no statement allowance retains
-                    // nothing at all, leaving `admitted_total == 0` and
-                    // `core_bytes == head` byte-exact.
-                    pending.finish_all();
-                    table.evict_query_statements();
-                    graph.retain = false;
+                    workspace_floor_for(table, &graph.generation.build, &graph.budget, search_l)
+                        .ok();
+                let post_floor_head = floor.map_or(0, |floor| {
+                    graph
+                        .budget
+                        .head_bytes()
+                        .saturating_sub(floor)
+                        .saturating_sub(REPREPARE_HEADROOM)
+                });
+                let retired_count =
+                    retired_count(table, &graph.generation, graph.retain, &mut pending)?;
+                let identity = NavIdentity {
+                    instance_id: metadata.instance_id,
+                    total_changes: guard.changes(),
+                    shadow_stamp: guard.stamp(),
+                };
+                let clean_txn = txn_is_clean(table.connection().txn_state());
+                let mut warm_bitmap: Option<RetiredBitmap> = None;
+                let mut early_taken: Option<NavCache> = None;
+                let mut early_probe: Option<(Option<i64>, Option<i64>)> = None;
+                if retired_count > 0 && !force_nav_cache_off && clean_txn && floor.is_some() {
+                    nav_lease = table.begin_nav_cache();
+                    early_taken = nav_lease.as_mut().and_then(|lease| lease.take());
+                    if let Some(entry) = early_taken.as_mut() {
+                        let live = {
+                            let pool = table.query_statements();
+                            pool.aggregate() + pool.leased_anchor_bytes()
+                        } + guard.held_bytes();
+                        let target = post_floor_head
+                            .saturating_sub(live)
+                            .saturating_sub(TRANSIENT_PROBE_RESERVE);
+                        let retired_bytes = entry.retired_bytes();
+                        if retired_bytes > 0
+                            && entry.base_bytes().saturating_add(retired_bytes) <= target
+                            && entry.shrink_to(target)
+                        {
+                            let data_version =
+                                match read_data_version(table, graph.retain, &mut pending) {
+                                    Ok(value) => value,
+                                    Err(error) => {
+                                        evict_nav_cache(early_taken.take());
+                                        return Err(error);
+                                    }
+                                };
+                            let schema_version =
+                                match read_schema_version(table, graph.retain, &mut pending) {
+                                    Ok(value) => value,
+                                    Err(error) => {
+                                        evict_nav_cache(early_taken.take());
+                                        return Err(error);
+                                    }
+                                };
+                            if schema_version.is_some() {
+                                graph.schema_version = schema_version;
+                            }
+                            early_probe = Some((data_version, schema_version));
+                            if let (Some(data_version), Some(schema_version)) =
+                                (data_version, schema_version)
+                            {
+                                let key = navigation_key(
+                                    &identity,
+                                    &graph.generation,
+                                    data_version,
+                                    schema_version,
+                                    retired_count,
+                                );
+                                if entry.key() == &key {
+                                    if let Some(bitmap) = entry.take_retired() {
+                                        match warm_retired_probe(table, &graph.generation, &bitmap)
+                                        {
+                                            Ok(true) => {
+                                                warm_bitmap = Some(bitmap);
+                                                note(Verb::RetiredCacheHit);
+                                            }
+                                            Ok(false) => {}
+                                            Err(error) => {
+                                                evict_nav_cache(early_taken.take());
+                                                return Err(error);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if warm_bitmap.is_none() {
+                        // A stale, mismatched or uncertified entry must never
+                        // overlap the cold load statement or its allocation.
+                        evict_nav_cache(early_taken.take());
+                    }
                 }
-                let retired = load_retired(
-                    table,
-                    &graph.generation,
-                    &mut cursor,
-                    graph.retain,
-                    &mut pending,
-                )?;
+                let warm_hit = warm_bitmap.is_some();
+                let retired = if let Some(bitmap) = warm_bitmap {
+                    Retired::Admitted {
+                        bitmap,
+                        from_cache: true,
+                    }
+                } else {
+                    load_retired_bitmap(table, &graph.generation, retired_count, post_floor_head)?
+                };
+                debug_assert_eq!(retired.is_from_cache(), warm_hit);
                 if retired.is_unavailable() {
                     // The whole query keeps HEAD's three-table eligibility path,
                     // which never retains a statement or a navigation entry.
                     graph.fallback = true;
+                    graph.retired = Retired::Unavailable;
+                    evict_nav_cache(early_taken.take());
+                    drop(nav_lease.take());
                     pending.finish_all();
                     table.evict_query_statements();
                     graph.retain = false;
+                    let options = table.options();
+                    let config = GraphConfig {
+                        dimension: table.space().dim,
+                        distance: table.space().distance_type,
+                        max_degree: graph.generation.build.degree,
+                        construction_l: graph.generation.build.build_list_size,
+                        search_l: options.search_list_size,
+                        alpha: graph.generation.build.alpha,
+                        limits: ResourceLimits {
+                            max_visits: options.max_visits,
+                            max_cached_vectors: 2048,
+                            max_vector_bytes: graph.graph_core_bytes(),
+                        },
+                    };
+                    // D6.1: the three-table route keeps Format 6's
+                    // operation-local root read and never caches or quantizes.
+                    table.evict_nav_cache();
+                    let _root_payload = read_root(table, &graph.generation)?;
+                    graph.search_exact(&config, &normalized, count, override_l, &filter)?
                 } else {
-                    if let Retired::Admitted { bytes, .. } = &retired {
-                        graph.readers.pin(*bytes);
-                    }
+                    graph.retired_reserved = retired.retained_bytes();
                     graph.retired = retired;
+                    let after_retired_head = post_floor_head.saturating_sub(graph.retired_reserved);
+                    let allowance = after_retired_head.min(MAX_READER_BYTES);
+                    let mut cursor = ReaderAllowance::new(allowance);
+                    if allowance == 0 {
+                        // D3.3: a budget with no statement allowance retains
+                        // nothing at all, leaving `admitted_total == 0` and
+                        // `core_bytes == head` byte-exact.
+                        pending.finish_all();
+                        table.evict_query_statements();
+                        graph.retain = false;
+                    }
                     let plan = graph_reader_plan(&filter, project_vector);
                     graph.admit_readers(&plan, &mut cursor);
                     // The carry is offered after the node readers and its decline
                     // never closes admission; admitted bytes join the
                     // non-demotable slice.
-                    graph.admit_carry(l, force_carry_off, &mut cursor)?;
-                }
-                // The four graph-construction parameters come from the
-                // PUBLISHED generation (a maintenance override may have built it
-                // with different values than the declaration), while the runtime
-                // search limits stay table-level facts charged to THIS
-                // cache_bytes.
-                let options = table.options();
-                let mut config = GraphConfig {
-                    dimension: table.space().dim,
-                    distance: table.space().distance_type,
-                    max_degree: graph.generation.build.degree,
-                    construction_l: graph.generation.build.build_list_size,
-                    search_l: options.search_list_size,
-                    alpha: graph.generation.build.alpha,
-                    limits: ResourceLimits {
-                        max_visits: options.max_visits,
-                        max_cached_vectors: 2048,
-                        max_vector_bytes: graph.budget.core_bytes(graph.readers.admitted_total()),
-                    },
-                };
-                if graph.fallback {
-                    // D6.1: the three-table route keeps Format 6's operation-local
-                    // root read and never caches or quantizes. D7: it never takes
-                    // the lease either, so a retained entry is dropped before the
-                    // fallback executes.
-                    table.evict_nav_cache();
-                    let _root_payload = read_root(table, &graph.generation)?;
-                    graph.search_exact(&config, &normalized, count, override_l, &filter)?
-                } else {
-                    let post_reader_core = config.limits.max_vector_bytes;
-                    let raw_surplus =
-                        floor.map_or(0, |floor| post_reader_core.saturating_sub(floor));
-                    let core_floor = floor.unwrap_or(0);
-                    // D3.3 P4: capture the checked-out anchor bytes BEFORE any
-                    // Tier-B trim, so a concurrent cursor's anchor always stays
-                    // inside the reservation.
-                    let live_leased = table.query_statements().leased_anchor_bytes();
-                    let held = guard.held_bytes();
-                    let split = two_tier_split(
-                        raw_surplus,
-                        cursor.remaining,
-                        live_leased,
-                        held,
-                        graph.readers.retained_total,
-                    );
-                    if split.tight {
-                        table.query_statements().evict_tier_b();
-                        pending.finish_all();
-                    } else {
-                        table.query_statements().trim_tier_b_to(split.tier_b_budget);
-                    }
-                    // D3.3: the pool's envelope stays closed for the whole
-                    // traversal. `commit_query_statements` opens it only after
-                    // `guard.verify()`, so a mid-traversal lazy reader can never
-                    // displace a retained route reader.
-                    admitted_cap = split.admitted_cap;
-                    tier_b_budget = split.tier_b_budget;
-                    // The lease is taken only after reader admission, so a nested
-                    // call declines cleanly instead of borrowing the cell twice.
-                    nav_lease = table.begin_nav_cache();
-                    let taken = nav_lease.as_mut().and_then(|lease| lease.take());
-                    let identity = NavIdentity {
-                        instance_id: metadata.instance_id,
-                        total_changes: guard.changes(),
-                        shadow_stamp: guard.stamp(),
+                    graph.admit_carry(search_l, force_carry_off, &mut cursor)?;
+                    // The four graph-construction parameters come from the
+                    // PUBLISHED generation (a maintenance override may have built
+                    // it with different values than the declaration), while the
+                    // runtime search limits stay table-level facts charged to
+                    // THIS cache_bytes.
+                    let options = table.options();
+                    let mut config = GraphConfig {
+                        dimension: table.space().dim,
+                        distance: table.space().distance_type,
+                        max_degree: graph.generation.build.degree,
+                        construction_l: graph.generation.build.build_list_size,
+                        search_l: options.search_list_size,
+                        alpha: graph.generation.build.alpha,
+                        limits: ResourceLimits {
+                            max_visits: options.max_visits,
+                            max_cached_vectors: 2048,
+                            max_vector_bytes: graph.graph_core_bytes(),
+                        },
                     };
-                    let route = graph.open_navigation(
-                        taken,
-                        nav_cache_allowed(
-                            floor,
-                            post_reader_core,
-                            force_nav_cache_off,
-                            nav_lease.is_some(),
-                            table.connection().txn_state(),
-                        ),
-                        &identity,
-                        &normalized,
-                        count,
-                        l,
-                        eligible,
-                        split.nav_surplus,
-                        core_floor,
-                        force_blob_open_fail,
-                        &mut pending,
-                    )?;
-                    match route {
-                        NavRoute::Cached(Some(traversal), max_vector_bytes) => {
-                            // The traversal and the cache own the whole quantizer
-                            // slice, so the core receives exactly the floor.
-                            config.limits.max_vector_bytes = max_vector_bytes;
-                            graph.quant = Some(traversal);
-                            let set = match &filter {
-                                SearchFilter::In(ids) => Some(*ids),
-                                _ => None,
-                            };
-                            let search = diskann_core::search_candidates(
-                                &mut graph,
-                                &config,
-                                &normalized,
-                                count,
-                                override_l,
-                                set,
-                            );
-                            // Explicit cleanup on BOTH paths: the lazy miss reader's
-                            // BLOB handle or SQL statement is closed before the
-                            // rerank reads any canonical row.
-                            let cleanup = graph.release_code_store();
-                            let found = match search {
-                                Ok(found) => {
-                                    cleanup?;
-                                    found
-                                }
-                                Err(error) => {
-                                    let _ = cleanup;
-                                    return Err(error);
-                                }
-                            };
-                            graph.rerank(&found, count, &normalized, &filter)?
+                    {
+                        let post_reader_core = config.limits.max_vector_bytes;
+                        let raw_surplus =
+                            floor.map_or(0, |floor| post_reader_core.saturating_sub(floor));
+                        let core_floor = floor.unwrap_or(0);
+                        // D3.3 P4: capture the checked-out anchor bytes BEFORE any
+                        // Tier-B trim, so a concurrent cursor's anchor always stays
+                        // inside the reservation.
+                        let live_leased = table.query_statements().leased_anchor_bytes();
+                        let held = guard.held_bytes();
+                        let split = two_tier_split(
+                            raw_surplus,
+                            cursor.remaining,
+                            live_leased,
+                            held,
+                            graph.readers.retained_total,
+                        );
+                        if split.tight {
+                            table.query_statements().evict_tier_b();
+                            pending.finish_all();
+                        } else {
+                            table.query_statements().trim_tier_b_to(split.tier_b_budget);
                         }
-                        NavRoute::Cached(None, max_vector_bytes) => {
-                            // An adjacency-only entry keeps the exact FP32
-                            // traversal inside the slice it does not occupy.
-                            config.limits.max_vector_bytes = max_vector_bytes;
-                            graph.search_exact(&config, &normalized, count, override_l, &filter)?
+                        // D3.3: the pool's envelope stays closed for the whole
+                        // traversal. `commit_query_statements` opens it only after
+                        // `guard.verify()`, so a mid-traversal lazy reader can never
+                        // displace a retained route reader.
+                        admitted_cap = split.admitted_cap;
+                        tier_b_budget = split.tier_b_budget;
+                        // The lease is taken only after reader admission, so a
+                        // nested call declines cleanly instead of borrowing the
+                        // cell twice. A warm-retirement probe already owns it.
+                        if nav_lease.is_none() {
+                            nav_lease = table.begin_nav_cache();
+                            early_taken = nav_lease.as_mut().and_then(|lease| lease.take());
                         }
-                        NavRoute::Local(header, root_payload) => {
-                            // No navigation cache exists on this route, so the
-                            // Tier-B reservation comes out of the copied core
-                            // allowance instead of a cache slice.
-                            graph.reserved_tier_b = split.core_reserved;
-                            config.limits.max_vector_bytes = config
-                                .limits
-                                .max_vector_bytes
-                                .saturating_sub(split.core_reserved);
-                            graph.search_operation_local(
-                                &mut config,
-                                &normalized,
-                                count,
-                                l,
+                        let route = graph.open_navigation(
+                            early_taken,
+                            nav_cache_allowed(
                                 floor,
-                                force_blob_open_fail,
-                                header.as_ref(),
-                                override_l,
-                                &filter,
-                                root_payload.as_deref(),
-                            )?
+                                post_reader_core,
+                                force_nav_cache_off,
+                                nav_lease.is_some(),
+                                table.connection().txn_state(),
+                            ),
+                            &identity,
+                            &normalized,
+                            count,
+                            base_l,
+                            eligible,
+                            split.nav_surplus,
+                            core_floor,
+                            force_blob_open_fail,
+                            early_probe,
+                            retired_count,
+                            &mut pending,
+                        )?;
+                        match route {
+                            NavRoute::Cached(Some(traversal), max_vector_bytes) => {
+                                // The traversal and the cache own the whole
+                                // quantizer slice, so the core receives exactly
+                                // the floor.
+                                config.limits.max_vector_bytes = max_vector_bytes;
+                                graph.quant = Some(traversal);
+                                let set = match &filter {
+                                    SearchFilter::In(ids) => Some(*ids),
+                                    _ => None,
+                                };
+                                let search = diskann_core::search_candidates(
+                                    &mut graph,
+                                    &config,
+                                    &normalized,
+                                    count,
+                                    Some(search_l),
+                                    set,
+                                );
+                                graph.clear_rowid_map_pin();
+                                // Explicit cleanup on BOTH paths: the lazy miss
+                                // reader's BLOB handle or SQL statement is closed
+                                // before the rerank reads any canonical row.
+                                let cleanup = graph.release_code_store();
+                                let found = match search {
+                                    Ok(found) => {
+                                        cleanup?;
+                                        found
+                                    }
+                                    Err(error) => {
+                                        let _ = cleanup;
+                                        return Err(error);
+                                    }
+                                };
+                                graph.rerank(&found, count, &normalized, &filter)?
+                            }
+                            NavRoute::Cached(None, max_vector_bytes) => {
+                                // An adjacency-only entry keeps the exact FP32
+                                // traversal inside the slice it does not occupy.
+                                config.limits.max_vector_bytes = max_vector_bytes;
+                                graph.search_exact(
+                                    &config,
+                                    &normalized,
+                                    count,
+                                    override_l,
+                                    &filter,
+                                )?
+                            }
+                            NavRoute::Local(header, root_payload) => {
+                                // No navigation cache exists on this route, so the
+                                // Tier-B reservation comes out of the copied core
+                                // allowance instead of a cache slice.
+                                graph.reserved_tier_b = split.core_reserved;
+                                config.limits.max_vector_bytes = config
+                                    .limits
+                                    .max_vector_bytes
+                                    .saturating_sub(split.core_reserved);
+                                graph.search_operation_local(
+                                    &mut config,
+                                    &normalized,
+                                    count,
+                                    base_l,
+                                    search_l,
+                                    floor,
+                                    force_blob_open_fail,
+                                    header.as_ref(),
+                                    override_l,
+                                    &filter,
+                                    root_payload.as_deref(),
+                                )?
+                            }
                         }
                     }
                 }
@@ -7965,7 +8632,19 @@ pub(crate) fn knn(
         // entry that leaves the graph holds no SQLite handle (D1). On success the
         // still-admitted readers are handed to the post-verify commit instead of
         // being finalized; a failed operation finalizes them all.
-        finished_cache = graph.nav_cache.take();
+        if let Some(mut cache) = graph.nav_cache.take() {
+            if let Some(bitmap) = graph.retired.take_bitmap() {
+                cache.put_retired(bitmap);
+            }
+            let cap = graph.nav_commit_cap;
+            if cache.retained_bytes() <= cap || cache.shrink_to(cap) {
+                finished_cache = Some(cache);
+            } else {
+                evict_nav_cache(Some(cache));
+            }
+        } else {
+            let _ = graph.retired.take_bitmap();
+        }
         let value = match outcome {
             Ok(value) => {
                 demoted = graph.readers.demoted;
@@ -8576,35 +9255,31 @@ mod tests {
     }
 
     #[test]
-    fn retired_set_membership_is_sorted_and_zero_set_means_live() {
+    fn retired_set_membership_is_dense_and_zero_set_means_live() {
         let empty = Retired::Empty;
-        assert!(!empty.contains(7));
+        assert!(!empty.contains_native(7));
         assert!(!empty.is_unavailable());
+        let mut bitmap = RetiredBitmap::try_new(32).unwrap();
+        for native in [4u32, 11, 30] {
+            assert!(bitmap.insert(native));
+        }
         let admitted = Retired::Admitted {
-            ids: vec![2, 5, 9],
-            native_ids: vec![4, 11, 30],
-            bytes: 36,
+            bitmap,
+            from_cache: false,
         };
-        assert!(admitted.contains(2));
-        assert!(admitted.contains(5));
-        assert!(admitted.contains(9));
-        assert!(!admitted.contains(6));
-        // The RAM liveness probe is the sorted native local id set, so an
-        // unfiltered quantized traversal needs no SQL read at all.
         assert!(admitted.contains_native(4));
         assert!(admitted.contains_native(11));
         assert!(admitted.contains_native(30));
         assert!(!admitted.contains_native(5));
-        assert!(Retired::Admitted {
-            ids: vec![2],
-            native_ids: vec![1, 2],
-            bytes: 12,
-        }
-        .contains_native(2));
+        assert!(!admitted.contains_native(32));
         // The fallback route never consults membership; it must report
         // unavailability so the whole query switches paths.
         assert!(Retired::Unavailable.is_unavailable());
-        assert!(!Retired::Unavailable.contains(5));
+        assert!(!Retired::Unavailable.contains_native(5));
+        let mut admitted = admitted;
+        assert!(!admitted.is_from_cache());
+        assert!(admitted.take_bitmap().is_some());
+        assert!(matches!(admitted, Retired::Empty));
     }
 
     #[test]
@@ -9135,10 +9810,13 @@ mod tests {
                 &crate::index_options::DiskAnnOptions::default(),
             ),
         };
+        let mut bitmap = RetiredBitmap::try_new(16).unwrap();
+        for native in [1u32, 3] {
+            assert!(bitmap.insert(native));
+        }
         let retired = Retired::Admitted {
-            ids: vec![11, 33],
-            native_ids: vec![1, 3],
-            bytes: 24,
+            bitmap,
+            from_cache: false,
         };
         // Live nodes 0, 2 and 4; retired bridges 1 and 3; the root 5.
         assert_eq!(live_hint(&generation, &retired, 0), Some(0));
@@ -9465,87 +10143,30 @@ mod tests {
         }
     }
 
-    // --- retired-set load bound (reentrant growth) --------------------------
+    // --- retired-set bitmap bound -------------------------------------------
 
-    /// Admission charges exactly `count * 8` bytes for the retired id Vec, so the
-    /// loader must refuse an extra row before materializing it. This exercises the
-    /// per-row bound directly: the Vec keeps its exact admitted capacity and never
-    /// grows past the admitted population.
+    /// The dense bitmap rejects an out-of-range native id and a duplicate
+    /// mapping in O(1), so the loader can never materialize more than the
+    /// admitted population even under a reentrant count-preserving rewrite.
     #[test]
-    fn retired_load_never_materializes_more_than_the_admitted_population() {
+    fn retired_bitmap_rejects_out_of_range_and_duplicate_native_ids() {
         const ADMITTED: usize = 3;
-        assert_eq!(RETIRED_ROW_BYTES, 12);
-        let mut ids = Vec::new();
-        reserve(&mut ids, ADMITTED).unwrap();
-        let mut native_ids: Vec<u32> = Vec::new();
-        reserve(&mut native_ids, ADMITTED).unwrap();
-        assert_eq!(ids.capacity(), ADMITTED);
-        assert_eq!(native_ids.capacity(), ADMITTED);
-        let mut previous = 0u64;
-        for (entry, native) in [(2u64, 9u32), (5, 3), (9, 1)] {
-            push_retired_row(
-                &mut ids,
-                &mut native_ids,
-                ADMITTED,
-                entry,
-                native,
-                &mut previous,
-            )
-            .unwrap();
+        let mut bitmap = RetiredBitmap::try_new(ADMITTED as u32).unwrap();
+        for native in [2u32, 0, 1] {
+            assert!(bitmap.insert(native));
+            assert!(bitmap.contains_native(native));
         }
-        assert_eq!(ids, [2, 5, 9]);
-        assert_eq!(native_ids, [9, 3, 1]);
-        assert_eq!(ids.capacity(), ADMITTED);
-        assert_eq!(native_ids.capacity(), ADMITTED);
-        // A reentrant growth row must fail closed before it is appended.
-        let error = push_retired_row(&mut ids, &mut native_ids, ADMITTED, 11, 7, &mut previous)
-            .unwrap_err();
-        assert_eq!(error.code, ffi::SQLITE_CORRUPT as i32);
-        assert!(error.message.contains("admitted population"));
-        assert_eq!(ids.len(), ADMITTED);
-        assert_eq!(native_ids.len(), ADMITTED);
-        assert_eq!(ids.capacity(), ADMITTED);
-        assert_eq!(native_ids.capacity(), ADMITTED);
-        assert_eq!(previous, 9);
-        // The loader sorts the native ids once and rejects two entries mapped to
-        // the same published node (a swapped retirement mapping).
-        let mut sorted_native = [9u32, 3, 1];
-        sorted_native.sort_unstable();
-        assert_eq!(sorted_native, [1, 3, 9]);
-        assert!(!sorted_native.windows(2).any(|pair| pair[0] == pair[1]));
-        let duplicate = [1u32, 1];
-        assert!(duplicate.windows(2).any(|pair| pair[0] == pair[1]));
-        // Ordering violations also fail before the append while the admitted
-        // population still has room.
-        let mut ordered = Vec::new();
-        reserve(&mut ordered, ADMITTED).unwrap();
-        let mut ordered_native: Vec<u32> = Vec::new();
-        reserve(&mut ordered_native, ADMITTED).unwrap();
-        let mut previous = 2u64;
-        for bad in [0u64, 2] {
-            let error = push_retired_row(
-                &mut ordered,
-                &mut ordered_native,
-                ADMITTED,
-                bad,
-                4,
-                &mut previous,
-            )
-            .unwrap_err();
-            assert!(error.message.contains("not ordered"));
-            assert!(ordered.is_empty());
-            assert!(ordered_native.is_empty());
-            assert_eq!(ordered.capacity(), ADMITTED);
-        }
-        // A population that ends short of the admitted count is caught by the
-        // loader's final length comparison, never by the per-row bound.
-        let mut short = Vec::new();
-        reserve(&mut short, ADMITTED).unwrap();
-        let mut short_native: Vec<u32> = Vec::new();
-        reserve(&mut short_native, ADMITTED).unwrap();
-        let mut previous = 0u64;
-        push_retired_row(&mut short, &mut short_native, ADMITTED, 1, 0, &mut previous).unwrap();
-        assert!(short.len() < ADMITTED);
+        assert_eq!(bitmap.count(), ADMITTED as u64);
+        // A fourth distinct native id is outside the admitted population.
+        assert!(!bitmap.insert(ADMITTED as u32));
+        // A swapped retirement mapping onto the same published node is rejected.
+        assert!(!bitmap.insert(1));
+        assert_eq!(bitmap.count(), ADMITTED as u64);
+        // The estimated bytes are constant in churn percentage.
+        assert_eq!(
+            RetiredBitmap::estimated_bytes(ADMITTED as u64).unwrap(),
+            8 + size_of::<RetiredBitmap>()
+        );
     }
 
     // --- reprepare-gated MEMUSED sampling (Phase-1 T1) ----------------------
@@ -9714,6 +10335,7 @@ mod tests {
             },
             data_version: 5,
             schema_version: 6,
+            retired_count: 0,
         }
     }
 

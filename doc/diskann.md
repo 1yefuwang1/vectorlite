@@ -850,13 +850,17 @@ It is dropped or bypassed as soon as any of these is observed:
    cleanly to the uncached path instead of failing;
 7. the table's own write, maintenance or lifecycle hooks run - `arm_writer`,
    `suppress_writer_retention`, `select_rowids`, `destroy`, `rename` and
-   `Drop` - each evicts before it changes or releases anything, and so do the
-   query routes that never probe an entry: `exact_route` (`rowid = ?`, a small
-   `IN` set, or a count covering the whole eligible set), `graph.fallback` (the
-   three-table route a retired set the reader allowance cannot admit takes), an
-   empty result (a query whose `k` admits no row), a table with no published
-   generation, and an armed Debug `force_nav_cache_off()` hook - each drops a
-   retained entry before it runs, so "off" means off for every route;
+   `Drop` - each evicts before it changes or releases anything. A query route
+   that does not probe the entry still drops it unless it can preserve it inside
+   its own budget: `graph.fallback` (the three-table route a retired set that
+   cannot be admitted takes), an empty result (a query whose `k` admits no row),
+   a table with no published generation, and an armed Debug
+   `force_nav_cache_off()` hook each drop a retained entry before they run, so
+   "off" means off for every route. The exact route (`rowid = ?`, a small `IN`
+   set, or a count covering the whole eligible set) now leases the entry, keeps
+   it when the key matches and it fits the exact envelope, shrinks it to that
+   envelope when tight, and otherwise drops it; every error, `SQLITE_BUSY` or
+   write-transaction exit still drops it;
 8. the query fails for any reason, or the mutation guard's verification fails
    with `SQLITE_BUSY`: the cache is stored back on the table only after that
    verification succeeds, so a failed or time-mixed operation never commits it.
@@ -868,6 +872,69 @@ a tight budget still prepares exactly what it prepared before; see
 window that remains - a page overwrite that moves none of those stamps - is
 enumerated in
 [Payload authority and unsupported shadow edits](#payload-authority-and-unsupported-shadow-edits).
+
+### P0 churn and filtered KNN acceleration
+
+Two P0 query-path fixes keep Format 7 and the public SQL surface unchanged.
+
+**Decoupled cached `RetiredBitmap` (H3).** A generation's retirement state is a
+dense `N/8`-byte bitmap (`Box<[u64]>`, one bit per published native local id),
+allocated and admitted against the post-floor head rather than the reader
+allowance. It therefore no longer competes with `MAX_READER_BYTES = 256 KiB`, and
+a generation with more than the old ~20.5k retired rows keeps the fast graph
+route. The cold loader still runs the exact `generation_retired LEFT JOIN
+graph_nodes` authentication (swapped/bogus/duplicate `native_local_id`, wrong
+`state`, out-of-range ids and count mismatches fail closed with
+`SQLITE_CORRUPT`). The bitmap lives in `NavCache` under `CacheKey` extended with
+`retired_count`, and is leased out to the operation so slab/adjacency/RowidMap
+admission can never evict it mid-query; it is returned only after
+`guard.verify()`. On a warm churned query the cache entry is accepted only after
+a bounded **1-row** probe re-authenticates the same four retirement columns
+through the host authorizer. `SQLITE_DENY` still fails closed with
+`SQLITE_AUTH` and `SQLITE_IGNORE` still masks a column and fails closed with
+`SQLITE_CORRUPT`; the probe is prepared only after reserving
+`TRANSIENT_PROBE_RESERVE = 32 KiB` in the post-floor head, and a probe whose
+measurement exceeds that reserve declines the warm path instead of overspending.
+`NavRoute::Local` (cache off, unreadable txn state, tight budget, declined cold
+cache) charges the bitmap through `PublishedGraph::graph_core_bytes()` exactly
+once alongside the readers and `REPREPARE_HEADROOM`.
+
+**Lazy `NavCache` `RowidMap` (H2).** A filtered quantized graph query lazily scans
+`diskann_graph_nodes` once per cached generation into a dense `8 B * N` native
+local id -> public rowid map. The scan projects all four integer columns through
+`int_projection`, validates dense `native_local_id`, positive `entry_id`,
+non-negative `public_rowid` and `state == 0`, and declines gracefully on a primary
+`SQLITE_AUTH` (falling back to the legacy `NodeIdentity` reader) while propagating
+every other error. Before the scan is prepared, the cache is shrunk so
+`retained + ROWID_SCAN_RESERVE + map` stays inside `nav_cap` at every instant; the
+map is pinned across slab bucket-growth repair for the traversal and released
+afterwards. `score_vectors_batch` and `rowid()` then resolve liveness plus exact
+filter membership in O(1) RAM, so a warm filtered quantized graph query executes
+only the two frozen-root `NodeIdentity` checks. Every candidate that reaches the
+top-`R` rerank still validates the canonical three-table `RerankPoint` and, for an
+`IN` filter, its membership in the caller's set, so a stale or tampered map can
+never return a non-matching rowid, a retired row or an approximate distance.
+
+**Calibrated exact cutoff and adaptive filter beam.** A filtered `rowid IN` set of
+at most `FILTERED_EXACT_MAX_IDS = 512` ids takes the exact route when the eligible
+population is larger than the cutoff and the visit budget covers every probe plus
+its lazy projections; smaller tables keep their historical exact rule. Above the
+cutoff a quantized graph query may widen its search list on very low selectivity
+(`inv_sel >= 25`, i.e. `< 4%`): `1x/2x/4x/6x`, capped at `800`, and only when
+`max_visits >= 16_384` and a descent-aware traversal + rerank + lazy-projection +
+shortfall reserve fits inside `0.75 * max_visits`. Widening is a single-pass
+decision made before the traversal - the per-operation visit counter is never
+reset - so tight `max_visits` fixtures stay at `base_l`, and an explicit
+`search_list_size` at or above `800` is never shrunk.
+
+**`exact_route` cache preservation.** An exact route leases the navigation entry
+too, trims stale retained statements to its own envelope, and preserves a
+key-matching entry when it fits `budget.head_bytes() - envelope - REPREPARE_HEADROOM`;
+it shrinks the entry when tight and drops it when even that cannot fit. The
+survivor travels in `PublishedGraph::nav_cache`, so it is committed only after
+`guard.verify()` and evicted on every error, `SQLITE_BUSY`, write transaction or
+`force_nav_cache_off()` exit. This removes the cold-cache spikes that a raised
+exact cutoff would otherwise introduce on mixed exact/graph workloads.
 
 ### Lazy vector projection
 
@@ -1116,7 +1183,7 @@ requested.
 | `entries.vector` damaged after publication (shadow UPDATE or `sqlite3_blob_write`) | on a quantized generation every candidate that reaches top-`R` is reranked from its canonical `entries` vector under the usual type/length/identity/interval guards, so damage on a reranked or returned row fails closed with `SQLITE_CORRUPT`; a node that is only scored from its navigation code is never read canonically. `quantization=none`, the exact and fallback routes, and the accepted-row projection read canonical `e.vector` as before | entries a query never reranks or projects are caught by the next snapshot/build/import validation, for the versions it reads; a same-length finite-byte rewrite is not detectable by type/length guards (the B1-accepted class) and is recall-only on quantized navigation |
 | `entries.retired_revision` edited, with or without deleting or restoring the matching `current` row | **retire-direction** (an unbooked retirement revision on a live entry, or a booked entry whose revision is cleared): a reranked candidate fails closed with `SQLITE_CORRUPT` - interval bounds first (creation inside the snapshot, retirement after creation and no later than the anchored metadata revision), then exact agreement between the entries revision and the retire-maintained set, where a present revision outside the set and a set member with a NULL revision are both corruption. `quantization=none` keeps the Format-5 traversal rules; the exact routes keep HEAD's `retired_revision IS NULL` interval rule; the fallback keeps its classify asymmetry; a correctly booked non-current bridge stays navigable and is never returned because rerank keeps only live rows. **Un-retire variant with a restored `current` row:** a reranked candidate still fails closed, while the fallback and the exact point/small-`IN` shapes serve the stale row as HEAD's join would and the unfiltered exact shape fails its population/`eligible_count` guard exactly as HEAD does | **fail-closed on every reranked and returned row and on `quantization=none`; unobserved for a navigation-only node that never enters top-`R`**, route-divergent where HEAD is permissive, and never a wrong row for a quantized result; pinned per variant |
 | `current` row deleted or repointed without retiring the version | on a quantized generation all top-`R` reranked candidates validate `c.entry_id == n.entry_id` **before truncation to `k`**, so a deleted or repointed `current` row fails closed with `SQLITE_CORRUPT` even when the affected candidate is a runner-up that would not be returned; the `k` projected rows are validated again. `quantization=none` keeps Format-5's projection-time detection; exact point/`IN` probes observe the edit and exclude the row; an unfiltered exact scan fails closed on its population/identity checks; the three-table fallback observes the edit | documented divergence: the traversal route no longer joins `current` per neighbour, which is exactly the join this format removes; quantized generations additionally observe it on the whole top-`R` set |
-| Count-changing tamper with `generation_retired` or the generation counters | graph-route queries fail closed with `SQLITE_CORRUPT` at the operation-start count invariant. `load_retired` additionally joins `generation_retired` to the published node on `(generation_id, entry_id)` and fails closed on a swapped `native_local_id`, a missing node, a non-`state=0` node or an out-of-range id (this join costs nothing when `retired_count == 0`); exact routes keep their `current`/population behaviour | a **count-preserving** substitution of one retired id for another passes the count, but the substituted node's rerank validates its own set membership, so it is never returned; navigation-only misclassification of a bridge is recall-only |
+| Count-changing tamper with `generation_retired` or the generation counters | graph-route queries fail closed with `SQLITE_CORRUPT` at the operation-start count invariant. The cold `load_retired_bitmap` additionally joins `generation_retired` to the published node on `(generation_id, entry_id)` and fails closed on a swapped `native_local_id`, a missing node, a non-`state=0` node, a duplicate native id or an out-of-range id (this join costs nothing when `retired_count == 0`); the warm path re-runs the same four-column authentication on one row; exact routes keep their `current`/population behaviour | a **count-preserving** substitution of one retired id for another passes the count, but the substituted node's rerank validates its own set membership, so it is never returned; navigation-only misclassification of a bridge is recall-only |
 | Published node row deleted, then traversed | `SQLITE_CORRUPT` on the actual adjacency/state/identity read (the start point's vector for the frozen root); on a quantized generation a deleted row that reaches top-`R` also fails the rerank node read | a deleted edge target the traversal never visits or scores can go unobserved; import validated every adjacency id. A live row's vector column is not query authority on the traversal route; the fallback's role check still requires it to be NULL |
 | Reentrant same-connection write, or shadow-object-relocating DDL (rename, drop, CTAS recreation) during an operation | fails closed with `SQLITE_BUSY` and no rows, from the two stamps: SQLite's total-change counter and a shadow-schema `(count, sum(rootpage))` stamp over the ten shadow names. A lazily projected row re-checks the same evidence when SQLite requests it, so a write between `x_filter` and `x_column` also fails closed with `SQLITE_BUSY` - after any rows SQLite already emitted | the guarantee covers changes observed after both stamps are captured; a write that lands before the captures complete is absorbed (next row) |
 | Write landing between the metadata anchor opening and the completed stamp captures | absorbed into the operation's snapshot: the query runs on a self-consistent post-write state instead of `SQLITE_BUSY`. The pinned fixture's outcome is the traversal route accepting a row whose accepted-row projection then fails closed | other collateral outcomes, including ordinary SQL errors, remain possible in this window |
@@ -1200,13 +1267,14 @@ prepare/step/finalize path, so admission never changes results.
 
 The graph route admits two more operation-local shapes from the same allowance:
 
-* **The published generation's retired-entry set.** One indexed count, then the
-  sorted ids and native ids when the set is non-empty; a non-empty set is validated
-  against the published graph nodes as described above. The load and its
-  validation charge no owner visits. If the set cannot be admitted, the whole query
-  switches to the three-table reader, which keeps `current`-based eligibility, the
-  root-only inline payload and canonical `e.vector` projection, so no eligibility
-  rule weakens at any budget.
+* **The published generation's retired-entry bitmap.** One indexed count, then a
+  dense `N/8`-byte bitmap when the set is non-empty; every non-empty set is
+  authenticated against the published graph nodes as described above. The bitmap
+  is admitted against the post-floor head, not `MAX_READER_BYTES`, and the load and
+  its validation charge no owner visits. If the set cannot be admitted, the whole
+  query switches to the three-table reader, which keeps `current`-based
+  eligibility, the root-only inline payload and canonical `e.vector` projection,
+  so no eligibility rule weakens at any budget.
 * **A fixed-capacity carry of accepted-row rowids**, at most the effective search
   list plus one entries, populated only by post-processing decision reads. It
   removes the top-k loop's duplicate identity reads without changing visits or
@@ -1274,7 +1342,7 @@ surplus, but the two slices are decided before the cache is admitted, so they ca
 never overlap (see [retained query statements](#retained-query-statements)):
 
 ```text
-owner + readers + core floor + REPREPARE_HEADROOM + pinned retired + carry
+owner + readers + core floor + REPREPARE_HEADROOM + retired bitmap + carry
     + per-query scratch + Tier-B statements + cached navigation bytes
     <= cache_bytes
 ```
@@ -1413,6 +1481,17 @@ conservation law `prepares + retained_before == finalizes + retained_after`
 checkable per window and `retained == 0` checkable after the last connection
 closes. All of them are compiled out of Release builds, so a Release artifact
 exports no `vectorlite_test_` symbols at all.
+
+The P0 fixes add three more Debug-only counters:
+`vectorlite_test_retired_cache_hits` (a graph query served from a warm,
+authenticated `RetiredBitmap` without running `load_retired_bitmap`),
+`vectorlite_test_rowid_map_loads` (a lazy `RowidMap` scan admitted into
+`NavCache`) and `vectorlite_test_rowid_map_hits` (a filtered quantized query
+whose per-candidate filter checks were answered from that map). They reset with
+the other query counters. The native host uses them to pin: a warm churned query
+with >22k retired rows runs zero retired loads and exactly the 1-row probe's one
+prepare/finalize pair; and a warm filtered quantized graph query executes only the
+two frozen-root `NodeIdentity` reads (`node_identity == 2`).
 
 The native host pins the warm and cold shapes with them. A cold query on a freshly
 published or freshly invalidated table records `nav_cache_misses == 1`, a

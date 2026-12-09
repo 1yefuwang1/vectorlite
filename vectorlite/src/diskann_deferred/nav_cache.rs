@@ -171,9 +171,9 @@ impl CodeSlabs {
 /// The key is built from canonical metadata alone and compared by value, so a
 /// single moved component - a new instance, generation, source revision, source
 /// hash, configuration, population, root, same-connection mutation counter,
-/// shadow-table stamp, cross-connection data version or schema version - forces a
-/// miss. Equality here is the only reuse test; a cached navigation hint is never
-/// merged with a different generation's metadata.
+/// shadow-table stamp, cross-connection data version, schema version or retired
+/// count - forces a miss. Equality here is the only reuse test; a cached
+/// navigation hint is never merged with a different generation's metadata.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct CacheKey {
     pub(crate) instance_id: [u8; 16],
@@ -191,6 +191,143 @@ pub(crate) struct CacheKey {
     pub(crate) data_version: i64,
     /// `PRAGMA <quoted_schema>.schema_version`: same-connection schema changes.
     pub(crate) schema_version: i64,
+    /// The indexed `generation_retired` population validated with this entry.
+    pub(crate) retired_count: u64,
+}
+
+/// Dense `N/8`-byte retirement bitmap, independent of the reader allowance.
+///
+/// One bit per published native local id. The loader admits it against a byte
+/// budget decoupled from `MAX_READER_BYTES`, so a generation with more than
+/// ~20.5k retired rows no longer falls back to the three-table query path. A
+/// duplicate native id is detected in O(1) by [`RetiredBitmap::insert`], which
+/// replaces the previous sorted-`Vec` duplicate scan.
+#[derive(Debug)]
+pub(crate) struct RetiredBitmap {
+    words: Box<[u64]>,
+    total_count: u32,
+    count: u64,
+}
+
+impl RetiredBitmap {
+    /// Conservative retained bytes of the bitmap for one population.
+    pub(crate) fn estimated_bytes(total_count: u64) -> BuildResult<usize> {
+        let word_count = total_count
+            .checked_add(63)
+            .ok_or_else(|| BuildError::Limit("DiskANN retired bitmap size overflow".into()))?
+            / 64;
+        let word_count = usize::try_from(word_count)
+            .map_err(|_| BuildError::Limit("DiskANN retired bitmap size overflow".into()))?;
+        word_count
+            .checked_mul(size_of::<u64>())
+            .and_then(|bytes| bytes.checked_add(size_of::<Self>()))
+            .ok_or_else(|| BuildError::Limit("DiskANN retired bitmap size overflow".into()))
+    }
+
+    /// Allocates a zeroed bitmap without aborting on OOM.
+    pub(crate) fn try_new(total_count: u32) -> BuildResult<Self> {
+        let word_count = usize::try_from(
+            u64::from(total_count)
+                .checked_add(63)
+                .ok_or_else(|| BuildError::Limit("DiskANN retired bitmap size overflow".into()))?
+                / 64,
+        )
+        .map_err(|_| BuildError::Limit("DiskANN retired bitmap size overflow".into()))?;
+        let mut words = Vec::new();
+        words
+            .try_reserve_exact(word_count)
+            .map_err(|_| BuildError::Limit("cannot allocate DiskANN retired bitmap".into()))?;
+        words.resize(word_count, 0);
+        Ok(Self {
+            words: words.into_boxed_slice(),
+            total_count,
+            count: 0,
+        })
+    }
+
+    /// Sets one native local id. Returns `false` when it is out of range or was
+    /// already retired, so a duplicate mapping fails the load closed.
+    pub(crate) fn insert(&mut self, native: u32) -> bool {
+        if native >= self.total_count {
+            return false;
+        }
+        let word = native as usize >> 6;
+        let bit = 1u64 << (native & 63);
+        if self.words[word] & bit != 0 {
+            return false;
+        }
+        self.words[word] |= bit;
+        self.count = self.count.saturating_add(1);
+        true
+    }
+
+    pub(crate) fn contains_native(&self, native: u32) -> bool {
+        if native >= self.total_count {
+            return false;
+        }
+        self.words[native as usize >> 6] & (1u64 << (native & 63)) != 0
+    }
+
+    pub(crate) fn count(&self) -> u64 {
+        self.count
+    }
+
+    pub(crate) fn retained_bytes(&self) -> usize {
+        self.words
+            .len()
+            .saturating_mul(size_of::<u64>())
+            .saturating_add(size_of::<Self>())
+    }
+}
+
+/// Dense native-local-id to public-rowid navigation hint (`8 B * N`).
+///
+/// Strictly non-authoritative: every candidate that survives to the top-`R`
+/// rerank is re-read through the canonical three-table `RerankPoint` shape, so a
+/// stale or tampered map can never return a non-matching rowid, a retired row or
+/// an approximate distance.
+#[derive(Debug)]
+pub(crate) struct RowidMap {
+    rowids: Box<[u64]>,
+}
+
+impl RowidMap {
+    /// Conservative retained bytes of one map for a population.
+    pub(crate) fn estimated_bytes(total_count: u64) -> BuildResult<usize> {
+        let count = usize::try_from(total_count)
+            .map_err(|_| BuildError::Limit("DiskANN rowid map size overflow".into()))?;
+        count
+            .checked_mul(size_of::<u64>())
+            .and_then(|bytes| bytes.checked_add(size_of::<Self>()))
+            .ok_or_else(|| BuildError::Limit("DiskANN rowid map size overflow".into()))
+    }
+
+    /// Moves an exactly sized rowid vector into the map.
+    pub(crate) fn try_from_vec(rowids: Vec<u64>) -> BuildResult<Self> {
+        if rowids.len() != rowids.capacity() {
+            return Err(BuildError::Limit(
+                "DiskANN rowid map capacity is not exact".into(),
+            ));
+        }
+        Ok(Self {
+            rowids: rowids.into_boxed_slice(),
+        })
+    }
+
+    pub(crate) fn get(&self, local: u32) -> Option<u64> {
+        self.rowids.get(local as usize).copied()
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.rowids.len()
+    }
+
+    pub(crate) fn retained_bytes(&self) -> usize {
+        self.rowids
+            .len()
+            .saturating_mul(size_of::<u64>())
+            .saturating_add(size_of::<Self>())
+    }
 }
 
 /// Admit-until-full store of raw packed code slabs, keyed by slab id.
@@ -600,6 +737,14 @@ pub(crate) struct NavCache {
     key: CacheKey,
     quant: CachedQuantState,
     adj: AdjCache,
+    /// Validated retirement bitmap for this generation, leased out during one
+    /// traversal so the slab/adjacency stores can never evict it mid-query.
+    retired: Option<RetiredBitmap>,
+    /// Lazy dense rowid navigation hint for filtered quantized traversals.
+    rowid_map: Option<RowidMap>,
+    /// True while a filtered traversal is consuming `rowid_map`; shrink_to and
+    /// slab bucket-growth repair then evict adjacency and slabs around it.
+    pin_rowid_map: bool,
 }
 
 impl NavCache {
@@ -609,6 +754,9 @@ impl NavCache {
             key,
             quant: CachedQuantState::Unquantized,
             adj: AdjCache::new(),
+            retired: None,
+            rowid_map: None,
+            pin_rowid_map: false,
         }
     }
 
@@ -630,6 +778,9 @@ impl NavCache {
                 slabs: SlabCache::new(),
             },
             adj: AdjCache::new(),
+            retired: None,
+            rowid_map: None,
+            pin_rowid_map: false,
         }
     }
 
@@ -689,10 +840,48 @@ impl NavCache {
             .saturating_add(self.slabs_bytes())
             .saturating_add(self.adj_bytes())
             .saturating_add(self.map_slack())
+            .saturating_add(self.retired_bytes())
+            .saturating_add(self.rowid_map_bytes())
     }
 
     pub(crate) fn key(&self) -> &CacheKey {
         &self.key
+    }
+
+    /// Retained bytes of the cached retirement bitmap, zero when absent.
+    pub(crate) fn retired_bytes(&self) -> usize {
+        self.retired
+            .as_ref()
+            .map_or(0, RetiredBitmap::retained_bytes)
+    }
+
+    /// Takes the retirement bitmap out for one traversal (zero double counting).
+    pub(crate) fn take_retired(&mut self) -> Option<RetiredBitmap> {
+        self.retired.take()
+    }
+
+    /// Restores the bitmap that [`Self::take_retired`] leased out.
+    pub(crate) fn put_retired(&mut self, bitmap: RetiredBitmap) {
+        self.retired = Some(bitmap);
+    }
+
+    pub(crate) fn rowid_map(&self) -> Option<&RowidMap> {
+        self.rowid_map.as_ref()
+    }
+
+    /// Installs a validated rowid map; the caller already admitted its bytes.
+    pub(crate) fn set_rowid_map(&mut self, map: RowidMap) {
+        self.rowid_map = Some(map);
+    }
+
+    /// Pins the rowid map across slab bucket growth for one filtered traversal.
+    pub(crate) fn set_pin_rowid_map(&mut self, pin: bool) {
+        self.pin_rowid_map = pin;
+    }
+
+    /// Retained bytes of the cached rowid map, zero when absent.
+    fn rowid_map_bytes(&self) -> usize {
+        self.rowid_map.as_ref().map_or(0, RowidMap::retained_bytes)
     }
 
     pub(crate) fn is_quantized(&self) -> bool {
@@ -919,11 +1108,27 @@ impl NavCache {
     ///
     /// `false` means the cache cannot represent this budget at all; the caller
     /// then drops it instead of serving from a cache that exceeds `cache_bytes`.
-    /// Adjacency lists go first, then code slabs, always most-recently-inserted
-    /// first, so the medoid-adjacent upper-graph hubs every traversal starts from
-    /// are the last thing released.
+    /// Adjacency lists go first, then the unpinned rowid map, then code slabs,
+    /// always most-recently-inserted first, so the medoid-adjacent upper-graph
+    /// hubs every traversal starts from are the last thing released. The
+    /// retirement bitmap is never dropped: it is the authority-free liveness
+    /// input every graph route needs.
     pub(crate) fn shrink_to(&mut self, cap: usize) -> bool {
-        if self.base_bytes() > cap {
+        let keep_rowid_map = self.pin_rowid_map;
+        self.shrink_to_inner(cap, keep_rowid_map)
+    }
+
+    fn shrink_to_inner(&mut self, cap: usize, keep_rowid_map: bool) -> bool {
+        if self
+            .base_bytes()
+            .saturating_add(self.retired_bytes())
+            .saturating_add(self.rowid_map_bytes())
+            > cap
+            && keep_rowid_map
+        {
+            return false;
+        }
+        if self.base_bytes().saturating_add(self.retired_bytes()) > cap {
             return false;
         }
         loop {
@@ -933,14 +1138,17 @@ impl NavCache {
             if self.adj.pop_latest() {
                 continue;
             }
+            if !keep_rowid_map && self.rowid_map.take().is_some() {
+                continue;
+            }
             if self.pop_latest_slab() {
                 continue;
             }
-            // No entry can be released: the bytes left are the base plus bucket
-            // slack, which an emptied store has already returned. Rebuild the
-            // survivors into minimal containers (fallibly) so slack stops
-            // counting, and decline - never overspend - if that fails or is not
-            // enough.
+            // No entry can be released: the bytes left are the base, the retired
+            // bitmap and bucket slack, which an emptied store has already
+            // returned. Rebuild the survivors into minimal containers (fallibly)
+            // so slack stops counting, and decline - never overspend - if that
+            // fails or is not enough.
             if !self.rebuild_shrunk_maps() {
                 return false;
             }
@@ -971,6 +1179,7 @@ mod tests {
             },
             data_version: 5,
             schema_version: 6,
+            retired_count: 12,
         }
     }
 
@@ -1064,9 +1273,12 @@ mod tests {
         let mut changed = key();
         changed.schema_version += 1;
         variants.push(("schema_version", changed));
-        // All eleven fields (with both shadow-stamp components) participate, so
+        let mut changed = key();
+        changed.retired_count += 1;
+        variants.push(("retired_count", changed));
+        // All twelve fields (with both shadow-stamp components) participate, so
         // no variant may compare equal to the key it was derived from.
-        assert_eq!(variants.len(), 12);
+        assert_eq!(variants.len(), 13);
         for (field, variant) in variants {
             assert_ne!(key(), variant, "{field} must invalidate the cache");
         }
@@ -1543,5 +1755,140 @@ mod tests {
             .try_insert_slab_boxed(3, b"codes".to_vec().into_boxed_slice(), usize::MAX)
             .is_ok());
         assert_eq!(cached.get_slab(3), Some(&b"codes"[..]));
+    }
+
+    #[test]
+    fn retired_bitmap_boundaries_duplicates_and_bytes() {
+        for total in [0u32, 1, 63, 64, 65, 500_000] {
+            let mut bitmap = RetiredBitmap::try_new(total).expect("bitmap");
+            assert_eq!(bitmap.count(), 0);
+            assert!(
+                bitmap.retained_bytes()
+                    >= RetiredBitmap::estimated_bytes(u64::from(total)).unwrap()
+            );
+            assert!(!bitmap.contains_native(total));
+            assert!(!bitmap.insert(total), "an out-of-range id is rejected");
+            if total > 0 {
+                assert!(bitmap.insert(0));
+                assert!(!bitmap.insert(0), "a duplicate id is rejected");
+                assert!(bitmap.contains_native(0));
+                assert_eq!(bitmap.count(), 1);
+            }
+            if total > 1 {
+                assert!(bitmap.insert(total - 1));
+                assert!(bitmap.contains_native(total - 1));
+                assert_eq!(bitmap.count(), 2);
+            }
+        }
+        // Every boundary word carries independent bits.
+        let mut bitmap = RetiredBitmap::try_new(130).unwrap();
+        for native in [0u32, 1, 63, 64, 65, 127, 128, 129] {
+            assert!(bitmap.insert(native));
+        }
+        for native in [0u32, 1, 63, 64, 65, 127, 128, 129] {
+            assert!(bitmap.contains_native(native), "{native}");
+        }
+        for native in [2u32, 62, 66, 126, 130, u32::MAX] {
+            assert!(!bitmap.contains_native(native), "{native}");
+        }
+        assert_eq!(bitmap.count(), 8);
+        // The estimated bytes are constant in churn percentage and exact at the
+        // defined populations.
+        assert_eq!(
+            RetiredBitmap::estimated_bytes(100_000).unwrap(),
+            (100_000usize.div_ceil(64)) * 8 + size_of::<RetiredBitmap>()
+        );
+        assert_eq!(
+            RetiredBitmap::estimated_bytes(500_000).unwrap(),
+            (500_000usize.div_ceil(64)) * 8 + size_of::<RetiredBitmap>()
+        );
+        assert_eq!(
+            RetiredBitmap::estimated_bytes(1_000_000).unwrap(),
+            (1_000_000usize.div_ceil(64)) * 8 + size_of::<RetiredBitmap>()
+        );
+    }
+
+    #[test]
+    fn rowid_map_bounds_and_byte_accounting() {
+        let map = RowidMap::try_from_vec(vec![7, 9, 11]).unwrap();
+        assert_eq!(map.len(), 3);
+        assert_eq!(map.get(0), Some(7));
+        assert_eq!(map.get(2), Some(11));
+        assert_eq!(map.get(3), None);
+        assert_eq!(map.get(u32::MAX), None);
+        assert_eq!(map.retained_bytes(), 3 * 8 + size_of::<RowidMap>());
+        assert_eq!(RowidMap::estimated_bytes(3).unwrap(), map.retained_bytes());
+        // A non-exact capacity is rejected rather than silently over-charging.
+        let mut slack = Vec::with_capacity(8);
+        slack.push(1u64);
+        assert!(RowidMap::try_from_vec(slack).is_err());
+        assert_eq!(RowidMap::estimated_bytes(0).unwrap(), size_of::<RowidMap>());
+    }
+
+    #[test]
+    fn shrink_drops_rowid_map_before_slabs_and_never_when_pinned() {
+        let payload = [0xABu8; 400];
+        let mut cached = quantized();
+        let map = RowidMap::try_from_vec(vec![0; 16]).unwrap();
+        let map_bytes = map.retained_bytes();
+        cached.set_rowid_map(map);
+        let cap = cached.base_bytes() + map_bytes + 6_000;
+        for node in 0..4u32 {
+            assert!(cached.try_insert_adj(node, &[1, 2], cap));
+        }
+        for slab in 0..4u32 {
+            assert!(cached.try_insert_slab(slab, &payload, cap));
+        }
+        // Unpinned shrink releases adjacency, then the rowid map, then slabs.
+        assert!(cached.shrink_to(cached.base_bytes() + 1_000));
+        assert!(cached.rowid_map().is_none());
+        assert!(cached.get_slab(0).is_some());
+
+        // A pinned map survives adjacency and slab eviction until it alone no
+        // longer fits.
+        let mut cached = quantized();
+        let map = RowidMap::try_from_vec(vec![0; 16]).unwrap();
+        let map_bytes = map.retained_bytes();
+        cached.set_rowid_map(map);
+        cached.set_pin_rowid_map(true);
+        let cap = cached.base_bytes() + map_bytes + 6_000;
+        for node in 0..4u32 {
+            assert!(cached.try_insert_adj(node, &[1, 2], cap));
+        }
+        for slab in 0..4u32 {
+            assert!(cached.try_insert_slab(slab, &payload, cap));
+        }
+        // Force bucket-growth repair by inserting one more slab at a cap that
+        // the new entry no longer fits: it declines without dropping the map.
+        assert!(!cached.can_admit_slab(400, cached.retained_bytes() + 8));
+        let _ = cached.try_insert_slab(9, &payload, cached.retained_bytes() + 8);
+        assert!(cached.rowid_map().is_some());
+        assert!(cached.shrink_to(cached.base_bytes() + map_bytes));
+        assert!(cached.rowid_map().is_some());
+        assert_eq!(cached.adj_len(), 0);
+        assert_eq!(
+            cached.retained_bytes(),
+            cached.base_bytes() + map_bytes,
+            "only the pinned map and base survive"
+        );
+        assert!(!cached.shrink_to(cached.base_bytes()));
+    }
+
+    #[test]
+    fn leased_retired_bitmap_is_excluded_then_restored() {
+        let mut cached = quantized();
+        let mut bitmap = RetiredBitmap::try_new(16).unwrap();
+        assert!(bitmap.insert(3));
+        let bytes = bitmap.retained_bytes();
+        cached.put_retired(bitmap);
+        assert_eq!(cached.retired_bytes(), bytes);
+        let taken = cached.take_retired().expect("retired bitmap");
+        assert_eq!(cached.retired_bytes(), 0);
+        assert!(taken.contains_native(3));
+        cached.put_retired(taken);
+        assert_eq!(cached.retired_bytes(), bytes);
+        // A retired bitmap is never the victim of a shrink.
+        assert!(cached.shrink_to(cached.base_bytes() + bytes));
+        assert_eq!(cached.retired_bytes(), bytes);
     }
 }

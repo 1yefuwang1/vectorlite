@@ -282,14 +282,14 @@ On graph routes (`!exact_route`), execute in strict disjoint priority order:
 
 | ID | Summary | Status | Dependencies |
 |---|---|---|---|
-| T0 | Freeze baseline Release artifact & local churn/filter AB/BA harness | pending | — |
-| T1 | `RetiredBitmap`, `RowidMap`, `CacheKey.retired_count`, and `NavCache` shrink/pin/lease APIs | pending | T0 |
-| T2 | Decoupled `load_retired_bitmap` & warm cached-bitmap path in `query.rs` (H3) | pending | T1 |
-| T3 | Lazy `RowidMap` filter path, calibrated `exact_route` cutoff, adaptive filter beam & `exact_route` cache preservation (H2) | pending | T1, T2 |
-| T4 | Debug counters & CTest (`diskann_query_counts.c`) updates for H3 + H2 | pending | T2, T3 |
-| T5 | Python regression & D10/budget/auth test updates (`test_diskann_deferred_query.py`) | pending | T2, T3, T4 |
-| T6 | Documentation (`doc/diskann.md`, `plans/README.md`) & full local verification suites | pending | T4, T5 |
-| T7 | Local AB/BA gates + real SIFT-100k/500k & ArXiv-100k Area-3 re-benchmark campaign | pending | T6 |
+| T0 | Freeze baseline Release artifact & local churn/filter AB/BA harness | done | — |
+| T1 | `RetiredBitmap`, `RowidMap`, `CacheKey.retired_count`, and `NavCache` shrink/pin/lease APIs | done | T0 |
+| T2 | Decoupled `load_retired_bitmap` & warm cached-bitmap path in `query.rs` (H3) | done | T1 |
+| T3 | Lazy `RowidMap` filter path, calibrated `exact_route` cutoff, adaptive filter beam & `exact_route` cache preservation (H2) | done | T1, T2 |
+| T4 | Debug counters & CTest (`diskann_query_counts.c`) updates for H3 + H2 | done | T2, T3 |
+| T5 | Python regression & D10/budget/auth test updates (`test_diskann_deferred_query.py`) | done | T2, T3, T4 |
+| T6 | Documentation (`doc/diskann.md`, `plans/README.md`) & full local verification suites | done | T4, T5 |
+| T7 | Local AB/BA gates + real SIFT-100k/500k & ArXiv-100k Area-3 re-benchmark campaign | blocked (H2 C2 gates; see results.md) | T6 |
 
 ### Detailed Tasks
 

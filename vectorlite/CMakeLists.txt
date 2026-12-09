@@ -186,6 +186,10 @@ if(BUILD_TESTING)
        AND NOT CMAKE_CONFIGURATION_TYPES)
         add_executable(diskann_query_counts_test tests/diskann_query_counts.c)
         target_link_libraries(diskann_query_counts_test PRIVATE unofficial::sqlite3::sqlite3)
+        if(NOT WIN32)
+            # The fixtures use sin()/cos(); libm is not always transitive here.
+            target_link_libraries(diskann_query_counts_test PRIVATE m)
+        endif()
         target_include_directories(diskann_query_counts_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
         set_target_properties(diskann_query_counts_test PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED YES)
         add_dependencies(diskann_query_counts_test vectorlite)
@@ -197,6 +201,11 @@ if(BUILD_TESTING)
 
         add_executable(diskann_write_shape_counts_test tests/diskann_write_shape_counts.c)
         target_link_libraries(diskann_write_shape_counts_test PRIVATE unofficial::sqlite3::sqlite3)
+        if(NOT WIN32)
+            # The deterministic fixture uses sin(); the static SQLite link does not
+            # pull libm transitively on every toolchain.
+            target_link_libraries(diskann_write_shape_counts_test PRIVATE m)
+        endif()
         target_include_directories(diskann_write_shape_counts_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
         set_target_properties(diskann_write_shape_counts_test PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED YES)
         add_dependencies(diskann_write_shape_counts_test vectorlite)

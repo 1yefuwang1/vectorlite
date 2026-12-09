@@ -6454,15 +6454,13 @@ def _nav_fallback_query(db, effective_l):
 
 
 def test_nav_cache_exact_and_fallback_routes_evict():
-    """C3.6/D7: a route that never probes the entry still drops it.
+    """C3.6/D7: exact_route preserves a fitting entry and evicts otherwise.
 
-    (a) `exact_route` never takes the cache lease, so the warm entry the previous
-    graph query committed must be dropped by the exact query itself: the byte
-    gauge falls to zero, exactly one eviction is recorded with no hit or miss, and
-    the next graph query is a cold miss that re-admits an entry.
+    (a) `exact_route` leases the entry and preserves it under the default budget:
+    no eviction is recorded and the next graph query is a warm hit.
     (b) Arming the one-shot force_nav_cache_off() hook before that same exact_route
     query evicts the retained entry at operation start, so "off" holds even on a
-    route that would otherwise never have probed the cache.
+    route that would otherwise never probe the cache.
     (c) A churned generation whose retired set no longer fits the reader allowance
     takes `graph.fallback`, which also never leases the cache: the resident entry
     is dropped before the three-table fallback executes.
@@ -6470,7 +6468,7 @@ def test_nav_cache_exact_and_fallback_routes_evict():
     Debug counters are asserted only where this artifact exports them; the rows
     contract runs on both artifact kinds.
     """
-    # (a) exact_route after a warm graph query.
+    # (a) exact_route after a warm graph query preserves the fitting entry.
     db, _candidate = _phase3_db()
     try:
         baseline = _phase3_warm(db)
@@ -6481,11 +6479,11 @@ def test_nav_cache_exact_and_fallback_routes_evict():
         delta = _nav_cache_delta(before, _nav_cache_snapshot())
         assert [row[0] for row in exact] == [1], exact
         if delta is not None:
-            assert delta["bytes"] == 0, delta
-            assert delta["evictions"] >= 1, delta
+            assert delta["bytes"] == before["bytes"], delta
+            assert delta["evictions"] == 0, delta
             assert delta["hits"] == 0 and delta["misses"] == 0, delta
             rows, after = _phase3_query(db)
-            assert after["hits"] == 0 and after["misses"] == 1, after
+            assert after["hits"] == 1 and after["misses"] == 0, after
             assert after["bytes"] > 0, after
         else:
             rows, _ = _phase3_query(db)
@@ -6515,15 +6513,16 @@ def test_nav_cache_exact_and_fallback_routes_evict():
     finally:
         db.close()
 
-    # (c) graph.fallback after a warm entry, forced by the larger core floor.
+    # (c) graph.fallback after a cold-admitted entry, forced by the larger core
+    # floor. This fixture is tight enough that the 32 KiB warm retirement probe
+    # reserve cannot fit, so a churned query takes the cold decoupled loader and
+    # still commits its navigation entry; the L=47 floor then cannot admit the
+    # retired set and the fallback drops that entry.
     db = _nav_fallback_db()
     try:
-        # One cold admission, then the warm hit that leaves an entry resident.
-        _nav_fallback_query(db, _NAV_FALLBACK_WARM_L)
         warm_rows, warm_delta = _nav_fallback_query(db, _NAV_FALLBACK_WARM_L)
         assert len(warm_rows) == 10, warm_rows
         if warm_delta is not None:
-            assert warm_delta["hits"] == 1, warm_delta
             assert warm_delta["bytes"] > 0, warm_delta
         fallbacks_before = _debug_counter("vectorlite_test_retired_fallbacks")
         before = _nav_cache_snapshot()
@@ -6540,7 +6539,7 @@ def test_nav_cache_exact_and_fallback_routes_evict():
             assert delta["evictions"] >= 1, delta
             assert delta["hits"] == 0 and delta["misses"] == 0, delta
             _, after = _nav_fallback_query(db, _NAV_FALLBACK_WARM_L)
-            assert after["hits"] == 0 and after["misses"] == 1, after
+            assert after["misses"] == 1, after
             assert after["bytes"] > 0, after
     finally:
         db.close()
@@ -9157,3 +9156,235 @@ def test_cross_connection_wal_publish_with_open_projected_cursor(tmp_path):
         reader.close()
 
 
+
+
+# ---------------------------------------------------------------------------
+# P0 H3/H2: decoupled cached retired bitmap, lazy RowidMap, exact cutoff and
+# the bounded low-selectivity filter beam.
+# ---------------------------------------------------------------------------
+
+_P0_CHURN_OPTIONS = "degree=4,build_list_size=4,search_list_size=4,max_visits=4096"
+
+
+def _p0_churn_db(*, rows=600, retired=100, options=_P0_CHURN_OPTIONS, path=":memory:"):
+    """A churned published fixture: chain CSR plus supported DELETEs."""
+    db = open_db(path)
+    try:
+        create(db, dim=2, options=options)
+        for i in range(rows):
+            insert(db, i, [i, 0])
+        inject_csr(
+            db,
+            adjacency=[[(i + 1) % rows] for i in range(rows)] + [[0]],
+        )
+        if retired:
+            for rid in range(rows - retired, rows):
+                db.execute("DELETE FROM v WHERE rowid=?", (rid,))
+        return db
+    except BaseException:
+        db.close()
+        raise
+
+
+def test_retired_bitmap_high_churn_warm_cache_and_parity():
+    """H3/C1: 22,000 retired rows stay on the graph route and cache the bitmap.
+
+    The old 12 B/row reader charge crossed the 256 KiB `MAX_READER_BYTES` cliff at
+    ~20.5k retired rows. The dense N/8 bitmap is admitted against the post-floor
+    head instead, so the cold query advertises no fallback, the warm query runs
+    only the bounded 1-row authentication probe, and both return identical rows
+    to a forced-uncached sibling.
+    """
+    db = _p0_churn_db(rows=25_000, retired=22_000)
+    try:
+        counters = (
+            "vectorlite_test_retired_admissions",
+            "vectorlite_test_retired_fallbacks",
+            "vectorlite_test_retired_cache_hits",
+            "vectorlite_test_retired_size",
+            "vectorlite_test_nav_cache_hits",
+        )
+        cold_before = _debug_counters(*counters)
+        cold = query(db, vector=[0, 0], k=10, l=10, project=True)
+        cold_after = _debug_counters(*counters)
+        warm_before = _debug_counters(*counters)
+        stmt_before = _query_stmt_state()
+        warm = query(db, vector=[0, 0], k=10, l=10, project=True)
+        stmt_after = _query_stmt_state()
+        warm_after = _debug_counters(*counters)
+        assert _rows_signature(cold, True) == _rows_signature(warm, True)
+        if cold_before[0] is not None:
+            assert cold_after[0] - cold_before[0] == 1, cold_before
+            assert cold_after[1] - cold_before[1] == 0, cold_before
+            assert cold_after[3] == 22_000, cold_after
+            assert warm_after[2] - warm_before[2] == 1, warm_before
+            assert warm_after[0] - warm_before[0] == 0, warm_before
+            assert warm_after[1] - warm_before[1] == 0, warm_before
+            assert warm_after[3] == 22_000, warm_after
+            assert warm_after[4] - warm_before[4] == 1, warm_before
+            window = _query_stmt_window(stmt_before, stmt_after)
+            assert window == (1, 1), window
+        _force_nav_cache_off()
+        uncached = query(db, vector=[0, 0], k=10, l=10, project=True)
+        assert _rows_signature(uncached, True) == _rows_signature(cold, True)
+    finally:
+        db.close()
+
+
+def test_retired_bitmap_invalidates_on_same_and_cross_connection_delete(tmp_path):
+    """C1/H3: any retirement change forces a miss and a fresh authenticated load."""
+    path = tmp_path / "p0-retired-invalidation.db"
+    db = _p0_churn_db(rows=600, retired=100, path=path)
+    other = None
+    try:
+        first = query(db, vector=[0, 0], k=10, l=10, project=False)
+        warm = query(db, vector=[0, 0], k=10, l=10, project=False)
+        assert _rows_signature(first, False) == _rows_signature(warm, False)
+        counters = (
+            "vectorlite_test_retired_admissions",
+            "vectorlite_test_retired_cache_hits",
+        )
+        before = _debug_counters(*counters)
+        db.execute("DELETE FROM v WHERE rowid=?", (10,))
+        after_dml = _debug_counters(*counters)
+        served = query(db, vector=[0, 0], k=10, l=10, project=False)
+        after = _debug_counters(*counters)
+        assert served
+        if before[0] is not None:
+            assert after_dml[0] == before[0], before
+            assert after[0] - before[0] == 1, (before, after)
+            assert after[1] - before[1] == 0, (before, after)
+
+        # A committed cross-connection retirement moves PRAGMA data_version.
+        other = open_db(path)
+        other.execute("DELETE FROM v WHERE rowid=?", (11,))
+        before = _debug_counters(*counters)
+        served = query(db, vector=[0, 0], k=10, l=10, project=False)
+        after = _debug_counters(*counters)
+        assert served
+        if before[0] is not None:
+            assert after[0] - before[0] == 1, (before, after)
+            assert after[1] - before[1] == 0, (before, after)
+    finally:
+        if other is not None:
+            other.close()
+        db.close()
+
+
+def test_retired_bitmap_warm_authorizer_deny_and_ignore_fail_closed():
+    """C1/H3: the warm 1-row probe preserves BOTH auth failure modes."""
+    db = _p0_churn_db(rows=600, retired=100)
+    try:
+        query(db, vector=[0, 0], k=10, l=10, project=False)
+        query(db, vector=[0, 0], k=10, l=10, project=False)
+
+        def deny(action, arg1, arg2, _dbname, _trigger):
+            if (
+                action == sqlite3.SQLITE_READ
+                and (arg1 or "").endswith("v_diskann_generation_retired")
+                and (arg2 or "").lower() == "native_local_id"
+            ):
+                return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+
+        def ignore(action, arg1, arg2, _dbname, _trigger):
+            if (
+                action == sqlite3.SQLITE_READ
+                and (arg1 or "").endswith("v_diskann_generation_retired")
+                and (arg2 or "").lower() == "native_local_id"
+            ):
+                return sqlite3.SQLITE_IGNORE
+            return sqlite3.SQLITE_OK
+
+        for callback, code in ((deny, sqlite3.SQLITE_AUTH), (ignore, sqlite3.SQLITE_CORRUPT)):
+            db.set_authorizer(callback)
+            try:
+                error = None
+                try:
+                    query(db, vector=[0, 0], k=10, l=10, project=False)
+                except sqlite3.Error as caught:
+                    error = caught
+                assert error is not None, callback
+                assert error.sqlite_errorcode & 255 == code, error
+            finally:
+                db.set_authorizer(None)
+        # Removing the authorizer returns to a fresh cold load and success.
+        assert query(db, vector=[0, 0], k=10, l=10, project=False)
+    finally:
+        db.close()
+
+
+def test_filtered_rowid_map_graph_route_and_exact_cutoff_boundary():
+    """H2/C3: 513 ids take the graph route, 512 stay exact, warm uses O(1) RAM."""
+    db, _candidate = _phase3_db(rows=800)
+    try:
+        def filtered(ids):
+            payload = ",".join(str(i) for i in ids)
+            return query(
+                db,
+                vector=_PHASE3_VECTOR,
+                k=10,
+                l=40,
+                project=True,
+                filter_sql=f"AND rowid IN ({payload})",
+            )
+
+        ids_512 = list(range(1, 513))
+        ids_513 = list(range(1, 514))
+        counters = (
+            "vectorlite_test_rowid_map_hits",
+            "vectorlite_test_rowid_map_loads",
+            "vectorlite_test_node_identity_executions",
+        )
+        before = _debug_counters(*counters)
+        exact_rows = filtered(ids_512)
+        after_exact = _debug_counters(*counters)
+        assert len(exact_rows) == 10, exact_rows
+        if before[0] is not None:
+            assert after_exact[0] - before[0] == 0, (before, after_exact)
+            assert after_exact[1] - before[1] == 0, (before, after_exact)
+
+        cold_before = _debug_counters(*counters)
+        cold_rows = filtered(ids_513)
+        cold_after = _debug_counters(*counters)
+        warm_before = _debug_counters(*counters)
+        warm_rows = filtered(ids_513)
+        warm_after = _debug_counters(*counters)
+        assert _rows_signature(cold_rows, True) == _rows_signature(warm_rows, True)
+        if cold_before[0] is not None:
+            assert cold_after[1] - cold_before[1] == 1, (cold_before, cold_after)
+            assert warm_after[0] - warm_before[0] == 1, (warm_before, warm_after)
+            assert warm_after[1] - warm_before[1] == 0, (warm_before, warm_after)
+            assert warm_after[2] - warm_before[2] == 2, (warm_before, warm_after)
+        _force_nav_cache_off()
+        uncached = filtered(ids_513)
+        assert _rows_signature(uncached, True) == _rows_signature(cold_rows, True)
+    finally:
+        db.close()
+
+
+def test_adaptive_filter_beam_tight_max_visits_stays_at_base():
+    """H2/C1: below 16,384 visits the beam keeps `base_l` and never overruns."""
+    db = _p0_churn_db(
+        rows=800,
+        retired=0,
+        options="degree=4,build_list_size=8,search_list_size=4,max_visits=548",
+    )
+    try:
+        payload = ",".join(str(i) for i in range(1, 514))
+        rows = query(
+            db,
+            vector=[0, 0],
+            k=10,
+            l=8,
+            project=True,
+            filter_sql=f"AND rowid IN ({payload})",
+        )
+        assert rows
+        counter = _debug_counter("vectorlite_test_last_search_l")
+        if counter is not None:
+            # effective_l is max(l, k) = 10; the beam must not widen it below
+            # the 16,384-visit gate.
+            assert counter == 10, counter
+    finally:
+        db.close()

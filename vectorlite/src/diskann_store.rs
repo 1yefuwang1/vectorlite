@@ -896,7 +896,17 @@ impl QueryStatements {
     /// Demotes largest-first, preferring Tier-B before Tier-A, until admitted
     /// bytes fit `admitted_cap`.
     pub(crate) fn trim_to_cap(&mut self) {
-        while self.aggregate().saturating_add(self.leased_anchor_bytes) > self.admitted_cap {
+        let cap = self.admitted_cap;
+        self.trim_to_cap_with_leased(cap);
+    }
+
+    /// Demotes largest-first until in-slot bytes plus the live leased anchor fit
+    /// an explicit cap, without changing the pool's admission ceiling.
+    ///
+    /// The exact route uses this to trim stale slots to the envelope it is about
+    /// to occupy before preserving a warm navigation entry.
+    pub(crate) fn trim_to_cap_with_leased(&mut self, cap: usize) {
+        while self.aggregate().saturating_add(self.leased_anchor_bytes) > cap {
             let Some(slot) = self
                 .largest_slot(QUERY_TIER_A_SLOTS..QUERY_SLOTS)
                 .or_else(|| self.largest_slot(0..QUERY_TIER_A_SLOTS))
@@ -2746,6 +2756,7 @@ mod nav_cache_lease_tests {
             },
             data_version: 0,
             schema_version: 0,
+            retired_count: 0,
         }
     }
 
@@ -3180,6 +3191,28 @@ mod query_statement_tests {
         assert_eq!(pool.slot_bytes(QSLOT_RERANK_POINT), 100);
         #[cfg(debug_assertions)]
         assert_eq!(gauge(), before - 3);
+    }
+
+    #[test]
+    fn trim_to_cap_with_leased_demotes_around_a_live_anchor() {
+        let _guard = gauge_lock();
+        let mut pool = QueryStatements::new();
+        pool.set_admitted_cap(usize::MAX);
+        assert!(pool.try_admit_within_cap(QSLOT_NODE_EXPAND, retained(150)));
+        assert!(pool.try_admit_within_cap(QSLOT_GENERATION, retained(400)));
+        pool.register_new_anchor(200, 0);
+        assert_eq!(pool.aggregate(), 550);
+        assert_eq!(pool.leased_anchor_bytes(), 200);
+        // The explicit cap includes the live lease: Tier-B goes first and the
+        // remaining Tier-A reader fits exactly.
+        pool.trim_to_cap_with_leased(350);
+        assert_eq!(pool.aggregate(), 150);
+        assert_eq!(pool.leased_anchor_bytes(), 200);
+        assert_eq!(pool.slot_bytes(QSLOT_NODE_EXPAND), 150);
+        // An empty pool over a live lease still stops cleanly.
+        pool.trim_to_cap_with_leased(100);
+        assert_eq!(pool.aggregate(), 0);
+        assert_eq!(pool.leased_anchor_bytes(), 200);
     }
 
     #[test]
