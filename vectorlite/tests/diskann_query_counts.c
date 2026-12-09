@@ -2785,6 +2785,92 @@ int main(int argc, char **argv) {
   CHECK(filtered_warm.after_finalize.prepares == 0);
   CHECK(filtered_warm.after_finalize.finalizes == 0);
 
+  /* --- T4(c) mixed exact_route + graph workload: an exact `rowid = ?` query
+   * leases the resident entry, keeps it when the key matches and it fits the
+   * exact envelope, and therefore commits it back. The entry is never evicted
+   * (nav_evictions == 0, nav_bytes > 0) and the next graph query is still a warm
+   * hit with bit-identical rows and a conserved statement window. The uncached
+   * exact window that precedes the warm graph window is the 0-ULP reference, and
+   * its forced hooks also drop the entry the previous filtered window left, so
+   * this block starts from a known-cold table. --- */
+  {
+    KnnMeasurement exact_reference;
+    KnnMeasurement mixed_graph_cold;
+    KnnMeasurement mixed_exact;
+    KnnMeasurement mixed_graph_warm;
+    static char mixed_exact_sql[512];
+    MeasureSpec spec;
+    int written;
+
+    test_api.force_query_readers_off();
+    test_api.force_nav_cache_off();
+    written = snprintf(mixed_exact_sql, sizeof(mixed_exact_sql),
+                       "SELECT rowid, embedding, distance FROM %s WHERE "
+                       "rowid=7 AND knn_search(embedding, "
+                       "knn_param(?1,%d,'{\"search_list_size\":%d}'))",
+                       SUCCESS_TABLE, SUCCESS_K, SUCCESS_LOW_L);
+    REQUIRE(written > 0 && (size_t)written < sizeof(mixed_exact_sql));
+    memset(&spec, 0, sizeof(spec));
+    spec.k = SUCCESS_K;
+    spec.l = SUCCESS_LOW_L;
+    spec.vector = query_vector;
+    spec.dimension = DIMENSION;
+    spec.reset = 1;
+    spec.projected = 1;
+    spec.sql_override = mixed_exact_sql;
+    exact_reference = measure_knn_window(db, SUCCESS_TABLE, spec);
+    mixed_graph_cold = measure_knn_rows(db, SUCCESS_TABLE, SUCCESS_K,
+                                        SUCCESS_LOW_L, query_vector, DIMENSION);
+    mixed_exact = measure_knn_window(db, SUCCESS_TABLE, spec);
+    mixed_graph_warm = measure_knn_rows(db, SUCCESS_TABLE, SUCCESS_K,
+                                        SUCCESS_LOW_L, query_vector, DIMENSION);
+    printf("MEASURED_MIXED_EXACT cold_nav_misses=%" PRIu64
+           " cold_nav_bytes=%" PRIu64 " exact_rows=%zu"
+           " exact_projection=%" PRIu64 " exact_nav_hits=%" PRIu64
+           " exact_nav_misses=%" PRIu64 " exact_nav_evictions=%" PRIu64
+           " exact_nav_bytes=%" PRIu64 " warm_nav_hits=%" PRIu64
+           " warm_nav_misses=%" PRIu64 " warm_nav_bytes=%" PRIu64
+           " rows_equal=%d exact_equal_ref=%d\n",
+           mixed_graph_cold.query.nav_misses,
+           mixed_graph_cold.query.nav_bytes, mixed_exact.rows,
+           mixed_exact.query.projection, mixed_exact.query.nav_hits,
+           mixed_exact.query.nav_misses, mixed_exact.query.nav_evictions,
+           mixed_exact.query.nav_bytes, mixed_graph_warm.query.nav_hits,
+           mixed_graph_warm.query.nav_misses, mixed_graph_warm.query.nav_bytes,
+           knn_lists_identical(&mixed_graph_cold.list, &mixed_graph_warm.list),
+           knn_lists_identical(&exact_reference.list, &mixed_exact.list));
+    CHECK(exact_reference.step_code == SQLITE_DONE);
+    CHECK(exact_reference.rows == 1);
+    CHECK(mixed_graph_cold.step_code == SQLITE_DONE);
+    CHECK(mixed_graph_cold.query.nav_misses == 1);
+    CHECK(mixed_graph_cold.query.nav_bytes > 0);
+    /* The exact route preserved the resident entry: no eviction at all. */
+    CHECK(mixed_exact.step_code == SQLITE_DONE);
+    CHECK(mixed_exact.rows == 1);
+    CHECK(mixed_exact.list.count == 1);
+    CHECK(mixed_exact.list.rows[0].rowid == 7);
+    CHECK(mixed_exact.list.rows[0].vector_bytes ==
+          (size_t)DIMENSION * sizeof(float));
+    CHECK(mixed_exact.query.projection == 1);
+    CHECK(mixed_exact.query.nav_hits == 0);
+    CHECK(mixed_exact.query.nav_misses == 0);
+    CHECK(mixed_exact.query.nav_evictions == 0);
+    CHECK(mixed_exact.query.nav_bytes > 0);
+    check_statement_balance("mixed-exact-route", ROUTE_COLD, &mixed_exact);
+    CHECK(knn_lists_identical(&exact_reference.list, &mixed_exact.list));
+    CHECK(projected_vectors_identical(&exact_reference.list,
+                                      &mixed_exact.list));
+    /* The next graph query is still a warm hit on the preserved entry. */
+    CHECK(mixed_graph_warm.step_code == SQLITE_DONE);
+    CHECK(mixed_graph_warm.rows == (size_t)SUCCESS_K);
+    CHECK(mixed_graph_warm.query.nav_hits == 1);
+    CHECK(mixed_graph_warm.query.nav_misses == 0);
+    CHECK(mixed_graph_warm.query.nav_bytes > 0);
+    check_statement_balance("mixed-graph-warm", ROUTE_WARM, &mixed_graph_warm);
+    CHECK(knn_lists_identical(&mixed_graph_cold.list,
+                              &mixed_graph_warm.list));
+  }
+
   /* --- Phase-4 C3.3, counts_ok projected query: SELECT rowid, embedding,
    * distance forces the lazy x_column(COL_VECTOR) ExactPoint path. The uncached
    * window (both Debug hooks) is the byte-for-byte Format-6 reference; the cold

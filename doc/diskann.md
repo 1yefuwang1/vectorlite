@@ -895,6 +895,12 @@ through the host authorizer. `SQLITE_DENY` still fails closed with
 `SQLITE_CORRUPT`; the probe is prepared only after reserving
 `TRANSIENT_PROBE_RESERVE = 32 KiB` in the post-floor head, and a probe whose
 measurement exceeds that reserve declines the warm path instead of overspending.
+The statement window reflects exactly that probe: a warm churned query
+(`retired_count > 0`) runs **1 prepare / 1 finalize** - the bounded 1-row auth
+probe, which is prepared and finalized inside the operation and so stays
+balanced under the statement-conservation law - while an unchurned warm query
+(`retired_count == 0`) runs **0 prepares / 0 finalizes** because it never
+prepares the probe at all.
 `NavRoute::Local` (cache off, unreadable txn state, tight budget, declined cold
 cache) charges the bitmap through `PublishedGraph::graph_core_bytes()` exactly
 once alongside the readers and `REPREPARE_HEADROOM`.

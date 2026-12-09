@@ -879,6 +879,13 @@ impl NavCache {
         self.pin_rowid_map = pin;
     }
 
+    /// Test-only view of the filtered-traversal pin, so the commit path can be
+    /// proved to never hand a pinned entry to the next operation.
+    #[cfg(test)]
+    pub(crate) fn is_rowid_map_pinned(&self) -> bool {
+        self.pin_rowid_map
+    }
+
     /// Retained bytes of the cached rowid map, zero when absent.
     fn rowid_map_bytes(&self) -> usize {
         self.rowid_map.as_ref().map_or(0, RowidMap::retained_bytes)

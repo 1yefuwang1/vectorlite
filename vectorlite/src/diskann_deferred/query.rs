@@ -4300,49 +4300,64 @@ impl<'a, 'f> PublishedGraph<'a, 'f> {
         if let Some((nav_cap, r_cap)) = warm {
             note(Verb::NavCacheHit);
             let mut cache = taken.take().expect("a warm hit takes the entry");
-            ensure_rowid_map(
-                self.table,
-                &self.generation,
-                self.filter,
-                &mut cache,
-                nav_cap,
-            )?;
-            // A quantized entry rebuilds only the per-query scorer: the frozen
-            // root encoding and the parsed parameters come from the cache, and no
-            // root, header or parameter read happens at all.
-            let traversal = match cache.quant_params() {
-                Some((header, _, layout, params)) => {
-                    let (scorer, root_distance) =
-                        QuantScorer::from_cached(params, query).map_err(quant_corrupt)?;
-                    let mut top_r: Vec<(f32, u32)> = Vec::new();
-                    reserve(&mut top_r, r_cap.saturating_add(1))?;
-                    let store = open_cached_lazy_codes(
+            // Every setup step below is fallible and the entry has already left
+            // the table, so the whole warm-hit setup is one fallible step: any
+            // `Err` releases the entry through the D7 eviction path, which keeps
+            // `NAV_CACHE_BYTES` exact and records the eviction, instead of
+            // dropping a committed entry's gauge credit on the floor.
+            let prepared = (|| -> Result<Option<QuantTraversal<'a>>> {
+                if cache.is_quantized() {
+                    // A quantization=none entry stores no codes: there is no map
+                    // to load and the legacy NodeIdentity reader already serves
+                    // its filter checks, so the optional scan never runs for it.
+                    ensure_rowid_map(
                         self.table,
                         &self.generation,
-                        header,
-                        layout,
-                        force_blob_open_fail,
+                        self.filter,
+                        &mut cache,
+                        nav_cap,
                     )?;
-                    Some(QuantTraversal {
-                        scorer,
-                        store,
-                        root_distance,
-                        top_r,
-                        r_cap,
-                        distances: Vec::new(),
-                        order: Vec::new(),
-                        slab_of: Vec::new(),
-                    })
                 }
-                None => None,
+                // A quantized entry rebuilds only the per-query scorer: the frozen
+                // root encoding and the parsed parameters come from the cache, and no
+                // root, header or parameter read happens at all.
+                let Some((header, _, layout, params)) = cache.quant_params() else {
+                    return Ok(None);
+                };
+                let (scorer, root_distance) =
+                    QuantScorer::from_cached(params, query).map_err(quant_corrupt)?;
+                let mut top_r: Vec<(f32, u32)> = Vec::new();
+                reserve(&mut top_r, r_cap.saturating_add(1))?;
+                let store = open_cached_lazy_codes(
+                    self.table,
+                    &self.generation,
+                    header,
+                    layout,
+                    force_blob_open_fail,
+                )?;
+                Ok(Some(QuantTraversal {
+                    scorer,
+                    store,
+                    root_distance,
+                    top_r,
+                    r_cap,
+                    distances: Vec::new(),
+                    order: Vec::new(),
+                    slab_of: Vec::new(),
+                }))
+            })();
+            let traversal = match prepared {
+                Ok(traversal) => traversal,
+                Err(error) => {
+                    evict_nav_cache(Some(cache));
+                    return Err(error);
+                }
             };
+            if rowid_map_pin_needed(&cache, self.filter.is_some()) {
+                cache.set_pin_rowid_map(true);
+            }
             self.nav_cache = Some(cache);
             self.nav_cap = nav_cap;
-            if self.filter.is_some() {
-                if let Some(cache) = self.nav_cache.as_mut() {
-                    cache.set_pin_rowid_map(true);
-                }
-            }
             // An adjacency-only entry keeps the exact FP32 traversal but still
             // hands the core exactly the floor its cache does not occupy.
             return Ok(NavRoute::Cached(traversal, core_floor));
@@ -4473,13 +4488,11 @@ impl<'a, 'f> PublishedGraph<'a, 'f> {
             order: Vec::new(),
             slab_of: Vec::new(),
         };
+        if rowid_map_pin_needed(&cache, self.filter.is_some()) {
+            cache.set_pin_rowid_map(true);
+        }
         self.nav_cache = Some(cache);
         self.nav_cap = nav_cap;
-        if self.filter.is_some() {
-            if let Some(cache) = self.nav_cache.as_mut() {
-                cache.set_pin_rowid_map(true);
-            }
-        }
         Ok(NavRoute::Cached(Some(traversal), core_floor))
     }
     /// Scores one batch from the warm navigation cache's slabs (D6.2).
@@ -6285,9 +6298,23 @@ fn is_auth_error(error: &IndexError) -> bool {
     error.code & 0xff == ffi::SQLITE_AUTH as i32
 }
 
+/// Whether a taken entry may carry the filtered traversal's `RowidMap` pin.
+///
+/// Only a quantized entry that actually retains a `RowidMap` can be pinned. A
+/// `quantization=none` entry caches adjacency only and never installs a map, so
+/// the legacy `NodeIdentity` reader already is its exact path; an entry whose
+/// map was declined must not travel on with a pin either, because a pin
+/// suppresses the shrink that releases the map. Pinning anything else would
+/// leak `pin_rowid_map == true` into the committed entry.
+fn rowid_map_pin_needed(cache: &NavCache, filtered: bool) -> bool {
+    filtered && cache.is_quantized() && cache.rowid_map().is_some()
+}
+
 /// Lazily scans and admits the dense native-local-id to public-rowid map.
 ///
-/// Runs only for a filtered quantized graph route. The cache is shrunk BEFORE
+/// Runs only for a filtered QUANTIZED graph route. A `quantization=none` entry
+/// stores no codes at all, so it never needs a map and never pays this scan: it
+/// returns before the map's bytes are even estimated. The cache is shrunk BEFORE
 /// the scan is prepared, so `retained + statement + map` stays inside `nav_cap`
 /// at every instant. A primary `SQLITE_AUTH` on the optional scan declines the
 /// map and leaves the legacy `NodeIdentity` reader in charge; every other error
@@ -6299,7 +6326,11 @@ fn ensure_rowid_map(
     cache: &mut NavCache,
     nav_cap: usize,
 ) -> Result<()> {
-    if filter.is_none() || cache.rowid_map().is_some() || generation.total_count == 0 {
+    if filter.is_none()
+        || !cache.is_quantized()
+        || cache.rowid_map().is_some()
+        || generation.total_count == 0
+    {
         return Ok(());
     }
     let map_bytes = RowidMap::estimated_bytes(generation.total_count)
@@ -7854,6 +7885,33 @@ fn refresh_retained_measurement(
     true
 }
 
+/// Resolves one survivor whose reprepare counter moved but that SQLite can no
+/// longer measure.
+///
+/// A pooled survivor still holds exactly one `QUERY_STMT_RETAINED` credit, so
+/// finalizing it directly would leak that credit forever; it must leave through
+/// `QueryStatements::discard_taken`, which finalizes it and releases the credit
+/// exactly once. A freshly prepared survivor was never admitted, so it is only
+/// finalized and the gauge never moves.
+fn release_unmeasured_survivor(
+    pool: &mut QueryStatements,
+    statement: Statement<'static>,
+    bytes: usize,
+    reprepares: i32,
+    pooled: bool,
+) {
+    let retained = RetainedQueryStmt {
+        statement,
+        bytes,
+        reprepares,
+    };
+    if pooled {
+        pool.discard_taken(retained);
+    } else {
+        let _ = retained.statement.finish();
+    }
+}
+
 /// Commits this operation's survived statements after `guard.verify` (D3.3 P5).
 ///
 /// Every admission is bounded twice: by the fresh Tier-B cursor (`tier_b_budget`)
@@ -7883,7 +7941,7 @@ fn commit_query_statements(
     pool.set_generation_id(generation_id);
     for (shape, statement, mut bytes, mut reprepares, pooled) in survivors {
         if !refresh_retained_measurement(&statement, &mut bytes, &mut reprepares) {
-            let _ = statement.finish();
+            release_unmeasured_survivor(&mut pool, statement, bytes, reprepares, pooled);
             continue;
         }
         let retained = RetainedQueryStmt {
@@ -8310,11 +8368,14 @@ pub(crate) fn knn(
                 // inside the exact envelope, so the root statement and payload
                 // never overlap bytes the cache is still holding.
                 let _root_payload = read_root(table, &graph.generation)?;
-                // D3.3: no navigation cache exists here, so the whole allowance
-                // is the statement envelope and Tier-B commits what is left. The
-                // cap is closed during the scan itself: the eager plan already
-                // admitted every shape that fits, and the post-verify commit
-                // re-opens the exact envelope for the Tier-B statements.
+                // D2.4: unlike the archived D3.3 note, a surviving navigation
+                // entry CAN exist here - the exact route preserves one when it
+                // fits - and it was already shrunk to `exact_nav_cap` above, so
+                // the whole reader allowance plus the entry still fit
+                // `head_bytes`. The pool's cap is closed during the scan itself:
+                // the eager plan already admitted every shape that fits, and the
+                // post-verify commit re-opens this exact envelope for the Tier-B
+                // statements.
                 table.query_statements().set_admitted_cap(0);
                 admitted_cap = allowance;
                 tier_b_budget = cursor.remaining;
@@ -8419,6 +8480,16 @@ pub(crate) fn knn(
                     }
                 }
                 let warm_hit = warm_bitmap.is_some();
+                // D2.4/D1.4: an entry this operation could not even probe - an
+                // unreadable or writing transaction, no computed core floor, or
+                // the Debug `force_nav_cache_off` hook - is evicted here, BEFORE
+                // the cold retirement load, so a stale entry never overlaps that
+                // load's statement or allocation and never survives a failing
+                // load either. A certified warm hit already leased the entry, so
+                // the table cell is empty and this call is a no-op there.
+                if !clean_txn || floor.is_none() || force_nav_cache_off {
+                    table.evict_nav_cache();
+                }
                 let retired = if let Some(bitmap) = warm_bitmap {
                     Retired::Admitted {
                         bitmap,
@@ -8679,6 +8750,11 @@ pub(crate) fn knn(
         // still-admitted readers are handed to the post-verify commit instead of
         // being finalized; a failed operation finalizes them all.
         if let Some(mut cache) = graph.nav_cache.take() {
+            // Defense in depth (D2.1): the pin suppresses the shrink that
+            // releases a RowidMap, so no code path may ever commit a pinned
+            // entry - only the filtered traversal of the current operation may
+            // hold it, and that traversal is over.
+            cache.set_pin_rowid_map(false);
             if let Some(bitmap) = graph.retired.take_bitmap() {
                 cache.put_retired(bitmap);
             }
@@ -11507,5 +11583,341 @@ mod tests {
         ] {
             assert!(override_raises_build_params(&defaults, &params));
         }
+    }
+
+    // --- P0 D2.2/D2.4/D3.3 regression tests (T2/T3, Blocker 1-2) ------------
+
+    /// `txn_is_clean` is the single fail-closed gate every cache probe and
+    /// commit shares: only `SQLITE_TXN_NONE` and `SQLITE_TXN_READ` pass.
+    #[test]
+    fn txn_is_clean_accepts_none_and_read_and_fails_closed_otherwise() {
+        assert!(txn_is_clean(ffi::SQLITE_TXN_NONE as c_int));
+        assert!(txn_is_clean(ffi::SQLITE_TXN_READ as c_int));
+        assert!(
+            !txn_is_clean(-1),
+            "an unreportable transaction state fails closed"
+        );
+        assert!(!txn_is_clean(ffi::SQLITE_TXN_WRITE as c_int));
+        // The probe gate consumes exactly this predicate, so an unreadable state
+        // refuses the cache like an uncommitted write transaction does.
+        assert!(nav_cache_allowed(
+            Some(100),
+            200,
+            false,
+            true,
+            ffi::SQLITE_TXN_READ as c_int
+        ));
+        for state in [-1, ffi::SQLITE_TXN_WRITE as c_int] {
+            assert!(!nav_cache_allowed(Some(100), 200, false, true, state));
+        }
+    }
+
+    /// One published generation shape for the pure-Rust query-path tests.
+    fn generation_fixture(total_count: u64, degree: usize) -> Generation {
+        Generation {
+            generation_id: 1,
+            job_id: 1,
+            state: 2,
+            source_revision: 1,
+            source_hash: None,
+            config_hash: [0; 32],
+            total_count,
+            eligible_count: total_count,
+            root_local_id: Some(0),
+            build: generation_build(degree, QuantizationMode::None),
+        }
+    }
+
+    /// One bounded-filter-beam fixture: the declared table, the published
+    /// generation shape and this operation's budget.
+    fn filter_beam_fixture(
+        degree: usize,
+        total_count: u64,
+        cache_bytes: usize,
+        max_visits: usize,
+    ) -> (DiskAnnTable, Generation, Budget) {
+        let table = crate::diskann_store::test_table(
+            crate::index_options::DiskAnnOptions::parse(
+                "diskann(degree=4,build_list_size=4,search_list_size=4,max_visits=4096)",
+            )
+            .expect("filter beam options"),
+        );
+        let generation = generation_fixture(total_count, degree);
+        let budget = Budget {
+            visits: 0,
+            max_visits,
+            owner: 0,
+            cache_bytes,
+        };
+        (table, generation, budget)
+    }
+
+    /// Every documented selectivity tier applies, and nothing below
+    /// `inv_sel = 25` widens the beam at all.
+    #[test]
+    fn adaptive_filter_beam_scales_by_selectivity_tier() {
+        let (table, generation, budget) = filter_beam_fixture(4, 10_000, 8 << 20, 1 << 20);
+        let beam = |filter_len: usize| {
+            adaptive_filter_l(
+                &table,
+                &generation,
+                &budget,
+                100,
+                10,
+                10_000,
+                filter_len,
+                false,
+            )
+        };
+        // u5 (eligible / filter_len == 20) is below the gate: 1x, no widening.
+        assert_eq!(beam(500), 100);
+        // inv_sel == 25 -> 2x, inv_sel == 100 -> 4x, inv_sel == 200 -> 6x.
+        assert_eq!(beam(400), 200);
+        assert_eq!(beam(100), 400);
+        assert_eq!(beam(50), 600);
+        // An empty filter and an empty eligible set keep `base_l` exactly.
+        assert_eq!(beam(0), 100);
+        assert_eq!(
+            adaptive_filter_l(&table, &generation, &budget, 100, 10, 0, 50, false),
+            100
+        );
+    }
+
+    /// Below the 16,384-visit gate the beam keeps `base_l`, so a tight
+    /// `max_visits` fixture can never overrun its single traversal.
+    #[test]
+    fn adaptive_filter_beam_never_widens_below_the_visit_gate() {
+        for max_visits in [548, 16_383] {
+            let (table, generation, budget) = filter_beam_fixture(4, 800, 8 << 20, max_visits);
+            // inv_sel == 25 would widen to 2x if the gate let it through.
+            assert_eq!(
+                adaptive_filter_l(&table, &generation, &budget, 10, 10, 800, 32, false),
+                10,
+                "max_visits {max_visits}"
+            );
+        }
+    }
+
+    /// An explicit search list at or above `ADAPTIVE_FILTER_MAX_L` is never
+    /// widened or shrunk: the beam leaves `base_l = 900` exactly as written.
+    #[test]
+    fn adaptive_filter_beam_preserves_an_explicit_base_l_above_the_cap() {
+        let (table, generation, budget) = filter_beam_fixture(4, 10_000, 8 << 20, 1 << 20);
+        for filter_len in [50, 400, 500] {
+            assert_eq!(
+                adaptive_filter_l(
+                    &table,
+                    &generation,
+                    &budget,
+                    900,
+                    10,
+                    10_000,
+                    filter_len,
+                    false
+                ),
+                900,
+                "filter_len {filter_len}"
+            );
+        }
+    }
+
+    /// The widened pass is admitted only when the descent, rerank, projection
+    /// and shortfall reserves all fit `0.75 * max_visits`; otherwise the beam
+    /// descends back to `base_l` instead of overrunning the visit counter.
+    #[test]
+    fn adaptive_filter_beam_caps_the_widened_pass_on_projection_and_shortfall() {
+        // (a) The lazy projection's one-visit-per-row reserve alone decides a
+        // 200 vs 100 outcome on the same canonical inputs.
+        let (table, generation, budget) = filter_beam_fixture(4, 10_000, 8 << 20, 16_384);
+        assert_eq!(
+            adaptive_filter_l(&table, &generation, &budget, 100, 2_000, 10_000, 400, false),
+            200
+        );
+        assert_eq!(
+            adaptive_filter_l(&table, &generation, &budget, 100, 2_000, 10_000, 400, true),
+            100
+        );
+        // (b) Descent + shortfall: an 800-wide pass plus the 4,000-id shortfall
+        // reserve exceeds the tight cap, so the beam descends to `base_l`; the
+        // same query under a 4x larger `max_visits` widens.
+        let (table, generation, tight) = filter_beam_fixture(4, 100_000, 8 << 20, 16_384);
+        assert_eq!(
+            adaptive_filter_l(&table, &generation, &tight, 400, 10, 100_000, 4_000, false),
+            400
+        );
+        let (_, _, loose) = filter_beam_fixture(4, 100_000, 8 << 20, 65_536);
+        assert_eq!(
+            adaptive_filter_l(&table, &generation, &loose, 400, 10, 100_000, 4_000, false),
+            800
+        );
+    }
+
+    /// `NavRoute::Local` still charges the leased retirement bitmap: with no
+    /// admitted reader `graph_core_bytes()` hands core
+    /// `head - retired_reserved - REPREPARE_HEADROOM` instead of HEAD's scalar
+    /// `head`, so readers + bitmap + headroom + core never exceed the budget.
+    #[test]
+    fn local_route_charges_the_retirement_bitmap_inside_the_core_allowance() {
+        let table =
+            crate::diskann_store::test_table(crate::index_options::DiskAnnOptions::default());
+        let head = 1_000_000usize;
+        let retired_reserved = 4_096usize;
+        let mut graph = PublishedGraph {
+            table: &table,
+            generation: generation_fixture(64, 4),
+            revision: 1,
+            budget: Budget {
+                visits: 0,
+                max_visits: 4_096,
+                owner: 0,
+                cache_bytes: head,
+            },
+            readers: Readers::new(),
+            decode: Vec::new(),
+            retired: Retired::Unavailable,
+            retired_reserved: 0,
+            fallback: false,
+            carry: None,
+            quant: None,
+            nav_cache: None,
+            nav_cap: 0,
+            nav_commit_cap: 0,
+            rowid_map_hit_noted: false,
+            filter: None,
+            scored_entries: Vec::new(),
+            in_post_process: false,
+            retain: true,
+            schema_version: None,
+            reserved_tier_b: 0,
+            staged: Vec::new(),
+            #[cfg(debug_assertions)]
+            phase: Phase::Setup,
+        };
+        // No bitmap and no reader: HEAD's scalar value is passed unchanged.
+        assert_eq!(graph.readers.admitted_total(), 0);
+        assert_eq!(graph.graph_core_bytes(), head);
+        // The local route leases the bitmap into `retired`, so the core
+        // allowance reserves the bitmap AND the reprepare headroom exactly once
+        // even though `admitted_total()` is still zero.
+        graph.retired_reserved = retired_reserved;
+        assert_eq!(
+            graph.readers.admitted_total(),
+            0,
+            "a leased bitmap is not a reader"
+        );
+        assert_eq!(
+            graph.graph_core_bytes(),
+            head - retired_reserved - REPREPARE_HEADROOM
+        );
+        // The local route subtracts its own Tier-B reservation from that same
+        // value, so the whole sum still fits `head` byte-exactly.
+        graph.reserved_tier_b = 2_048;
+        let core = graph
+            .graph_core_bytes()
+            .saturating_sub(graph.reserved_tier_b);
+        assert_eq!(
+            retired_reserved + REPREPARE_HEADROOM + graph.reserved_tier_b + core,
+            head
+        );
+    }
+
+    /// A pooled survivor whose reprepare can no longer be measured leaves
+    /// through the pool, so `QUERY_STMT_RETAINED` returns to its exact balance;
+    /// a never-admitted survivor is only finalized and never moves the gauge.
+    #[test]
+    fn unmeasured_pooled_survivor_releases_exactly_one_gauge_credit() {
+        let _guard = query_stmt_counter_lock();
+        instrumentation::reset_query_stmt_counters();
+        let table =
+            crate::diskann_store::test_table(crate::index_options::DiskAnnOptions::default());
+        let mut pool = table.query_statements();
+        pool.set_admitted_cap(usize::MAX);
+        let before = instrumentation::vectorlite_test_query_stmt_retained();
+        assert!(pool.try_admit_within_cap(
+            QSLOT_NODE_EXPAND,
+            RetainedQueryStmt {
+                statement: crate::sqlite::test_statement(),
+                bytes: 2_048,
+                reprepares: 0,
+            },
+        ));
+        // Checking the reader out for the traversal keeps its credit: it is
+        // still retained until it is put back or discarded.
+        let taken = pool.take(QSLOT_NODE_EXPAND).expect("admitted reader");
+        assert_eq!(
+            instrumentation::vectorlite_test_query_stmt_retained(),
+            before + 1
+        );
+        // The fixture statement owns no host VM, so a moved reprepare counter can
+        // no longer be measured - exactly the survivor the commit sees after a
+        // transparent reprepare.
+        let mut bytes = taken.bytes;
+        let mut reprepares = i32::MIN;
+        assert!(!refresh_retained_measurement(
+            &taken.statement,
+            &mut bytes,
+            &mut reprepares
+        ));
+        release_unmeasured_survivor(&mut pool, taken.statement, bytes, reprepares, true);
+        assert_eq!(
+            instrumentation::vectorlite_test_query_stmt_retained(),
+            before,
+            "discard_taken released the taken survivor's only credit"
+        );
+        assert_eq!(pool.slot_bytes(QSLOT_NODE_EXPAND), 0);
+        // A never-admitted survivor is finalized directly: the gauge never moves.
+        release_unmeasured_survivor(
+            &mut pool,
+            crate::sqlite::test_statement(),
+            512,
+            i32::MIN,
+            false,
+        );
+        assert_eq!(
+            instrumentation::vectorlite_test_query_stmt_retained(),
+            before
+        );
+        instrumentation::reset_query_stmt_counters();
+    }
+
+    /// A filtered `quantization=none` entry never installs a `RowidMap` and is
+    /// never pinned, so a warm commit can never leak `pin_rowid_map == true`
+    /// into the entry the next operation takes.
+    #[test]
+    fn unquantized_filtered_entries_never_pin_a_rowid_map() {
+        let key = nav_key(7);
+        // The gate refuses a filtered adjacency-only entry: no map, no pin.
+        let adjacency = NavCache::new_unquantized(key);
+        assert!(adjacency.rowid_map().is_none());
+        assert!(!rowid_map_pin_needed(&adjacency, true));
+        assert!(!adjacency.is_rowid_map_pinned());
+        // A quantized entry without an admitted map is refused too: the pin may
+        // only describe a map the entry actually retains.
+        let quantized = quantized_cache(key);
+        assert!(quantized.rowid_map().is_none());
+        assert!(!rowid_map_pin_needed(&quantized, true));
+        assert!(!quantized.is_rowid_map_pinned());
+        // Only a filtered quantized entry that holds a map is pinned.
+        let mut mapped = quantized_cache(key);
+        mapped.set_rowid_map(RowidMap::try_from_vec(vec![1, 2, 3]).expect("rowid map"));
+        assert!(!rowid_map_pin_needed(&mapped, false));
+        assert!(rowid_map_pin_needed(&mapped, true));
+        // A leaked pin is not inert: it suppresses the shrink that releases the
+        // map. The commit block's defensive clear is what releases it again.
+        let map_bytes = 3 * 8 + size_of::<RowidMap>();
+        mapped.set_pin_rowid_map(true);
+        assert!(mapped.shrink_to(mapped.base_bytes() + map_bytes));
+        assert!(
+            mapped.rowid_map().is_some(),
+            "a pinned map survives the shrink"
+        );
+        let mut committed = quantized_cache(key);
+        committed.set_rowid_map(RowidMap::try_from_vec(vec![1, 2, 3]).expect("rowid map"));
+        committed.set_pin_rowid_map(false);
+        assert!(committed.shrink_to(committed.base_bytes()));
+        assert!(
+            committed.rowid_map().is_none(),
+            "the unpinned map is the shrink's first victim"
+        );
     }
 }

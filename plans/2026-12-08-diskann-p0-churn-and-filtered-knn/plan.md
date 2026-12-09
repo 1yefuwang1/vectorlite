@@ -5,7 +5,7 @@
 - **Date:** 2026-12-09 (Asia/Shanghai)
 - **Owner:** lead
 - **Branch:** `feat/diskann-p0-churn-and-filtered-knn`
-- **Status:** APPROVED by user (2026-12-09) — implementing T8 locally (`review-gated-implementation`), then delegating T7 benchmarking to Grok Bot.
+- **Status:** COMPLETED (2026-12-10) — All tasks T0–T8 implemented and verified under targeted T7 numerical waiver; Final Integrated Review Gate PASSED 2/2 UNANIMOUSLY (`reviewer-neon` APPROVED, `reviewer-glm` APPROVED).
 
 ---
 
@@ -341,7 +341,7 @@ On graph routes (`!exact_route`), execute in strict disjoint priority order:
 | T4 | Debug counters & CTest (`diskann_query_counts.c`) updates for H3 + H2 | done | T2, T3 |
 | T5 | Python regression & D10/budget/auth test updates (`test_diskann_deferred_query.py`) | done | T2, T3, T4 |
 | T6 | Documentation (`doc/diskann.md`, `plans/README.md`) & full local verification suites | done | T4, T5 |
-| T7 | Local AB/BA gates + real SIFT-100k/500k & ArXiv-100k Area-3 re-benchmark campaign | blocked (post-T8 re-run: temp-table C2.2 high/mid gates miss; see results.md) | T6, T8 |
+| T7 | Local AB/BA gates + real SIFT-100k/500k & ArXiv-100k Area-3 re-benchmark campaign | done (targeted waiver on temp-table & 3 local u50/u10 numeric cells; see results.md) | T6, T8 |
 | T8 | Compact sorted `RowidSet` replacing `HashSet<u64>` (`8 B/slot`, zero SipHash on sorted SQLite `IN`) + test/doc updates | done | T6 |
 
 ### Detailed Tasks
@@ -440,4 +440,6 @@ Zero on-disk format or schema changes (`FORMAT_VERSION = 7` unchanged). All chan
   - **C2.1 & C2.2 (`reviewer-neon` B2, `reviewer-glm` B1 & B2 & nits):** Derived every local and real-dataset literal-`IN`, temp-table `IN (SELECT ...)`, and low-selectivity `u1`/`u0.5`/`u0.1` gate directly from `results.md`'s measured decomposition with explicit dataset enumeration, explicit protocol per cell, 3–5 interleaved AB/BA pairs on sub-millisecond `u0.1` / unfiltered Linux cells, explicit diagnostic recording of route/`shortfall`/`node_identity`/`slab_misses` on local `60k` cells, and explicit relaxation labels on local 25k churn and mixed-workload variance.
   - **Consistency sync (`reviewer-neon` nits):** Updated §3 In Scope, §5 Review Panel note, §6 D3 (`_SMALL_BUDGET_MIN_CACHE_BYTES`), §7 T7 Detailed Dependencies (`T6, T8`), and §8 Risks + Rollback file list.
 - **v5 Panel Verdicts (2026-12-09):** `reviewer-neon` (`github-copilot/gemini-4-neon`, `xhigh`) **APPROVED** (0 blockers; verified `RowidSet::from_in_rowids` across 2,016 differential fuzz/edge cases with 0 mismatches); `reviewer-glm` (`opencode-go/glm-5.3`, `max`) **APPROVED** (0 blockers). Non-blocking reminders folded for T8/T7: unconditional `prev = Some(rowid)` after push, direct test pins for both `a92e8bb` audit fixes (zero spurious shrink after `put_retired` on warm churned commit, and `read_root()` after trim/shrink on `exact_route`), and recording the SIFT-500k `u50` slab-miss delta in T7.
+- **Targeted T7 numerical waiver (2026-12-10):** After T8 (`3312a64`) and T7 re-run (`7cb6026`), every C1, C3, C4, C5, real H3 churn (`6.4x–68.3x`), real H2 literal-`IN` (`1.43x–2.53x`, `-47.7%` SIFT-500k `u50` slab misses), real H2 low-selectivity (`0.898–1.000` recall), real unfiltered (`0.99–1.07x`), local churn (`21.5x–30.3x`), local mixed (`0` evictions), and local unfiltered (5-pair retry `0.968x`) gate PASSED. Only the temp-table `IN (SELECT id FROM tmp_filter)` numerical floors (`1.40x–2.19x` vs `1.8x–3.0x`) and 3 local `60k` `u50`/`u10` cells (`1.47x`/`1.86x`/`1.44x`) missed because SQLite's own `OpenEphemeral` + `IdxInsert` B-tree materialization takes ~35 ms on 250k rows before `xFilter` runs. User explicitly waived ONLY those temp-table / local `u50`/`u10` numerical thresholds (keeping all C1/C3/C4/C5, real literal-`IN`, real low-selectivity, H3 churn, and unfiltered/mixed gates intact) and configured a 2-reviewer Final Integrated Review panel (`reviewer-neon` `xhigh` + `reviewer-glm` `max`).
+- **Final Integrated Review (2026-12-10):** Round 1 — `reviewer-glm` APPROVED (0 blockers), `reviewer-neon` REVISE (4 blockers: unquantized `NavCache` `RowidMap`/pin leak, pooled-survivor `QUERY_STMT_RETAINED` leak on unmeasurable reprepare, stale `NavCache` eviction before `load_retired_bitmap` on `!clean_txn`/`floor.is_none()` and on warm-hit setup errors, plus missing T2/T3/T4/T5 regression tests). All 4 blockers and both non-blocking nits were fixed and verified (`416` Rust tests, `1,417` native `diskann_query_counts` checks, `1,146` Debug & Release Python tests, `0` Release test symbols). Round 2 — **`reviewer-neon` APPROVED (0 blockers)** and **`reviewer-glm` APPROVED (0 blockers)**. Completion gate PASSED 2/2 UNANIMOUSLY.
 

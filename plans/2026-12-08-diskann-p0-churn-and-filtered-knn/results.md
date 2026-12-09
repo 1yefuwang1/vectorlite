@@ -1,6 +1,6 @@
 # DiskANN P0 T7 Re-Run Results (post-T8 `RowidSet`)
 
-- **Status:** BLOCKED — C4/C3/H3 and all literal-`IN` gates pass; the Plan v5 **temp-table C2.2 high/mid-selectivity gates** still miss, and three local filtered gates miss.
+- **Status:** ACCEPTED UNDER TARGETED USER WAIVER (2026-12-10) — C1/C3/C4/C5, all H3 churn, all real H2 literal-`IN`, all real H2 low-selectivity, all unfiltered/mixed, and local churn/boundary gates PASS; user explicitly waived ONLY the missed temp-table `IN (SELECT ...)` and 3 local `60k` `u50`/`u10` numerical floors (all measured FAIL labels below are preserved verbatim).
 - **Plan:** [plan.md](plan.md) (v5, approved)
 - **Branch:** `feat/diskann-p0-churn-and-filtered-knn`
 - **HEAD measured:** `3312a64c1115b6169f366a709d651c3cac3722cd` (`feat(diskann): compact sorted RowidSet filter and P0 audit fixes (T8)`)

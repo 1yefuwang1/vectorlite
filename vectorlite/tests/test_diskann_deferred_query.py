@@ -6399,16 +6399,24 @@ def test_nav_cache_warm_zero_ulp_parity_across_modes_and_metrics(mode, rows, dim
         db.close()
 
 
-def _exact_route_rows(db, rowid=1, *, k=10, l=40):
+def _exact_route_rows(db, rowid=1, *, k=10, l=40, vector=None):
     """One exact_route query: `WHERE rowid = ? AND knn_search(...)`.
 
     A rowid equality reaches the virtual table as `SearchFilter::Equals`, so
-    `knn()` takes the exact route and never probes or commits a navigation entry.
+    `knn()` takes the exact route. Since D2.4 that route leases the resident
+    navigation entry, keeps it when the key matches and it fits the exact
+    envelope, shrinks it when tight and drops it otherwise; it never probes the
+    cache and never serves a row from it.
     """
     return db.execute(
         "SELECT rowid,embedding,distance FROM v WHERE rowid=? AND "
         "knn_search(embedding,knn_param(?,?,?))",
-        (rowid, blob(_PHASE3_VECTOR), k, json.dumps({"search_list_size": l})),
+        (
+            rowid,
+            blob(_PHASE3_VECTOR if vector is None else vector),
+            k,
+            json.dumps({"search_list_size": l}),
+        ),
     ).fetchall()
 
 
@@ -6516,6 +6524,85 @@ def test_nav_cache_exact_and_fallback_routes_evict():
         else:
             rows, _ = _phase3_query(db)
         assert _rows_signature(rows, False) == baseline
+    finally:
+        db.close()
+
+    # (d) tight budget: the exact route may only keep what its own statement
+    # envelope leaves, so a resident entry is trimmed to it or released - never
+    # left oversized - and the exact operation itself never probes the cache.
+    # The exact envelope is head_bytes - allowance - REPREPARE_HEADROOM with
+    # allowance = min(head_bytes - 16 KiB, 256 KiB); a graph query's own
+    # admission gate (base + SLAB_MAX_BYTES <= surplus, surplus > floor) is the
+    # tighter one, so on this tight fixture the resident entry sits inside the
+    # exact envelope and survives byte-for-byte. An entry that does not fit is
+    # released here, and arms (b) (forced off) and (e) (operation error) pin the
+    # eviction accounting for the two exits that always release it.
+    db, _candidate = _phase3_db(
+        "sq8", rows=600, dim=64, options=f"{_PHASE3_TIGHT_OPTIONS},cache_bytes=632000"
+    )
+    try:
+        warm_vector = [0.25] * 64
+        _phase3_query(db, vector=warm_vector, k=10, l=8)
+        before = _nav_cache_snapshot()
+        exact = _exact_route_rows(db, k=10, l=40, vector=warm_vector)
+        delta = _nav_cache_delta(before, _nav_cache_snapshot())
+        assert [row[0] for row in exact] == [1], exact
+        _force_nav_cache_off()
+        uncached = _exact_route_rows(db, k=10, l=40, vector=warm_vector)
+        assert _rows_signature(exact, True) == _rows_signature(uncached, True)
+        if before is not None and delta is not None:
+            assert before["bytes"] > 0, before
+            assert delta["bytes"] <= before["bytes"], (before, delta)
+            if delta["bytes"] == 0:
+                assert delta["evictions"] >= 1, delta
+            else:
+                assert delta["evictions"] == 0, delta
+            assert delta["hits"] == 0 and delta["misses"] == 0, delta
+    finally:
+        db.close()
+
+    # (e) a failing exact_route operation drops the entry it leased: a
+    # same-connection DML between two projected rows of an `IN`-filtered exact
+    # scan fails closed with SQLITE_BUSY and the committed entry is evicted.
+    db = _p0_churn_db(rows=800, retired=0)
+    try:
+        for _ in range(2):
+            query(db, vector=[0.0, 0.0], k=10, l=40, project=False)
+        baseline = _rows_signature(
+            query(db, vector=[0.0, 0.0], k=10, l=40, project=False), False
+        )
+        db.execute("CREATE TABLE scratch(x)")
+        db.execute("INSERT INTO scratch VALUES(1)")
+        ids = ",".join(str(i) for i in list(range(1, 21)) + [10_000, 10_001])
+        before = _nav_cache_snapshot()
+        cursor = db.execute(
+            "SELECT rowid,embedding,distance FROM v WHERE rowid IN ("
+            + ids
+            + ") AND knn_search(embedding,knn_param(?,?,?))",
+            (blob([0.0, 0.0]), 10, json.dumps({"search_list_size": 40})),
+        )
+        first = cursor.fetchone()
+        assert first is not None, "the exact IN scan serves its first row"
+        # A committed same-connection row change moves total_changes, so the
+        # next lazy projection read must fail closed instead of serving a vector
+        # from a changed database.
+        db.execute("INSERT INTO scratch VALUES(2)")
+        served = [first]
+        error = _phase4_drain_cursor(cursor, served)
+        after = _nav_cache_snapshot()
+        assert error is not None, "a mid-cursor mutation fails closed"
+        assert error.sqlite_errorcode & 255 == sqlite3.SQLITE_BUSY, error
+        assert len(served) == 1, served
+        if before is not None and after is not None:
+            assert before["bytes"] > 0, before
+            assert after["bytes"] == 0, after
+            assert after["evictions"] - before["evictions"] >= 1, (before, after)
+            assert after["hits"] - before["hits"] == 0, (before, after)
+        # The connection is still usable and the published generation unchanged.
+        served_after = _rows_signature(
+            query(db, vector=[0.0, 0.0], k=10, l=40, project=False), False
+        )
+        assert served_after == baseline
     finally:
         db.close()
 
@@ -9394,3 +9481,587 @@ def test_adaptive_filter_beam_tight_max_visits_stays_at_base():
             assert counter == 10, counter
     finally:
         db.close()
+
+
+# ---------------------------------------------------------------------------
+# Plan v5 T2/T3/T4/T5 regressions: RowidMap authorization, D10 corruption,
+# warm quantization=none, saturated-cache pinning, exact-route projection
+# boundary, disconnected-graph shortfall and the tight-max_visits beam.
+# ---------------------------------------------------------------------------
+
+_ROWID_MAP_COUNTERS = (
+    "vectorlite_test_rowid_map_hits",
+    "vectorlite_test_rowid_map_loads",
+    "vectorlite_test_node_identity_executions",
+    "vectorlite_test_node_expand_executions",
+)
+
+
+def _filtered_signature(db, ids, *, k=10, l=40, project=True):
+    """Rowids, order, projection bytes and distance bits of one `IN` query."""
+    payload = ",".join(str(i) for i in ids)
+    return _rows_signature(
+        query(
+            db,
+            vector=_PHASE3_VECTOR,
+            k=k,
+            l=l,
+            project=project,
+            filter_sql=f"AND rowid IN ({payload})",
+        ),
+        project,
+    )
+
+
+def test_filtered_rowid_map_authorizer_denial_falls_back_to_node_identity():
+    """C3/H2: denying `graph_nodes.native_local_id` declines the map, not the row.
+
+    The RowidMap scan is the only reader that projects that column: the legacy
+    `NodeIdentity` shape reads `entry_id,public_rowid,state` and never touches
+    it. A column-specific `SQLITE_DENY` installed before the first filtered
+    quantized query therefore leaves the query on the legacy reader - it still
+    succeeds with the reference's 0-ULP rows, records zero map loads and zero
+    map hits, and serves every filter check through `NodeIdentity`.
+    """
+    ids = list(range(1, 514))
+    reference_db, _candidate = _phase3_db("sq8", rows=800, dim=16)
+    try:
+        reference = _filtered_signature(reference_db, ids, project=False)
+        assert len(reference) == 10, reference
+    finally:
+        reference_db.close()
+
+    db, _candidate = _phase3_db("sq8", rows=800, dim=16)
+    try:
+        def deny_native_local_id(action, arg1, arg2, _dbname, _trigger):
+            if (
+                action == sqlite3.SQLITE_READ
+                and (arg1 or "").endswith("v_diskann_graph_nodes")
+                and (arg2 or "").lower() == "native_local_id"
+            ):
+                return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+
+        before = _debug_counters(*_ROWID_MAP_COUNTERS)
+        db.set_authorizer(deny_native_local_id)
+        try:
+            denied = _filtered_signature(db, ids, project=False)
+            warm = _filtered_signature(db, ids, project=False)
+            during = _debug_counters(*_ROWID_MAP_COUNTERS)
+        finally:
+            db.set_authorizer(None)
+        assert denied == reference
+        assert warm == reference
+        if before[0] is not None:
+            # The optional scan was declined twice: no map was admitted, no map
+            # was ever consulted, and NodeIdentity served the filter checks.
+            assert during[1] - before[1] == 0, (before, during)
+            assert during[0] - before[0] == 0, (before, during)
+            assert during[2] - before[2] > 0, (before, during)
+        # Removing the authorizer restores the map path and the same rows.
+        restored_before = _debug_counters(*_ROWID_MAP_COUNTERS)
+        assert _filtered_signature(db, ids, project=False) == reference
+        restored_after = _debug_counters(*_ROWID_MAP_COUNTERS)
+        if restored_before[0] is not None:
+            assert restored_after[1] - restored_before[1] == 1, (
+                restored_before,
+                restored_after,
+            )
+    finally:
+        db.close()
+
+
+def test_rowid_map_rejects_malformed_excluded_candidate_entry_id():
+    """D10: the RowidMap scan validates every row, not only the visited ones.
+
+    `entry_id` is rewritten to a non-integer TEXT value on a row that is outside
+    the `> 512`-id filter (so it can never match, be expanded or be reranked)
+    with `PRAGMA ignore_check_constraints=ON`. The four-column scan casts it to
+    `0`, rejects the row's role and fails closed with `SQLITE_CORRUPT` before
+    any traversal read runs: zero map loads and zero `NodeExpand` executions.
+    """
+    db, _candidate = _phase3_db("sq8", rows=800, dim=16)
+    try:
+        generation = _code_generation(db)
+        excluded = db.execute(
+            "SELECT node_key,public_rowid FROM v_diskann_graph_nodes "
+            "WHERE generation_id=? AND state=0 AND public_rowid>513 "
+            "ORDER BY native_local_id DESC LIMIT 1",
+            (generation,),
+        ).fetchone()
+        assert excluded is not None
+        node_key, rowid = excluded
+        db.execute("PRAGMA ignore_check_constraints=ON")
+        db.execute(
+            "UPDATE v_diskann_graph_nodes SET entry_id=? WHERE node_key=?",
+            ("not-an-integer", node_key),
+        )
+        assert db.execute(
+            "SELECT typeof(entry_id) FROM v_diskann_graph_nodes WHERE node_key=?",
+            (node_key,),
+        ).fetchone() == ("text",)
+        before = _debug_counters(*_ROWID_MAP_COUNTERS)
+        error = None
+        try:
+            _filtered_signature(db, list(range(1, 514)), project=False)
+        except sqlite3.DatabaseError as caught:
+            error = caught
+        after = _debug_counters(*_ROWID_MAP_COUNTERS)
+        assert error is not None, (rowid, node_key)
+        assert error.sqlite_errorcode & 255 == sqlite3.SQLITE_CORRUPT, error
+        assert "rowid map" in str(error).lower(), error
+        if before[0] is not None:
+            assert after[1] - before[1] == 0, (before, after)
+            assert after[3] - before[3] == 0, (
+                "the scan failed before any node was expanded",
+                before,
+                after,
+            )
+    finally:
+        db.close()
+
+
+def test_warm_filtered_unquantized_query_never_loads_or_pins_rowid_map():
+    """Blocker 1: a filtered `quantization=none` entry never installs a map.
+
+    The query still takes the graph route (513 ids, 800 eligible rows) and the
+    entry is still admitted and reused, but an adjacency-only entry stores no
+    codes: the optional RowidMap scan must never run, no map is installed, and
+    the warm hit never leaks a pin into the committed entry.
+    """
+    db = _p0_churn_db(rows=800, retired=0)
+    try:
+        counters = (
+            "vectorlite_test_rowid_map_hits",
+            "vectorlite_test_rowid_map_loads",
+            "vectorlite_test_nav_cache_hits",
+            "vectorlite_test_nav_cache_misses",
+            "vectorlite_test_nav_cache_bytes",
+        )
+        ids = list(range(1, 514))
+        before = _debug_counters(*counters)
+        cold = query(
+            db,
+            vector=[0.0, 0.0],
+            k=10,
+            l=40,
+            project=True,
+            filter_sql=f"AND rowid IN ({",".join(str(i) for i in ids)})",
+        )
+        after_cold = _debug_counters(*counters)
+        warm_before = _debug_counters(*counters)
+        warm = query(
+            db,
+            vector=[0.0, 0.0],
+            k=10,
+            l=40,
+            project=True,
+            filter_sql=f"AND rowid IN ({",".join(str(i) for i in ids)})",
+        )
+        warm_after = _debug_counters(*counters)
+        assert _rows_signature(cold, True) == _rows_signature(warm, True)
+        if before[0] is not None:
+            # Neither the cold admission nor the warm hit scans a RowidMap: the
+            # entry is adjacency-only, so the map was never installed.
+            assert after_cold[1] - before[1] == 0, (before, after_cold)
+            assert warm_after[1] - warm_before[1] == 0, (warm_before, warm_after)
+            assert after_cold[0] - before[0] == 0, (before, after_cold)
+            assert warm_after[0] - warm_before[0] == 0, (warm_before, warm_after)
+            # ... while the navigation entry really is resident and reused.
+            assert after_cold[4] > 0, after_cold
+            assert after_cold[3] - before[3] == 1, (before, after_cold)
+            assert warm_after[2] - warm_before[2] == 1, (warm_before, warm_after)
+            assert warm_after[4] > 0, warm_after
+        _force_nav_cache_off()
+        uncached = query(
+            db,
+            vector=[0.0, 0.0],
+            k=10,
+            l=40,
+            project=True,
+            filter_sql=f"AND rowid IN ({",".join(str(i) for i in ids)})",
+        )
+        assert _rows_signature(uncached, True) == _rows_signature(cold, True)
+    finally:
+        db.close()
+
+
+
+def test_rowid_map_admitted_and_pinned_across_saturated_cache_slab_growth():
+    """C3/H2: a saturated entry admits the map and keeps it pinned.
+
+    The unfiltered warm query saturates the entry with only the slabs its small
+    beam touched, so the filtered `> 512`-id traversal has to admit new slabs
+    (crossing the slab store's bucket-growth repair) while it consumes the dense
+    RowidMap. The map is admitted once, every per-candidate filter check is a RAM
+    lookup (`node_identity == 2`, only the two frozen-root probes), and the next
+    filtered query still finds it resident: zero further map loads.
+    """
+    db, _candidate = _phase3_db(
+        "sq8", rows=600, dim=64, options=f"{_PHASE3_TIGHT_OPTIONS},cache_bytes=632000"
+    )
+    try:
+        vector = [0.25] * 64
+        query(db, vector=vector, k=10, l=8, project=False)
+        counters = _ROWID_MAP_COUNTERS + (
+            "vectorlite_test_nav_cache_slab_misses",
+            "vectorlite_test_nav_cache_hits",
+        )
+        payload = ",".join(str(i) for i in range(1, 514))
+
+        def filtered():
+            return query(
+                db,
+                vector=vector,
+                k=10,
+                l=40,
+                project=False,
+                filter_sql=f"AND rowid IN ({payload})",
+            )
+
+        before = _debug_counters(*counters)
+        first = filtered()
+        after_first = _debug_counters(*counters)
+        second = filtered()
+        after_second = _debug_counters(*counters)
+        assert len(first) == 10, first
+        assert _rows_signature(first, False) == _rows_signature(second, False)
+        if before[0] is not None:
+            # One admission, then a resident map for the warm repeat.
+            assert after_first[1] - before[1] == 1, (before, after_first)
+            assert after_second[1] - after_first[1] == 0, (after_first, after_second)
+            assert after_first[0] - before[0] >= 1, (before, after_first)
+            assert after_second[0] - after_first[0] >= 1, (after_first, after_second)
+            # Every per-candidate filter check is RAM: only the two frozen-root
+            # NodeIdentity reads remain on both windows.
+            assert after_first[2] - before[2] == 2, (before, after_first)
+            assert after_second[2] - after_first[2] == 2, (after_first, after_second)
+        _force_nav_cache_off()
+        assert _rows_signature(filtered(), False) == _rows_signature(first, False)
+    finally:
+        db.close()
+
+
+def test_exact_route_projection_visit_boundary_keeps_the_graph_route():
+    """D2.2: a projected exact route that cannot pay for its projections is a graph query.
+
+    The table has 600 eligible rows, the filter has 500 ids (including ten
+    missing rowids) and `max_visits = 510` sits strictly between `ids.len()` and
+    `ids.len() + count`, so `exact_route` is declined: 500 probes plus 20 lazy
+    projections would need 520 visits. The graph route serves the same 0-ULP rows
+    with projected vectors instead of failing `SQLITE_TOOBIG`, and the twin table
+    at `max_visits = 520` keeps the exact route over the same data.
+    """
+    ids = list(range(1, 491)) + list(range(10_000, 10_010))
+    assert len(ids) == 500
+    payload = ",".join(str(i) for i in ids)
+    rows = None
+    graph_db = _p0_churn_db(
+        rows=600,
+        retired=0,
+        options="degree=4,build_list_size=4,search_list_size=4,max_visits=510",
+    )
+    try:
+        before = _debug_counters(
+            "vectorlite_test_node_expand_executions", "vectorlite_test_last_search_l"
+        )
+        rows = query(
+            graph_db,
+            vector=[0.0, 0.0],
+            k=20,
+            l=40,
+            project=True,
+            filter_sql=f"AND rowid IN ({payload})",
+        )
+        after = _debug_counters(
+            "vectorlite_test_node_expand_executions", "vectorlite_test_last_search_l"
+        )
+        assert len(rows) == 20, rows
+        if before[0] is not None:
+            # The graph traversal really ran and the projected rows are present.
+            assert after[0] - before[0] > 0, (before, after)
+    finally:
+        graph_db.close()
+
+    exact_db = _p0_churn_db(
+        rows=600,
+        retired=0,
+        options="degree=4,build_list_size=4,search_list_size=4,max_visits=520",
+    )
+    try:
+        exact_rows = query(
+            exact_db,
+            vector=[0.0, 0.0],
+            k=20,
+            l=40,
+            project=True,
+            filter_sql=f"AND rowid IN ({payload})",
+        )
+        assert len(exact_rows) == 20, exact_rows
+        assert _rows_signature(exact_rows, True) == _rows_signature(rows, True)
+    finally:
+        exact_db.close()
+
+
+def test_filtered_disconnected_component_shortfall_falls_back_to_exact_scan():
+    """D2.3: a filtered graph shortfall falls back to the exact scan, not to fewer rows.
+
+    The published graph has two components: the frozen root reaches native ids
+    `0..99` only, while the `> 512`-id filter matches ids `100..639` (540 rows)
+    exclusively. The quantized traversal therefore collects no matching candidate,
+    `rerank`'s shortfall falls back to the exact FP32 route, and all 540 eligible
+    matches are still rankable: the answer is the true top-k, byte-identical to
+    the uncached route and to the `eligible <= base_l` exact route.
+    """
+    rows = 640
+    split = 100
+    filter_ids = list(range(split, rows))
+    adjacency = [[(i + 1) % split] for i in range(split)]
+    adjacency += [
+        [split + (i - split + 1) % (rows - split)] for i in range(split, rows)
+    ]
+    adjacency += [[0]]
+    vectors = [[float(i % 13), float(i // 13)] for i in range(rows)]
+    db = open_db()
+    try:
+        create(db, dim=2, options=f"{_P0_CHURN_OPTIONS},quantization=sq8")
+        for rowid, vector in enumerate(vectors):
+            insert(db, rowid, vector)
+        inject_csr(db, adjacency=adjacency)
+        synthesize_sq8_codes(db, CODES_SUFFIX, 1, vectors)
+        payload = ",".join(str(i) for i in filter_ids)
+        before = _debug_counters(
+            "vectorlite_test_node_expand_executions", "vectorlite_test_retired_fallbacks"
+        )
+        served = query(
+            db,
+            vector=[3.0, 4.0],
+            k=10,
+            l=40,
+            project=True,
+            filter_sql=f"AND rowid IN ({payload})",
+        )
+        after = _debug_counters(
+            "vectorlite_test_node_expand_executions", "vectorlite_test_retired_fallbacks"
+        )
+        assert len(served) == 10, served
+        assert all(int(row[0]) >= split for row in served), served
+        if before[0] is not None:
+            # The traversal ran (the reachable component was expanded) and the
+            # shortfall, not a fallback-to-three-table, produced the answer.
+            assert after[0] - before[0] > 0, (before, after)
+            assert after[1] - before[1] == 0, (before, after)
+        _force_nav_cache_off()
+        uncached = query(
+            db,
+            vector=[3.0, 4.0],
+            k=10,
+            l=40,
+            project=True,
+            filter_sql=f"AND rowid IN ({payload})",
+        )
+        assert _rows_signature(uncached, True) == _rows_signature(served, True)
+        # `eligible <= base_l` keeps the unconditional exact route over the same
+        # data, so the shortfall answer is the canonical top-k.
+        exact = query(
+            db,
+            vector=[3.0, 4.0],
+            k=10,
+            l=700,
+            project=True,
+            filter_sql=f"AND rowid IN ({payload})",
+        )
+        assert _rows_signature(exact, True) == _rows_signature(served, True)
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize("max_visits", [548, 662])
+def test_adaptive_filter_projected_sparse_in_tight_max_visits(max_visits):
+    """H2/D2.3: a tight `max_visits` keeps the single-pass beam at `base_l`.
+
+    The 513-id sparse filter takes the graph route; with fewer than 16,384 visits
+    the adaptive beam may not widen, so the projected query succeeds with
+    `last_search_l == base_l` (10) and never overruns the per-operation visit
+    budget.
+    """
+    db = _p0_churn_db(
+        rows=800,
+        retired=0,
+        options=(
+            "degree=4,build_list_size=8,search_list_size=4,"
+            f"max_visits={max_visits}"
+        ),
+    )
+    try:
+        payload = ",".join(str(i) for i in range(1, 514))
+        before = _debug_counters(
+            "vectorlite_test_last_search_l", "vectorlite_test_last_query_visits"
+        )
+        rows = query(
+            db,
+            vector=[0.0, 0.0],
+            k=10,
+            l=8,
+            project=True,
+            filter_sql=f"AND rowid IN ({payload})",
+        )
+        after = _debug_counters(
+            "vectorlite_test_last_search_l", "vectorlite_test_last_query_visits"
+        )
+        assert len(rows) == 10, rows
+        assert all(len(bytes(row[1])) == 8 for row in rows), rows
+        if before[0] is not None:
+            assert after[0] == 10, after
+            assert after[1] <= max_visits, (max_visits, after)
+    finally:
+        db.close()
+
+
+def test_adaptive_filter_never_shrinks_an_explicit_base_l_above_the_cap():
+    """D2.3: an explicit `search_list_size = 900` is served exactly as written.
+
+    `ADAPTIVE_FILTER_MAX_L` is 800, so the beam may neither widen nor shrink the
+    declared list: the query keeps `last_search_l == 900` while the 513-id filter
+    still takes the graph route over 2,000 eligible rows.
+    """
+    db = _p0_churn_db(
+        rows=2_000,
+        retired=0,
+        options="degree=4,build_list_size=8,search_list_size=4,max_visits=20000",
+    )
+    try:
+        payload = ",".join(str(i) for i in range(1, 514))
+        rows = query(
+            db,
+            vector=[0.0, 0.0],
+            k=10,
+            l=900,
+            project=False,
+            filter_sql=f"AND rowid IN ({payload})",
+        )
+        assert len(rows) == 10, rows
+        search_l = _debug_counter("vectorlite_test_last_search_l")
+        if search_l is not None:
+            assert search_l == 900, search_l
+        visits = _debug_counter("vectorlite_test_last_query_visits")
+        if visits is not None:
+            assert visits <= 20_000, visits
+    finally:
+        db.close()
+
+
+
+def test_warm_hit_setup_error_evicts_the_taken_entry():
+    """Blocker 3: a warm-hit setup error releases the taken entry exactly once.
+
+    An unfiltered query commits an entry (no RowidMap yet). A `graph_nodes`
+    row's `public_rowid` is then rewritten to a negative integer, which only the
+    filtered lazy map scan reads, and the next filtered query is a warm hit whose
+    `ensure_rowid_map` fails closed with `SQLITE_CORRUPT`. Because the entry has
+    already left the table, the setup error must release it through the D7
+    eviction path: `NAV_CACHE_BYTES` returns to 0 and exactly one eviction is
+    recorded, with zero node expansions and zero map loads.
+    """
+    db, _candidate = _phase3_db("sq8", rows=600, dim=16)
+    try:
+        vector = [0.25] * 16
+        warm = _phase3_query(db, vector=vector, k=10, l=40, project=False)
+        if warm[1] is not None:
+            assert warm[1]["bytes"] > 0, warm[1]
+        generation = _code_generation(db)
+        victim = db.execute(
+            "SELECT node_key FROM v_diskann_graph_nodes "
+            "WHERE generation_id=? AND state=0 "
+            "ORDER BY native_local_id DESC LIMIT 1",
+            (generation,),
+        ).fetchone()[0]
+        db.execute("PRAGMA ignore_check_constraints=ON")
+        db.execute(
+            "UPDATE v_diskann_graph_nodes SET public_rowid=? WHERE node_key=?",
+            (-1, victim),
+        )
+        payload = ",".join(str(i) for i in range(1, 514))
+        counters = _ROWID_MAP_COUNTERS + (
+            "vectorlite_test_nav_cache_bytes",
+            "vectorlite_test_nav_cache_evictions",
+            "vectorlite_test_nav_cache_hits",
+        )
+        before = _debug_counters(*counters)
+        error = None
+        try:
+            query(
+                db,
+                vector=vector,
+                k=10,
+                l=40,
+                project=False,
+                filter_sql=f"AND rowid IN ({payload})",
+            )
+        except sqlite3.DatabaseError as caught:
+            error = caught
+        after = _debug_counters(*counters)
+        assert error is not None, "a warm-hit map scan fails closed"
+        assert error.sqlite_errorcode & 255 == sqlite3.SQLITE_CORRUPT, error
+        assert "rowid map" in str(error).lower(), error
+        if before[0] is not None:
+            assert before[4] > 0, before
+            # Exactly one release for the taken entry, and nothing left resident.
+            assert after[5] - before[5] == 1, (before, after)
+            assert after[4] == 0, after
+            assert after[6] - before[6] == 0, (before, after)
+            # The scan failed before any traversal read ran.
+            assert after[3] - before[3] == 0, (before, after)
+            assert after[1] - before[1] == 0, (before, after)
+    finally:
+        db.close()
+
+
+
+def test_churned_write_transaction_evicts_before_the_retired_load():
+    """Blocker 3: a stale entry never overlaps the cold retirement load.
+
+    A churned fixture commits an entry with its retirement bitmap, then a
+    write transaction (`BEGIN IMMEDIATE` takes the write lock immediately, so
+    `sqlite3_txn_state` reports `SQLITE_TXN_WRITE`) makes
+    `txn_is_clean` false. The next query must evict that entry BEFORE it runs
+    the cold decoupled
+    `generation_retired` load, so `NAV_CACHE_BYTES` is 0 for the whole
+    operation, exactly one eviction is recorded, and nothing is committed by a
+    write transaction. `ROLLBACK` then restores a clean cold miss.
+    """
+    db = _p0_churn_db(rows=600, retired=100)
+    try:
+        first = query(db, vector=[0.0, 0.0], k=10, l=10, project=False)
+        warm = query(db, vector=[0.0, 0.0], k=10, l=10, project=False)
+        assert _rows_signature(first, False) == _rows_signature(warm, False)
+        counters = (
+            "vectorlite_test_nav_cache_hits",
+            "vectorlite_test_nav_cache_misses",
+            "vectorlite_test_nav_cache_evictions",
+            "vectorlite_test_nav_cache_bytes",
+            "vectorlite_test_retired_cache_hits",
+        )
+        # BEGIN IMMEDIATE acquires the write lock immediately.
+        db.execute("BEGIN IMMEDIATE")
+        before = _debug_counters(*counters)
+        in_txn = query(db, vector=[0.0, 0.0], k=10, l=10, project=False)
+        after = _debug_counters(*counters)
+        db.execute("ROLLBACK")
+        assert _rows_signature(in_txn, False) == _rows_signature(first, False)
+        if before[0] is not None:
+            assert before[3] > 0, before
+            assert after[0] - before[0] == 0, (before, after)
+            assert after[1] - before[1] == 0, (before, after)
+            assert after[2] - before[2] == 1, (before, after)
+            assert after[3] == 0, (before, after)
+            assert after[4] - before[4] == 0, (
+                "the cached bitmap was never consulted in a write transaction",
+                before,
+                after,
+            )
+        restored = query(db, vector=[0.0, 0.0], k=10, l=10, project=False)
+        assert _rows_signature(restored, False) == _rows_signature(first, False)
+    finally:
+        db.close()
+
