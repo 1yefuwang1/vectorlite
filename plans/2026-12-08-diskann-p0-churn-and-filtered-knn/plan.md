@@ -341,7 +341,7 @@ On graph routes (`!exact_route`), execute in strict disjoint priority order:
 | T4 | Debug counters & CTest (`diskann_query_counts.c`) updates for H3 + H2 | done | T2, T3 |
 | T5 | Python regression & D10/budget/auth test updates (`test_diskann_deferred_query.py`) | done | T2, T3, T4 |
 | T6 | Documentation (`doc/diskann.md`, `plans/README.md`) & full local verification suites | done | T4, T5 |
-| T7 | Local AB/BA gates + real SIFT-100k/500k & ArXiv-100k Area-3 re-benchmark campaign | blocked (re-runs after T8) | T6, T8 |
+| T7 | Local AB/BA gates + real SIFT-100k/500k & ArXiv-100k Area-3 re-benchmark campaign | blocked (post-T8 re-run: temp-table C2.2 high/mid gates miss; see results.md) | T6, T8 |
 | T8 | Compact sorted `RowidSet` replacing `HashSet<u64>` (`8 B/slot`, zero SipHash on sorted SQLite `IN`) + test/doc updates | done | T6 |
 
 ### Detailed Tasks
