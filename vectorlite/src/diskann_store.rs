@@ -896,7 +896,17 @@ impl QueryStatements {
     /// Demotes largest-first, preferring Tier-B before Tier-A, until admitted
     /// bytes fit `admitted_cap`.
     pub(crate) fn trim_to_cap(&mut self) {
-        while self.aggregate().saturating_add(self.leased_anchor_bytes) > self.admitted_cap {
+        let cap = self.admitted_cap;
+        self.trim_to_cap_with_leased(cap);
+    }
+
+    /// Demotes largest-first until in-slot bytes plus the live leased anchor fit
+    /// an explicit cap, without changing the pool's admission ceiling.
+    ///
+    /// The exact route uses this to trim stale slots to the envelope it is about
+    /// to occupy before preserving a warm navigation entry.
+    pub(crate) fn trim_to_cap_with_leased(&mut self, cap: usize) {
+        while self.aggregate().saturating_add(self.leased_anchor_bytes) > cap {
             let Some(slot) = self
                 .largest_slot(QUERY_TIER_A_SLOTS..QUERY_SLOTS)
                 .or_else(|| self.largest_slot(0..QUERY_TIER_A_SLOTS))
@@ -2199,7 +2209,7 @@ impl DiskAnnTable {
             })
             .ok_or_else(|| too_big("DiskANN result workspace overflow"))?;
         let filter_bytes = if let SearchFilter::In(ids) = filter {
-            checked_product(ids.capacity(), 64, "filter")?
+            checked_product(ids.capacity(), size_of::<u64>(), "filter")?
         } else {
             0
         };
@@ -2696,38 +2706,45 @@ mod canonical_floor_tests {
     }
 }
 
+/// A `DiskAnnTable` stub with a dangling host connection for pure-Rust tests.
+///
+/// The retained statement pool, the writer set, the navigation-cache cell and
+/// the query-path budget math are pure Rust accounting: nothing in a unit test
+/// that uses this stub issues SQL, so the dangling pointer is never
+/// dereferenced and only satisfies the type.
+#[cfg(test)]
+pub(crate) fn test_table(options: DiskAnnOptions) -> DiskAnnTable {
+    // SAFETY: no SQLite routine is called on this connection in any unit test
+    // that uses this stub, so the dangling pointer is never dereferenced.
+    let connection =
+        unsafe { Connection::borrow(std::ptr::NonNull::<ffi::sqlite3>::dangling().as_ptr()) }
+            .unwrap();
+    DiskAnnTable {
+        connection,
+        names: StorageNames::new("main", "v").unwrap(),
+        space: NamedVectorSpace {
+            vector_name: "embedding".into(),
+            dim: 8,
+            distance_type: DistanceType::L2,
+            vector_type: VectorType::Float32,
+        },
+        options,
+        descriptor: serde_json::Value::Null,
+        vector_bytes: 32,
+        writer: RefCell::new(WriterStatements::new()),
+        query_stmts: RefCell::new(QueryStatements::new()),
+        nav_cache: RefCell::new(None),
+        nav_cache_in_use: Cell::new(false),
+    }
+}
+
 #[cfg(test)]
 mod nav_cache_lease_tests {
     use super::*;
 
-    /// A table stub that carries a dangling host connection.
-    ///
-    /// The navigation cache and the retained writer set are pure Rust state and
-    /// nothing in these tests issues SQL, so the dangling connection is never
-    /// dereferenced; it only satisfies the type.
+    /// The shared pure-Rust table stub.
     fn stub() -> DiskAnnTable {
-        // SAFETY: no SQLite routine is called on this connection anywhere in this
-        // module, so the dangling pointer is never dereferenced.
-        let connection =
-            unsafe { Connection::borrow(std::ptr::NonNull::<ffi::sqlite3>::dangling().as_ptr()) }
-                .unwrap();
-        DiskAnnTable {
-            connection,
-            names: StorageNames::new("main", "v").unwrap(),
-            space: NamedVectorSpace {
-                vector_name: "embedding".into(),
-                dim: 8,
-                distance_type: DistanceType::L2,
-                vector_type: VectorType::Float32,
-            },
-            options: DiskAnnOptions::default(),
-            descriptor: serde_json::Value::Null,
-            vector_bytes: 32,
-            writer: RefCell::new(WriterStatements::new()),
-            query_stmts: RefCell::new(QueryStatements::new()),
-            nav_cache: RefCell::new(None),
-            nav_cache_in_use: Cell::new(false),
-        }
+        test_table(DiskAnnOptions::default())
     }
 
     fn key(generation_id: u64) -> nav_cache::CacheKey {
@@ -2746,6 +2763,7 @@ mod nav_cache_lease_tests {
             },
             data_version: 0,
             schema_version: 0,
+            retired_count: 0,
         }
     }
 
@@ -2846,34 +2864,9 @@ mod query_statement_tests {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// A table stub that carries a dangling host connection.
-    ///
-    /// The retained query/writer sets and their eviction hooks are pure Rust
-    /// accounting, so nothing in this module issues SQL and the dangling
-    /// connection is never dereferenced.
+    /// The shared pure-Rust table stub.
     fn stub() -> DiskAnnTable {
-        // SAFETY: no SQLite routine is called on this connection anywhere in
-        // this module, so the dangling pointer is never dereferenced.
-        let connection =
-            unsafe { Connection::borrow(std::ptr::NonNull::<ffi::sqlite3>::dangling().as_ptr()) }
-                .unwrap();
-        DiskAnnTable {
-            connection,
-            names: StorageNames::new("main", "v").unwrap(),
-            space: NamedVectorSpace {
-                vector_name: "embedding".into(),
-                dim: 8,
-                distance_type: DistanceType::L2,
-                vector_type: VectorType::Float32,
-            },
-            options: DiskAnnOptions::default(),
-            descriptor: serde_json::Value::Null,
-            vector_bytes: 32,
-            writer: RefCell::new(WriterStatements::new()),
-            query_stmts: RefCell::new(QueryStatements::new()),
-            nav_cache: RefCell::new(None),
-            nav_cache_in_use: Cell::new(false),
-        }
+        test_table(DiskAnnOptions::default())
     }
 
     /// A retained statement with an explicit measurement.
@@ -3180,6 +3173,28 @@ mod query_statement_tests {
         assert_eq!(pool.slot_bytes(QSLOT_RERANK_POINT), 100);
         #[cfg(debug_assertions)]
         assert_eq!(gauge(), before - 3);
+    }
+
+    #[test]
+    fn trim_to_cap_with_leased_demotes_around_a_live_anchor() {
+        let _guard = gauge_lock();
+        let mut pool = QueryStatements::new();
+        pool.set_admitted_cap(usize::MAX);
+        assert!(pool.try_admit_within_cap(QSLOT_NODE_EXPAND, retained(150)));
+        assert!(pool.try_admit_within_cap(QSLOT_GENERATION, retained(400)));
+        pool.register_new_anchor(200, 0);
+        assert_eq!(pool.aggregate(), 550);
+        assert_eq!(pool.leased_anchor_bytes(), 200);
+        // The explicit cap includes the live lease: Tier-B goes first and the
+        // remaining Tier-A reader fits exactly.
+        pool.trim_to_cap_with_leased(350);
+        assert_eq!(pool.aggregate(), 150);
+        assert_eq!(pool.leased_anchor_bytes(), 200);
+        assert_eq!(pool.slot_bytes(QSLOT_NODE_EXPAND), 150);
+        // An empty pool over a live lease still stops cleanly.
+        pool.trim_to_cap_with_leased(100);
+        assert_eq!(pool.aggregate(), 0);
+        assert_eq!(pool.leased_anchor_bytes(), 200);
     }
 
     #[test]

@@ -5,7 +5,6 @@
 
 use crate::diskann_registration::{Registration, TargetLease};
 use std::cell::{Cell, UnsafeCell};
-use std::collections::HashSet;
 use std::ffi::CStr;
 use std::marker::PhantomData;
 use std::os::raw::{c_char, c_int, c_void};
@@ -13,7 +12,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use crate::batch_input::BatchView;
-use crate::core::{Index, SearchFilter, SearchResult};
+use crate::core::{Index, RowidSet, SearchFilter, SearchResult};
 use crate::diskann_store::{AnchorLease, DiskAnnTable, LiveIdProbe, QueryProjection, QueryRows};
 use crate::ffi::{
     self, sqlite3, sqlite3_context, sqlite3_index_info, sqlite3_module, sqlite3_value,
@@ -961,10 +960,99 @@ impl Iterator for InRowids<'_, '_> {
     }
 }
 
+impl RowidSet {
+    /// Materializes an all-at-once `rowid IN (...)` list into the invariant
+    /// order, within a fixed number of slots.
+    ///
+    /// SQLite materializes the list in an ephemeral index sorted by signed
+    /// `i64`, so a non-negative list arrives strictly ascending: one append per
+    /// rowid, no hashing and no sorting. An adjacent duplicate is skipped with
+    /// one comparison. Negative SQLite rowids wrap above `i64::MAX` when cast to
+    /// `u64`, so the first decrease flips `sorted` and restores the invariant
+    /// with one sort/dedup pass. Transient storage is clamped to `limit` slots
+    /// while sorted and to `limit * 2` slots while unsorted, and an intermediate
+    /// compaction keeps a duplicate flood from ever escaping that bound.
+    fn from_in_rowids<I>(rowids: I, limit: Option<usize>) -> Result<Self, VTabError>
+    where
+        I: IntoIterator<Item = Result<u64, VTabError>>,
+    {
+        let toobig = || {
+            VTabError::with_code(
+                ffi::SQLITE_TOOBIG as c_int,
+                "DiskANN rowid filter exceeds its memory budget",
+            )
+        };
+        let nomem = || {
+            VTabError::with_code(
+                ffi::SQLITE_NOMEM as c_int,
+                "cannot allocate DiskANN rowid filter",
+            )
+        };
+        let mut ids: Vec<u64> = Vec::new();
+        let mut prev: Option<u64> = None;
+        let mut sorted = true;
+        for rowid in rowids {
+            let rowid = rowid?;
+            if prev == Some(rowid) {
+                continue;
+            }
+            if prev.is_some_and(|previous| previous > rowid) {
+                sorted = false;
+            }
+            if let Some(limit) = limit {
+                if sorted {
+                    if ids.len() >= limit {
+                        return Err(toobig());
+                    }
+                } else if ids.len() >= limit.saturating_mul(2).max(limit) {
+                    ids.sort_unstable();
+                    ids.dedup();
+                    if ids.len() > limit {
+                        return Err(toobig());
+                    }
+                    if ids.binary_search(&rowid).is_ok() {
+                        prev = ids.last().copied();
+                        sorted = true;
+                        continue;
+                    }
+                    if ids.len() >= limit {
+                        return Err(toobig());
+                    }
+                    prev = ids.last().copied();
+                    sorted = prev.is_none_or(|previous| previous < rowid);
+                }
+                if ids.len() == ids.capacity() {
+                    let max_cap = if sorted {
+                        limit
+                    } else {
+                        limit.saturating_mul(2).max(limit)
+                    };
+                    let target_cap = ids.capacity().saturating_mul(2).max(16).min(max_cap);
+                    debug_assert!(target_cap > ids.len());
+                    ids.try_reserve_exact(target_cap - ids.len())
+                        .map_err(|_| nomem())?;
+                }
+            } else if ids.len() == ids.capacity() {
+                ids.try_reserve(1).map_err(|_| nomem())?;
+            }
+            ids.push(rowid);
+            prev = Some(rowid);
+        }
+        if !sorted {
+            ids.sort_unstable();
+            ids.dedup();
+            if limit.is_some_and(|limit| ids.len() > limit) {
+                return Err(toobig());
+            }
+        }
+        Ok(RowidSet::from_sorted_dedup(ids))
+    }
+}
+
 #[derive(Default)]
 struct Constraints<'a> {
     knn: Option<&'a KnnParam>,
-    rowid_in: Option<HashSet<u64>>,
+    rowid_in: Option<RowidSet>,
     rowid_eq: Option<u64>,
 }
 
@@ -1005,31 +1093,8 @@ unsafe fn materialize_constraints<'a>(
                     // SAFETY: the selected IN value remains scoped to this
                     // callback. DiskANN limits even the caller's filter set.
                     let rowids = unsafe { InRowids::new(value) };
-                    if let Some(limit) = diskann_in_limit {
-                        let mut ids = HashSet::new();
-                        for rowid in rowids {
-                            let rowid = rowid?;
-                            if ids.contains(&rowid) {
-                                continue;
-                            }
-                            if ids.len() >= limit {
-                                return Err(VTabError::with_code(
-                                    ffi::SQLITE_TOOBIG as c_int,
-                                    "DiskANN rowid filter exceeds its memory budget",
-                                ));
-                            }
-                            ids.try_reserve(1).map_err(|_| {
-                                VTabError::with_code(
-                                    ffi::SQLITE_NOMEM as c_int,
-                                    "cannot allocate DiskANN rowid filter",
-                                )
-                            })?;
-                            ids.insert(rowid);
-                        }
-                        constraints.rowid_in = Some(ids);
-                    } else {
-                        constraints.rowid_in = Some(rowids.collect::<Result<_, _>>()?);
-                    }
+                    constraints.rowid_in =
+                        Some(RowidSet::from_in_rowids(rowids, diskann_in_limit)?);
                 } else {
                     if value.kind() != ffi::SQLITE_INTEGER as c_int {
                         return Err(VTabError::new("rowid must be of type INTEGER"));
@@ -1725,6 +1790,130 @@ mod tests {
         ] {
             assert!(parse_plan(number, codes, count).is_err());
         }
+    }
+
+    fn in_rowids(values: &[i64]) -> Vec<Result<u64, VTabError>> {
+        values.iter().map(|value| Ok(*value as u64)).collect()
+    }
+
+    fn collected(set: &RowidSet) -> Vec<u64> {
+        set.iter().copied().collect()
+    }
+
+    #[test]
+    fn rowid_set_streams_sorted_in_lists_without_rehashing() {
+        // An empty list is the empty set at every limit, including zero.
+        let empty = RowidSet::from_in_rowids(Vec::new(), Some(4)).unwrap();
+        assert!(empty.is_empty());
+        assert_eq!(empty.as_slice(), &[] as &[u64]);
+        assert_eq!(empty.memory_bytes(), Some(0));
+        assert!(RowidSet::from_in_rowids(Vec::new(), Some(0))
+            .unwrap()
+            .is_empty());
+        assert!(RowidSet::from_in_rowids(Vec::new(), None)
+            .unwrap()
+            .is_empty());
+
+        // Sorted ascending: one bounded append per rowid, capacity clamped.
+        let set = RowidSet::from_in_rowids(in_rowids(&[0, 1, 2, 3, 7, 9]), Some(6)).unwrap();
+        assert_eq!(collected(&set), vec![0, 1, 2, 3, 7, 9]);
+        assert_eq!(set.len(), 6);
+        assert!(set.capacity() <= 6);
+        assert_eq!(set.memory_bytes(), Some(set.capacity() * 8));
+        assert!(set.contains(&0));
+        assert!(set.contains(&9));
+        assert!(!set.contains(&4));
+        assert!(!set.contains(&10));
+
+        // Adjacent duplicates collapse in O(1), preserving the invariant.
+        let duplicate = RowidSet::from_in_rowids(in_rowids(&[1, 1, 2, 2, 2, 5]), Some(3)).unwrap();
+        assert_eq!(collected(&duplicate), vec![1, 2, 5]);
+
+        // `limit == 0` accepts only the empty list; a sorted list is exact.
+        assert!(RowidSet::from_in_rowids(in_rowids(&[1]), Some(0)).is_err());
+        let error = RowidSet::from_in_rowids(in_rowids(&[1, 2, 3, 4]), Some(3)).unwrap_err();
+        assert_eq!(error.code, ffi::SQLITE_TOOBIG as c_int);
+    }
+
+    #[test]
+    fn rowid_set_compacts_unsorted_duplicate_streams_without_false_rejection() {
+        // The v5 panel's exact equivalence case: `limit = 2`, [2, 1, 2, 1, 2]
+        // must stay accepted with the same two ids a HashSet would keep.
+        let set = RowidSet::from_in_rowids(in_rowids(&[2, 1, 2, 1, 2]), Some(2)).unwrap();
+        assert_eq!(collected(&set), vec![1, 2]);
+        assert!(set.capacity() <= 4);
+
+        // A duplicate arrives after the sorted prefix already reached `limit`,
+        // so the first decrease opens the unsorted window instead of rejecting.
+        let prefix = RowidSet::from_in_rowids(in_rowids(&[1, 2, 3, 2, 1, 2]), Some(3)).unwrap();
+        assert_eq!(collected(&prefix), vec![1, 2, 3]);
+        assert!(prefix.capacity() <= 6);
+
+        // A duplicate flood compacts in place every `limit * 2` rows and never
+        // exceeds the transient bound, so a legitimate list is never TOOBIG.
+        let mut flood = Vec::new();
+        for _ in 0..1_000 {
+            flood.push(1i64);
+            flood.push(2i64);
+        }
+        let flooded = RowidSet::from_in_rowids(in_rowids(&flood), Some(2)).unwrap();
+        assert_eq!(collected(&flooded), vec![1, 2]);
+        assert!(flooded.capacity() <= 4);
+
+        // A decline is still exact: `limit * 2` distinct unsorted ids is TOOBIG.
+        let error = RowidSet::from_in_rowids(in_rowids(&[2, 1, 4, 3, 6]), Some(2)).unwrap_err();
+        assert_eq!(error.code, ffi::SQLITE_TOOBIG as c_int);
+    }
+
+    #[test]
+    fn rowid_set_orders_negative_rowids_after_the_wraparound() {
+        // `value.int64() as u64` wraps negatives above `i64::MAX`, so the
+        // transition to a non-negative rowid is the first decrease.
+        let set = RowidSet::from_in_rowids(in_rowids(&[-5, -1, 0, 1]), Some(8)).unwrap();
+        let wrapped: Vec<u64> = vec![0, 1, (-5i64) as u64, (-1i64) as u64];
+        assert_eq!(set.as_slice(), wrapped.as_slice());
+        assert_eq!(collected(&set), wrapped);
+        assert!(set.contains(&((-5i64) as u64)));
+        assert!(set.contains(&((-1i64) as u64)));
+        assert!(set.contains(&0));
+        assert!(set.contains(&1));
+        let sorted = RowidSet::from_in_rowids(in_rowids(&[-5, -1, 0, 1]), Some(4)).unwrap();
+        assert!(sorted.capacity() <= 8);
+    }
+
+    #[test]
+    fn rowid_set_pins_the_250k_slot_memory_footprint() {
+        const IDS: u64 = 250_000;
+        let rowids: Vec<Result<u64, VTabError>> = (0..IDS).map(Ok).collect();
+        let set = RowidSet::from_in_rowids(rowids, Some(IDS as usize)).unwrap();
+        assert_eq!(set.len(), IDS as usize);
+        assert!(set.capacity() <= IDS as usize);
+        let bytes = set.memory_bytes().expect("eight bytes per slot");
+        assert!(bytes <= 2_100_000, "{bytes} bytes exceeds 2.1 MB");
+        assert_eq!(bytes, set.capacity() * 8);
+        assert!(set.contains(&(IDS - 1)));
+        assert!(!set.contains(&IDS));
+    }
+
+    #[test]
+    fn rowid_set_iteration_is_deterministic_and_ascending() {
+        // `select_rowids()` and the exact `IN` scan both iterate the set, so a
+        // SQLite list order or a process hash seed can no longer change the
+        // order in which rowids are probed.
+        let first = RowidSet::from_unsorted_vec(vec![9, 1, 5, 1, 7]);
+        let second = RowidSet::from_unsorted_vec(vec![7, 5, 9, 1]);
+        assert_eq!(first.as_slice(), &[1, 5, 7, 9]);
+        assert_eq!(first.as_slice(), second.as_slice());
+        assert_eq!(collected(&first), vec![1, 5, 7, 9]);
+        assert_eq!(
+            (&first).into_iter().copied().collect::<Vec<_>>(),
+            vec![1, 5, 7, 9]
+        );
+        assert_eq!(
+            first.clone().into_iter().collect::<Vec<_>>(),
+            vec![1, 5, 7, 9]
+        );
+        assert_eq!(RowidSet::from_iter([4u64, 2, 4, 8]).as_slice(), &[2, 4, 8]);
     }
 
     #[test]

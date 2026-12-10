@@ -193,7 +193,11 @@ enum {
   TAMPER_K = 1,
   TAMPER_L = 4,
   TAMPER_PAYLOAD_BYTES = 2 * 1024 * 1024,
-  TAMPER_LENGTH_LIMIT = 8192
+  TAMPER_LENGTH_LIMIT = 8192,
+  /* H3 decoupled RetiredBitmap fixture: 22,000 retired rows is past the old
+   * ~20.5k reader-allowance cliff. */
+  HIGH_CHURN_ROWS = 25000,
+  HIGH_CHURN_RETIRED = 22000
 };
 
 static const uint64_t BUILD_BUDGET_BYTES = 536870912ULL;
@@ -203,6 +207,7 @@ static const char FORCED_ERROR_TABLE[] = "counts_err";
 static const char PARTIAL_ADMISSION_TABLE[] = "cap";
 static const char FALLBACK_TABLE[] = "cf";
 static const char FALLBACK_REFERENCE_TABLE[] = "cg";
+static const char HIGH_CHURN_TABLE[] = "ch";
 static const char STREAM_TABLE[] = "cs";
 static const char SQ4_TABLE[] = "cq";
 static const char LIFECYCLE_TABLE[] = "cl";
@@ -226,6 +231,9 @@ static const char FALLBACK_OPTIONS[] =
     "degree=8, build_list_size=16, search_list_size=8, max_visits=65536, "
     "cache_bytes=8623280, quantization=auto";
 static const char FALLBACK_REFERENCE_OPTIONS[] =
+    "degree=8, build_list_size=16, search_list_size=8, max_visits=65536, "
+    "cache_bytes=67108864, quantization=auto";
+static const char HIGH_CHURN_OPTIONS[] =
     "degree=8, build_list_size=16, search_list_size=8, max_visits=65536, "
     "cache_bytes=67108864, quantization=auto";
 /* A minimal degree keeps the 3,000D build cheap while still exercising the
@@ -284,6 +292,9 @@ typedef struct TestApi {
   uint64_t (*retired_admissions)(void);
   uint64_t (*retired_fallbacks)(void);
   uint64_t (*retired_size)(void);
+  uint64_t (*retired_cache_hits)(void);
+  uint64_t (*rowid_map_hits)(void);
+  uint64_t (*rowid_map_loads)(void);
   /* Traversal work counters (C3 identity terms and visit accounting). */
   uint64_t (*decision_reads)(void);
   uint64_t (*expansions)(void);
@@ -326,7 +337,7 @@ typedef struct TestApi {
   void (*force_query_readers_off)(void);
 } TestApi;
 
-#define TEST_API_SYMBOL_COUNT 52
+#define TEST_API_SYMBOL_COUNT 55
 
 /* C3 verdict checks are non-fatal: every measurement is reported before the
  * host exits nonzero, so a failing gate still records its machine-checkable
@@ -536,6 +547,12 @@ static TestApi resolve_test_api(const char *extension) {
       module, "vectorlite_test_retired_fallbacks");
   api.retired_size = (uint64_t (*)(void))require_symbol(
       module, "vectorlite_test_retired_size");
+  api.retired_cache_hits = (uint64_t (*)(void))require_symbol(
+      module, "vectorlite_test_retired_cache_hits");
+  api.rowid_map_hits = (uint64_t (*)(void))require_symbol(
+      module, "vectorlite_test_rowid_map_hits");
+  api.rowid_map_loads = (uint64_t (*)(void))require_symbol(
+      module, "vectorlite_test_rowid_map_loads");
   api.decision_reads = (uint64_t (*)(void))require_symbol(
       module, "vectorlite_test_decision_reads");
   api.expansions = (uint64_t (*)(void))require_symbol(
@@ -624,6 +641,9 @@ typedef struct QueryCounters {
   uint64_t retired_admissions;
   uint64_t retired_fallbacks;
   uint64_t retired_size;
+  uint64_t retired_cache_hits;
+  uint64_t rowid_map_hits;
+  uint64_t rowid_map_loads;
   uint64_t decision;
   uint64_t expansions;
   uint64_t scored;
@@ -672,6 +692,9 @@ static QueryCounters read_query_counters(void) {
   counters.retired_admissions = test_api.retired_admissions();
   counters.retired_fallbacks = test_api.retired_fallbacks();
   counters.retired_size = test_api.retired_size();
+  counters.retired_cache_hits = test_api.retired_cache_hits();
+  counters.rowid_map_hits = test_api.rowid_map_hits();
+  counters.rowid_map_loads = test_api.rowid_map_loads();
   counters.decision = test_api.decision_reads();
   counters.expansions = test_api.expansions();
   counters.scored = test_api.scored_candidates();
@@ -717,6 +740,9 @@ static QueryCounters counter_delta(QueryCounters before, QueryCounters after) {
   delta.retired_admissions = after.retired_admissions - before.retired_admissions;
   delta.retired_fallbacks = after.retired_fallbacks - before.retired_fallbacks;
   delta.retired_size = after.retired_size;
+  delta.retired_cache_hits = after.retired_cache_hits - before.retired_cache_hits;
+  delta.rowid_map_hits = after.rowid_map_hits - before.rowid_map_hits;
+  delta.rowid_map_loads = after.rowid_map_loads - before.rowid_map_loads;
   delta.decision = after.decision - before.decision;
   delta.expansions = after.expansions - before.expansions;
   delta.scored = after.scored - before.scored;
@@ -1291,7 +1317,7 @@ typedef struct KnnMeasurement {
   uint64_t reader_executions_delta;
   QueryCounters query;
   KnnList list;
-  char sql[512];
+  char sql[4096];
 } KnnMeasurement;
 
 typedef struct MeasureSpec {
@@ -1301,6 +1327,7 @@ typedef struct MeasureSpec {
   int dimension;
   int reset;
   int projected;
+  const char *sql_override;
   const QueryCounters *before;
   int retained_known;
   uint64_t retained_before;
@@ -1344,8 +1371,14 @@ static KnnMeasurement measure_knn_window(sqlite3 *db, const char *table,
   measurement.k = spec.k;
   measurement.l = spec.l;
   measurement.projected = spec.projected;
-  knn_columns_sql(measurement.sql, sizeof(measurement.sql), table, spec.k,
-                  spec.l, spec.projected);
+  if (spec.sql_override != NULL) {
+    int written = snprintf(measurement.sql, sizeof(measurement.sql), "%s",
+                           spec.sql_override);
+    REQUIRE(written > 0 && (size_t)written < sizeof(measurement.sql));
+  } else {
+    knn_columns_sql(measurement.sql, sizeof(measurement.sql), table, spec.k,
+                    spec.l, spec.projected);
+  }
   if (spec.reset) test_api.reset_counters();
   measurement.statements_before =
       spec.statements_known ? spec.statements_before : read_counters();
@@ -1403,6 +1436,39 @@ static KnnMeasurement measure_knn_window(sqlite3 *db, const char *table,
   measurement.query = counter_delta(before, read_query_counters());
   measurement.query.executions = trace_statements;
   return measurement;
+}
+
+/* One filtered IN window: ids first..first+count-1, above the 512-id exact
+ * cutoff on the 10,000-row fixture so the quantized graph route runs. */
+static KnnMeasurement measure_filtered_rows(sqlite3 *db, const char *table,
+                                            int k, int l, const float *vector,
+                                            int dimension, int64_t first,
+                                            int count) {
+  static char sql[4096];
+  int written = snprintf(
+      sql, sizeof(sql),
+      "SELECT rowid, distance FROM %s WHERE rowid IN (", table);
+  REQUIRE(written > 0 && (size_t)written < sizeof(sql));
+  for (int index = 0; index < count; ++index) {
+    int appended = snprintf(sql + written, sizeof(sql) - (size_t)written,
+                            "%s%" PRId64, index == 0 ? "" : ",", first + index);
+    REQUIRE(appended > 0 && (size_t)appended < sizeof(sql) - (size_t)written);
+    written += appended;
+  }
+  int appended = snprintf(sql + written, sizeof(sql) - (size_t)written,
+                          ") AND knn_search(embedding, "
+                          "knn_param(?1,%d,'{\"search_list_size\":%d}'))",
+                          k, l);
+  REQUIRE(appended > 0 && (size_t)appended < sizeof(sql) - (size_t)written);
+  MeasureSpec spec;
+  memset(&spec, 0, sizeof(spec));
+  spec.k = k;
+  spec.l = l;
+  spec.vector = vector;
+  spec.dimension = dimension;
+  spec.reset = 1;
+  spec.sql_override = sql;
+  return measure_knn_window(db, table, spec);
 }
 
 /* Every ordinary window resets the Debug counters first. */
@@ -2446,6 +2512,8 @@ int main(int argc, char **argv) {
   KnnMeasurement ok_cold_l10;
   KnnMeasurement ok_warm_l10;
   KnnMeasurement ok_uncached_l10;
+  KnnMeasurement filtered_cold;
+  KnnMeasurement filtered_warm;
   KnnMeasurement ok_cold_l100;
   KnnMeasurement ok_warm_l100;
   KnnMeasurement none_cold_l10;
@@ -2477,6 +2545,10 @@ int main(int argc, char **argv) {
   KnnMeasurement partial;
   KnnMeasurement fallback;
   KnnMeasurement reference;
+  KnnMeasurement reference_warm;
+  KnnMeasurement high_churn_cold;
+  KnnMeasurement high_churn_warm;
+  uint64_t high_churn_population;
   Candidate success_candidate;
   Candidate none_candidate;
   Candidate sq4_candidate;
@@ -2583,6 +2655,17 @@ int main(int argc, char **argv) {
   REQUIRE(status_u64(db, FALLBACK_REFERENCE_TABLE, "\"eligible_count\":") ==
           (uint64_t)(FALLBACK_ROWS - 10));
   REQUIRE(sqlite3_get_autocommit(db) != 0);
+  /* H3: a 25,000-row generation with 22,000 retired rows keeps the fast graph
+   * route and caches the dense bitmap across the warm query. */
+  high_churn_population =
+      create_and_publish(db, HIGH_CHURN_TABLE, HIGH_CHURN_OPTIONS,
+                         HIGH_CHURN_ROWS, DIMENSION, NULL);
+  REQUIRE(high_churn_population == HIGH_CHURN_ROWS);
+  churn_rows(db, HIGH_CHURN_TABLE, HIGH_CHURN_ROWS - HIGH_CHURN_RETIRED + 1,
+             HIGH_CHURN_ROWS);
+  REQUIRE(status_u64(db, HIGH_CHURN_TABLE, "\"eligible_count\":") ==
+          (uint64_t)(HIGH_CHURN_ROWS - HIGH_CHURN_RETIRED));
+  REQUIRE(sqlite3_get_autocommit(db) != 0);
 
   /* --- Phase-4 C3, counts_ok (SQ8): cold query #1 on the freshly published
    * table, warm query #2 repeating the exact same (k, L) on the same connection,
@@ -2662,6 +2745,131 @@ int main(int argc, char **argv) {
   CHECK(knn_lists_identical(&ok_cold_l10.list, &ok_warm_l10.list));
   CHECK(knn_lists_identical(&ok_cold_l10.list, &ok_uncached_l10.list));
   CHECK(knn_lists_identical(&ok_cold_l100.list, &ok_warm_l100.list));
+
+  /* --- H2 lazy RowidMap: a 1,000-id rowid IN filter on the 10,000-row SQ8
+   * fixture is above the 512-id exact cutoff, so the quantized graph route runs.
+   * The cold window loads the dense map once; the warm repeat answers every
+   * per-candidate filter check in RAM, leaving only the two frozen-root
+   * NodeIdentity reads. --- */
+  filtered_cold = measure_filtered_rows(db, SUCCESS_TABLE, SUCCESS_K,
+                                        SUCCESS_LOW_L, query_vector, DIMENSION,
+                                        1, 1000);
+  filtered_warm = measure_filtered_rows(db, SUCCESS_TABLE, SUCCESS_K,
+                                        SUCCESS_LOW_L, query_vector, DIMENSION,
+                                        1, 1000);
+  printf("MEASURED_FILTERED cold_rows=%zu cold_map_loads=%" PRIu64
+         " cold_map_hits=%" PRIu64 " cold_node_identity=%" PRIu64
+         " warm_rows=%zu warm_map_loads=%" PRIu64 " warm_map_hits=%" PRIu64
+         " warm_node_identity=%" PRIu64 " warm_prepares=%" PRIu64
+         " warm_finalizes=%" PRIu64 " rows_equal=%d\n",
+         filtered_cold.rows, filtered_cold.query.rowid_map_loads,
+         filtered_cold.query.rowid_map_hits,
+         filtered_cold.query.node_identity, filtered_warm.rows,
+         filtered_warm.query.rowid_map_loads, filtered_warm.query.rowid_map_hits,
+         filtered_warm.query.node_identity,
+         filtered_warm.after_finalize.prepares,
+         filtered_warm.after_finalize.finalizes,
+         knn_lists_identical(&filtered_cold.list, &filtered_warm.list));
+  CHECK(filtered_cold.step_code == SQLITE_DONE);
+  CHECK(filtered_warm.step_code == SQLITE_DONE);
+  CHECK(filtered_cold.rows == (size_t)SUCCESS_K);
+  CHECK(filtered_warm.rows == (size_t)SUCCESS_K);
+  CHECK(knn_lists_identical(&filtered_cold.list, &filtered_warm.list));
+  check_statement_balance("filtered-cold", ROUTE_COLD, &filtered_cold);
+  check_statement_balance("filtered-warm", ROUTE_WARM, &filtered_warm);
+  CHECK(filtered_cold.query.rowid_map_loads == 1);
+  CHECK(filtered_cold.query.rowid_map_hits == 1);
+  CHECK(filtered_warm.query.rowid_map_loads == 0);
+  CHECK(filtered_warm.query.rowid_map_hits == 1);
+  CHECK(filtered_warm.query.node_identity == 2);
+  CHECK(filtered_warm.after_finalize.prepares == 0);
+  CHECK(filtered_warm.after_finalize.finalizes == 0);
+
+  /* --- T4(c) mixed exact_route + graph workload: an exact `rowid = ?` query
+   * leases the resident entry, keeps it when the key matches and it fits the
+   * exact envelope, and therefore commits it back. The entry is never evicted
+   * (nav_evictions == 0, nav_bytes > 0) and the next graph query is still a warm
+   * hit with bit-identical rows and a conserved statement window. The uncached
+   * exact window that precedes the warm graph window is the 0-ULP reference, and
+   * its forced hooks also drop the entry the previous filtered window left, so
+   * this block starts from a known-cold table. --- */
+  {
+    KnnMeasurement exact_reference;
+    KnnMeasurement mixed_graph_cold;
+    KnnMeasurement mixed_exact;
+    KnnMeasurement mixed_graph_warm;
+    static char mixed_exact_sql[512];
+    MeasureSpec spec;
+    int written;
+
+    test_api.force_query_readers_off();
+    test_api.force_nav_cache_off();
+    written = snprintf(mixed_exact_sql, sizeof(mixed_exact_sql),
+                       "SELECT rowid, embedding, distance FROM %s WHERE "
+                       "rowid=7 AND knn_search(embedding, "
+                       "knn_param(?1,%d,'{\"search_list_size\":%d}'))",
+                       SUCCESS_TABLE, SUCCESS_K, SUCCESS_LOW_L);
+    REQUIRE(written > 0 && (size_t)written < sizeof(mixed_exact_sql));
+    memset(&spec, 0, sizeof(spec));
+    spec.k = SUCCESS_K;
+    spec.l = SUCCESS_LOW_L;
+    spec.vector = query_vector;
+    spec.dimension = DIMENSION;
+    spec.reset = 1;
+    spec.projected = 1;
+    spec.sql_override = mixed_exact_sql;
+    exact_reference = measure_knn_window(db, SUCCESS_TABLE, spec);
+    mixed_graph_cold = measure_knn_rows(db, SUCCESS_TABLE, SUCCESS_K,
+                                        SUCCESS_LOW_L, query_vector, DIMENSION);
+    mixed_exact = measure_knn_window(db, SUCCESS_TABLE, spec);
+    mixed_graph_warm = measure_knn_rows(db, SUCCESS_TABLE, SUCCESS_K,
+                                        SUCCESS_LOW_L, query_vector, DIMENSION);
+    printf("MEASURED_MIXED_EXACT cold_nav_misses=%" PRIu64
+           " cold_nav_bytes=%" PRIu64 " exact_rows=%zu"
+           " exact_projection=%" PRIu64 " exact_nav_hits=%" PRIu64
+           " exact_nav_misses=%" PRIu64 " exact_nav_evictions=%" PRIu64
+           " exact_nav_bytes=%" PRIu64 " warm_nav_hits=%" PRIu64
+           " warm_nav_misses=%" PRIu64 " warm_nav_bytes=%" PRIu64
+           " rows_equal=%d exact_equal_ref=%d\n",
+           mixed_graph_cold.query.nav_misses,
+           mixed_graph_cold.query.nav_bytes, mixed_exact.rows,
+           mixed_exact.query.projection, mixed_exact.query.nav_hits,
+           mixed_exact.query.nav_misses, mixed_exact.query.nav_evictions,
+           mixed_exact.query.nav_bytes, mixed_graph_warm.query.nav_hits,
+           mixed_graph_warm.query.nav_misses, mixed_graph_warm.query.nav_bytes,
+           knn_lists_identical(&mixed_graph_cold.list, &mixed_graph_warm.list),
+           knn_lists_identical(&exact_reference.list, &mixed_exact.list));
+    CHECK(exact_reference.step_code == SQLITE_DONE);
+    CHECK(exact_reference.rows == 1);
+    CHECK(mixed_graph_cold.step_code == SQLITE_DONE);
+    CHECK(mixed_graph_cold.query.nav_misses == 1);
+    CHECK(mixed_graph_cold.query.nav_bytes > 0);
+    /* The exact route preserved the resident entry: no eviction at all. */
+    CHECK(mixed_exact.step_code == SQLITE_DONE);
+    CHECK(mixed_exact.rows == 1);
+    CHECK(mixed_exact.list.count == 1);
+    CHECK(mixed_exact.list.rows[0].rowid == 7);
+    CHECK(mixed_exact.list.rows[0].vector_bytes ==
+          (size_t)DIMENSION * sizeof(float));
+    CHECK(mixed_exact.query.projection == 1);
+    CHECK(mixed_exact.query.nav_hits == 0);
+    CHECK(mixed_exact.query.nav_misses == 0);
+    CHECK(mixed_exact.query.nav_evictions == 0);
+    CHECK(mixed_exact.query.nav_bytes > 0);
+    check_statement_balance("mixed-exact-route", ROUTE_COLD, &mixed_exact);
+    CHECK(knn_lists_identical(&exact_reference.list, &mixed_exact.list));
+    CHECK(projected_vectors_identical(&exact_reference.list,
+                                      &mixed_exact.list));
+    /* The next graph query is still a warm hit on the preserved entry. */
+    CHECK(mixed_graph_warm.step_code == SQLITE_DONE);
+    CHECK(mixed_graph_warm.rows == (size_t)SUCCESS_K);
+    CHECK(mixed_graph_warm.query.nav_hits == 1);
+    CHECK(mixed_graph_warm.query.nav_misses == 0);
+    CHECK(mixed_graph_warm.query.nav_bytes > 0);
+    check_statement_balance("mixed-graph-warm", ROUTE_WARM, &mixed_graph_warm);
+    CHECK(knn_lists_identical(&mixed_graph_cold.list,
+                              &mixed_graph_warm.list));
+  }
 
   /* --- Phase-4 C3.3, counts_ok projected query: SELECT rowid, embedding,
    * distance forces the lazy x_column(COL_VECTOR) ExactPoint path. The uncached
@@ -2858,6 +3066,49 @@ int main(int argc, char **argv) {
   CHECK(knn_lists_identical(&sq4_cold_l10.list, &sq4_uncached_l10.list));
   CHECK(knn_lists_identical(&sq4_cold_l100.list, &sq4_warm_l100.list));
 
+  /* --- H3 decoupled cached RetiredBitmap: 22,000 retired rows (past the old
+   * ~20.5k cliff) must still admit the graph route and cache the bitmap. The
+   * warm query runs only the bounded 1-row authentication probe. --- */
+  high_churn_cold =
+      measure_knn_rows(db, HIGH_CHURN_TABLE, SUCCESS_K, SUCCESS_LOW_L,
+                       query_vector, DIMENSION);
+  high_churn_warm =
+      measure_knn_rows(db, HIGH_CHURN_TABLE, SUCCESS_K, SUCCESS_LOW_L,
+                       query_vector, DIMENSION);
+  printf("MEASURED_HIGH_CHURN cold_rows=%zu cold_admissions=%" PRIu64
+         " cold_fallbacks=%" PRIu64 " cold_size=%" PRIu64
+         " warm_rows=%zu warm_cache_hits=%" PRIu64 " warm_admissions=%" PRIu64
+         " warm_fallbacks=%" PRIu64 " warm_size=%" PRIu64
+         " warm_prepares=%" PRIu64 " warm_finalizes=%" PRIu64
+         " rows_equal=%d\n",
+         high_churn_cold.rows, high_churn_cold.query.retired_admissions,
+         high_churn_cold.query.retired_fallbacks,
+         high_churn_cold.query.retired_size, high_churn_warm.rows,
+         high_churn_warm.query.retired_cache_hits,
+         high_churn_warm.query.retired_admissions,
+         high_churn_warm.query.retired_fallbacks,
+         high_churn_warm.query.retired_size,
+         high_churn_warm.after_finalize.prepares,
+         high_churn_warm.after_finalize.finalizes,
+         knn_lists_identical(&high_churn_cold.list, &high_churn_warm.list));
+  CHECK(high_churn_cold.step_code == SQLITE_DONE);
+  CHECK(high_churn_warm.step_code == SQLITE_DONE);
+  CHECK(high_churn_cold.rows == (size_t)SUCCESS_K);
+  CHECK(high_churn_warm.rows == (size_t)SUCCESS_K);
+  CHECK(knn_lists_identical(&high_churn_cold.list, &high_churn_warm.list));
+  check_statement_balance("high-churn-cold", ROUTE_COLD, &high_churn_cold);
+  check_statement_balance("high-churn-warm", ROUTE_WARM, &high_churn_warm);
+  CHECK(high_churn_cold.query.retired_admissions == 1);
+  CHECK(high_churn_cold.query.retired_fallbacks == 0);
+  CHECK(high_churn_cold.query.retired_size == (uint64_t)HIGH_CHURN_RETIRED);
+  CHECK(high_churn_warm.query.retired_cache_hits == 1);
+  CHECK(high_churn_warm.query.retired_admissions == 0);
+  CHECK(high_churn_warm.query.retired_fallbacks == 0);
+  CHECK(high_churn_warm.query.retired_size == (uint64_t)HIGH_CHURN_RETIRED);
+  CHECK(high_churn_warm.query.nav_hits == 1);
+  CHECK(high_churn_warm.after_finalize.prepares == 1);
+  CHECK(high_churn_warm.after_finalize.finalizes == 1);
+
   /* --- D3 three-table fallback route: the churned generation at the pinned
    * minimum budget cannot admit its retired set, so the whole query keeps the
    * three-table fallback reader. The twin table at the default budget is the
@@ -2866,6 +3117,8 @@ int main(int argc, char **argv) {
                               query_vector, DIMENSION);
   reference = measure_knn_rows(db, FALLBACK_REFERENCE_TABLE, FALLBACK_K,
                                FALLBACK_L, query_vector, DIMENSION);
+  reference_warm = measure_knn_rows(db, FALLBACK_REFERENCE_TABLE, FALLBACK_K,
+                                    FALLBACK_L, query_vector, DIMENSION);
   printf("MEASURED_FALLBACK step_code=%d rows=%zu prepares=%" PRIu64
          " finalizes=%" PRIu64 " identity_3table=%" PRIu64
          " fallback_3table=%" PRIu64 " retired_admissions=%" PRIu64
@@ -2881,10 +3134,25 @@ int main(int argc, char **argv) {
          knn_lists_identical(&reference.list, &fallback.list));
   printf("MEASURED_FALLBACK_REFERENCE step_code=%d rows=%zu identity_3table=%"
          PRIu64 " fallback_3table=%" PRIu64 " retired_admissions=%" PRIu64
-         " retired_fallbacks=%" PRIu64 " last_query_visits=%" PRIu64 "\n",
+         " retired_fallbacks=%" PRIu64 " retired_cache_hits=%" PRIu64
+         " last_query_visits=%" PRIu64 "\n",
          reference.step_code, reference.rows, reference.query.identity_3table,
          reference.query.fallback_3table, reference.query.retired_admissions,
-         reference.query.retired_fallbacks, reference.query.last_query_visits);
+         reference.query.retired_fallbacks, reference.query.retired_cache_hits,
+         reference.query.last_query_visits);
+  printf("MEASURED_FALLBACK_REFERENCE_WARM rows=%zu prepares=%" PRIu64
+         " finalizes=%" PRIu64 " retired_admissions=%" PRIu64
+         " retired_fallbacks=%" PRIu64 " retired_cache_hits=%" PRIu64
+         " retired_size=%" PRIu64 " nav_hits=%" PRIu64 " nav_misses=%" PRIu64
+         " rows_equal=%d\n",
+         reference_warm.rows, reference_warm.after_finalize.prepares,
+         reference_warm.after_finalize.finalizes,
+         reference_warm.query.retired_admissions,
+         reference_warm.query.retired_fallbacks,
+         reference_warm.query.retired_cache_hits,
+         reference_warm.query.retired_size, reference_warm.query.nav_hits,
+         reference_warm.query.nav_misses,
+         knn_lists_identical(&reference.list, &reference_warm.list));
   CHECK(fallback.step_code == SQLITE_DONE);
   CHECK(fallback.rows == (size_t)FALLBACK_K);
   CHECK(reference.step_code == SQLITE_DONE);
@@ -2910,6 +3178,22 @@ int main(int argc, char **argv) {
   CHECK(reference.query.fallback_3table == 0);
   CHECK(reference.query.retired_admissions == 1);
   CHECK(reference.query.retired_fallbacks == 0);
+  CHECK(reference.query.retired_cache_hits == 0);
+  /* Warm churned reference: the cached bitmap is authenticated by the bounded
+   * 1-row probe, so the load never runs (admissions == 0) and the probe's one
+   * prepare/finalize pair is the whole statement delta. */
+  CHECK(reference_warm.step_code == SQLITE_DONE);
+  CHECK(reference_warm.rows == (size_t)FALLBACK_K);
+  CHECK(knn_lists_identical(&reference.list, &reference_warm.list));
+  check_statement_balance("fallback-reference-warm", ROUTE_WARM,
+                          &reference_warm);
+  CHECK(reference_warm.query.retired_cache_hits == 1);
+  CHECK(reference_warm.query.retired_admissions == 0);
+  CHECK(reference_warm.query.retired_fallbacks == 0);
+  CHECK(reference_warm.query.retired_size == 10);
+  CHECK(reference_warm.query.nav_hits == 1);
+  CHECK(reference_warm.after_finalize.prepares == 1);
+  CHECK(reference_warm.after_finalize.finalizes == 1);
   /* The fallback route retains nothing; its own answer is identical and its
    * window balances exactly through the conservation law above. */
   CHECK(reference.query.projection == 0);
