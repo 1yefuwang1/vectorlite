@@ -385,6 +385,61 @@ impl OperationContext {
         state.visits += 1;
         Ok(())
     }
+    /// Charges a batch of visits under one lock, for the batch loop in
+    /// `expand_neighbors` only.
+    ///
+    /// That caller caps a batch at `remaining_visits() / 2` pairs, so
+    /// `candidates + misses <= remaining` and a production batch always fits.
+    /// The boundary behaviour exists for safety and is tested: it is exactly the
+    /// scalar `visit()` loop it replaces. Zero charges nothing (no body ever ran),
+    /// and an oversized batch charges the remaining headroom, then latches the
+    /// same `DiskANN visit limit exceeded` error, never charging past what the
+    /// scalar loop would have charged. Errors keep `check()`'s precedence:
+    /// latched fatal, incomplete insertion, expired token, then the limit.
+    fn visit_n(&self, count: usize) -> StoreResult<()> {
+        // A zero-width batch is the no-op the replaced loop is: it never ran a
+        // body, so it neither validated nor charged anything.
+        if count == 0 {
+            return Ok(());
+        }
+        if thread::current().id() != self.thread {
+            return Err(self.fail(IndexError::new(
+                "DiskANN operation used on the wrong thread",
+            )));
+        }
+        // One acquisition for the whole batch: `check()`'s fatal/incomplete/token
+        // validation and `visit()`'s capacity test happen under this guard. The
+        // `ACTIVE` probe only reads a thread-local, so it cannot deadlock here.
+        let mut state = self.lock();
+        if let Some(error) = state.fatal.clone() {
+            return Err(error);
+        }
+        if state.incomplete_insertion {
+            // Same ordering as `check()`: the generic fallback never latches
+            // ahead of the original algorithm/task failure.
+            return Err(IndexError::new(
+                "DiskANN insertion did not complete; rollback required",
+            ));
+        }
+        if !ACTIVE.with(|active| active.get().is_some_and(|frame| frame.token == self.token)) {
+            // `fatal` is known empty here, so latching under the held guard is
+            // exactly `fail()`'s latch without a second acquisition.
+            let error = IndexError::new("expired or mismatched DiskANN operation token");
+            state.fatal.get_or_insert_with(|| error.clone());
+            return Err(error);
+        }
+        let remaining = self.config.limits.max_visits.saturating_sub(state.visits);
+        if count > remaining {
+            // Charge the headroom the scalar loop charges before its first
+            // over-limit `visit()` fails, then latch that same error.
+            state.visits += remaining;
+            let error = limit("DiskANN visit limit exceeded");
+            state.fatal.get_or_insert_with(|| error.clone());
+            return Err(error);
+        }
+        state.visits += count;
+        Ok(())
+    }
     fn remaining_visits(&self) -> usize {
         self.config
             .limits
@@ -840,7 +895,10 @@ impl DistanceCache {
     }
 }
 
-const EXPAND_BATCH_MAX: usize = 32;
+/// Shared width of one expansion batch. The core's stack staging arrays and the
+/// published query adapter's stack `hints` must not disagree about the widest
+/// batch, so the bound is defined once and imported rather than repeated.
+pub(crate) const EXPAND_BATCH_MAX: usize = 32;
 struct Accessor<'a> {
     context: OperationContext,
     query: OwnedVector,
@@ -1059,26 +1117,47 @@ impl<'a> Accessor<'a> {
             // Simulate exact sequential DistanceCache state (including clear-on-full
             // boundaries) across this batch so cache hits, fetch visit charges, and
             // post-batch cache contents match sequential scalar evaluation 1-for-1.
-            let mut sim_cache = self.cache.clone();
+            //
+            // An inert cache needs no simulation: `synchronize(None)` has just
+            // cleared it and `insert` early-returns, so the clone could never
+            // report a hit — sequential evaluation would treat every candidate as a
+            // miss too. Skipping both the clone and the per-candidate scan is
+            // therefore exactly the all-miss batch below, and every concrete
+            // `self.cache.insert` after scoring is the same no-op it is today.
+            let mut sim_cache = if stamp.is_some() {
+                Some(self.cache.clone())
+            } else {
+                None
+            };
 
             while cursor < neighbors.len() && cand_count < max_width {
                 let neighbor = neighbors[cursor];
                 cursor += 1;
                 if predicate(neighbor) {
                     candidate_ids[cand_count] = neighbor;
-                    if let Some(dist) = sim_cache.get(neighbor) {
-                        // Negative NaN sentinel marks an intra-batch hit on an
-                        // earlier miss in this same batch (distance not yet computed,
-                        // but still a sequential cache hit charging 0 fetch visits).
-                        if dist.is_nan() {
-                            cached_hit[cand_count] = Some(f32::NAN);
-                        } else {
-                            cached_hit[cand_count] = Some(dist);
+                    let simulated = match sim_cache.as_mut() {
+                        Some(sim_cache) => {
+                            if let Some(dist) = sim_cache.get(neighbor) {
+                                // Negative NaN sentinel marks an intra-batch hit on an
+                                // earlier miss in this same batch (distance not yet
+                                // computed, but still a sequential cache hit charging
+                                // 0 fetch visits).
+                                if dist.is_nan() {
+                                    cached_hit[cand_count] = Some(f32::NAN);
+                                } else {
+                                    cached_hit[cand_count] = Some(dist);
+                                }
+                                true
+                            } else {
+                                sim_cache.insert(neighbor, f32::NAN, cap);
+                                false
+                            }
                         }
-                    } else {
+                        None => false,
+                    };
+                    if !simulated {
                         miss_ids[miss_count] = neighbor;
                         miss_count += 1;
-                        sim_cache.insert(neighbor, f32::NAN, cap);
                     }
                     cand_count += 1;
                 }
@@ -1088,11 +1167,11 @@ impl<'a> Accessor<'a> {
             }
 
             // Every candidate charges 1 expansion visit; each sequential cache
-            // miss additionally charges 1 fetch visit.
+            // miss additionally charges 1 fetch visit. Charged as one batch under
+            // a single lock: `max_width` bounds the batch at
+            // `remaining_visits() / 2` pairs, so it always fits.
             let total_visits = cand_count + miss_count;
-            for _ in 0..total_visits {
-                self.context.visit().map_err(ann)?;
-            }
+            self.context.visit_n(total_visits).map_err(ann)?;
 
             let mut staged: [Option<(Option<u64>, StoreResult<f32>)>; EXPAND_BATCH_MAX] =
                 std::array::from_fn(|_| None);
@@ -1904,6 +1983,184 @@ mod workspace_floor_tests {
                 config.workspace_floor(config.search_l).unwrap(),
                 ample.workspace_floor(ample.search_l).unwrap()
             );
+        }
+    }
+}
+
+/// Batched visit charging (`visit_n`) boundary behaviour.
+///
+/// The production caller caps a batch at `remaining_visits() / 2` pairs, so
+/// these cells are the safety net: `visit_n` must stay observationally
+/// identical to the scalar `visit()` loop it replaced, including at and past
+/// the limit.
+#[cfg(test)]
+mod batched_visit_tests {
+    use super::*;
+
+    /// A visit-only operation frame.
+    ///
+    /// `visit_n` never calls `with_store`, so the registered slot pointer is
+    /// only ever compared as a token; it is never dereferenced. The box keeps
+    /// that pointer's address stable for the frame's lifetime.
+    struct VisitScope {
+        context: OperationContext,
+        _pointer: Box<u8>,
+    }
+
+    impl VisitScope {
+        fn enter(visits: usize, max_visits: usize) -> Self {
+            let token = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
+            let mut pointer = Box::new(0u8);
+            ACTIVE.with(|active| {
+                assert!(active.get().is_none(), "a test frame leaked");
+                active.set(Some(ActiveStore {
+                    token,
+                    pointer: NonNull::from(&mut *pointer).cast(),
+                    busy: false,
+                }));
+            });
+            Self {
+                context: OperationContext {
+                    token,
+                    thread: thread::current().id(),
+                    config: GraphConfig {
+                        dimension: 2,
+                        distance: DistanceType::L2,
+                        max_degree: 8,
+                        construction_l: 8,
+                        search_l: 8,
+                        alpha: 1.2,
+                        limits: ResourceLimits {
+                            max_visits,
+                            ..ResourceLimits::default()
+                        },
+                    },
+                    physical_degree: 8,
+                    state: Arc::new(Mutex::new(OperationState {
+                        visits,
+                        ..OperationState::default()
+                    })),
+                },
+                _pointer: pointer,
+            }
+        }
+    }
+
+    impl Drop for VisitScope {
+        fn drop(&mut self) {
+            ACTIVE.with(|active| {
+                if active.get().is_some_and(|a| a.token == self.context.token) {
+                    active.set(None);
+                }
+            });
+        }
+    }
+
+    /// Runs `count` scalar `visit()` calls, stopping at the first error.
+    fn scalar(visits: usize, max_visits: usize, count: usize) -> (usize, Option<IndexError>) {
+        let scope = VisitScope::enter(visits, max_visits);
+        let mut error = None;
+        for _ in 0..count {
+            if let Err(failure) = scope.context.visit() {
+                error = Some(failure);
+                break;
+            }
+        }
+        let visits = scope.context.lock().visits;
+        (visits, error)
+    }
+
+    /// Runs one `visit_n` call.
+    fn batched(visits: usize, max_visits: usize, count: usize) -> (usize, Option<IndexError>) {
+        let scope = VisitScope::enter(visits, max_visits);
+        let error = scope.context.visit_n(count).err();
+        let visits = scope.context.lock().visits;
+        (visits, error)
+    }
+
+    #[test]
+    fn batched_charge_matches_the_scalar_loop_at_every_boundary() {
+        for max_visits in [1usize, 2, 5, 100] {
+            for visits in 0..=max_visits {
+                for count in 0..=max_visits + 3 {
+                    assert_eq!(
+                        batched(visits, max_visits, count),
+                        scalar(visits, max_visits, count),
+                        "visits={visits} max_visits={max_visits} count={count}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn oversized_batch_charges_the_headroom_and_latches_like_visit() {
+        let scope = VisitScope::enter(95, 100);
+        let error = scope.context.visit_n(6).unwrap_err();
+        assert_eq!(error.code, crate::ffi::SQLITE_TOOBIG as i32);
+        assert_eq!(error.message, "DiskANN visit limit exceeded");
+        // Exactly the headroom the scalar loop charges before its failing call.
+        assert_eq!(scope.context.lock().visits, 100);
+        // The limit failure is latched exactly as `visit()` latches it.
+        assert_eq!(scope.context.lock().fatal.as_ref(), Some(&error));
+        assert_eq!(scope.context.visit_n(1).unwrap_err(), error);
+        assert_eq!(scope.context.visit().unwrap_err(), error);
+        assert_eq!(scope.context.lock().visits, 100);
+    }
+
+    #[test]
+    fn batched_charge_keeps_check_error_precedence() {
+        {
+            // A latched fatal wins over the limit, exactly as `check()` returns it.
+            let scope = VisitScope::enter(100, 100);
+            let latched = scope
+                .context
+                .fail(IndexError::new("DiskANN latched failure"));
+            assert_eq!(scope.context.visit_n(1).unwrap_err(), latched);
+            assert_eq!(scope.context.lock().visits, 100);
+        }
+        {
+            // Incomplete insertion beats the token check and is never latched.
+            let scope = VisitScope::enter(100, 100);
+            scope.context.lock().incomplete_insertion = true;
+            assert_eq!(
+                scope.context.visit_n(1).unwrap_err().message,
+                "DiskANN insertion did not complete; rollback required"
+            );
+            assert!(scope.context.lock().fatal.is_none());
+            assert_eq!(scope.context.lock().visits, 100);
+        }
+        {
+            // A retired frame reports `check()`'s token error and latches it.
+            let scope = VisitScope::enter(100, 100);
+            ACTIVE.with(|active| active.set(None));
+            let error = scope.context.visit_n(1).unwrap_err();
+            assert_eq!(
+                error.message,
+                "expired or mismatched DiskANN operation token"
+            );
+            assert_eq!(scope.context.lock().fatal.as_ref(), Some(&error));
+            assert_eq!(scope.context.lock().visits, 100);
+        }
+        {
+            // The thread check precedes every other validation.
+            let scope = VisitScope::enter(0, 100);
+            let moved = scope.context.clone();
+            let error = thread::spawn(move || moved.visit_n(1).unwrap_err())
+                .join()
+                .unwrap();
+            assert_eq!(error.message, "DiskANN operation used on the wrong thread");
+            assert_eq!(scope.context.visit_n(1).unwrap_err(), error);
+            assert_eq!(scope.context.lock().visits, 0);
+        }
+        {
+            // A zero-width batch stays the scalar loop's no-op, so not even the
+            // token is validated.
+            let scope = VisitScope::enter(0, 1);
+            ACTIVE.with(|active| active.set(None));
+            assert!(scope.context.visit_n(0).is_ok());
+            assert_eq!(scope.context.lock().visits, 0);
+            assert!(scope.context.lock().fatal.is_none());
         }
     }
 }

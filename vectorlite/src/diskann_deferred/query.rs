@@ -16,6 +16,7 @@ use crate::core::{RowidSet, SearchFilter, SearchResult};
 use crate::diskann_build::BuildMetric;
 use crate::diskann_core::{
     self, GraphConfig, GraphStore, NodeState, ResourceLimits, StoredVector, VectorBatchAction,
+    EXPAND_BATCH_MAX,
 };
 use crate::diskann_quant::{
     param_hash64, setup_peak_bytes, CachedQuantParams, CodeHeader, EffectiveQuantizer,
@@ -34,12 +35,12 @@ use crate::diskann_store::nav_cache::{
     SLAB_ENTRY_OVERHEAD,
 };
 use crate::diskann_store::{
-    generation_sql, metadata_sql, AnchorLease, DiskAnnTable, Generation, LazyProjection, Metadata,
-    NavCacheLease, QueryProjection, QueryRows, QueryStatements, RetainedQueryStmt, StorageNames,
-    QSLOT_CURRENT_VERIFY, QSLOT_EXACT_POINT, QSLOT_EXACT_UNFILTERED, QSLOT_GENERATION,
-    QSLOT_NODE_EXPAND, QSLOT_NODE_IDENTITY, QSLOT_PRAGMA_DATA_VERSION, QSLOT_PRAGMA_SCHEMA_VERSION,
-    QSLOT_RERANK_POINT, QSLOT_RETIRED_COUNT, QSLOT_ROOT_SCORE, QSLOT_SHADOW_STAMP,
-    QUERY_TIER_A_SLOTS,
+    generation_sql, graph_node_sql, metadata_sql, AnchorLease, DiskAnnTable, Generation,
+    LazyProjection, Metadata, NavCacheLease, QueryProjection, QueryRows, QueryStatements,
+    RetainedQueryStmt, StorageNames, QSLOT_CURRENT_VERIFY, QSLOT_EXACT_POINT,
+    QSLOT_EXACT_UNFILTERED, QSLOT_GENERATION, QSLOT_NODE_EXPAND, QSLOT_NODE_IDENTITY,
+    QSLOT_PRAGMA_DATA_VERSION, QSLOT_PRAGMA_SCHEMA_VERSION, QSLOT_RERANK_POINT,
+    QSLOT_RETIRED_COUNT, QSLOT_ROOT_NODE, QSLOT_ROOT_SCORE, QSLOT_SHADOW_STAMP, QUERY_TIER_A_SLOTS,
 };
 use crate::ffi;
 use crate::index_error::IndexError;
@@ -1241,6 +1242,11 @@ impl PendingSetupStmts {
         Self { items: Vec::new() }
     }
     /// Stages one freshly prepared statement and its MEMUSED measurement.
+    ///
+    /// Staging reserves nothing: `commit` is the only place a staged statement is
+    /// charged, so the Tier-B budget keeps its strict priority order (metadata
+    /// anchor, mutation stamp, then these setup/pragma/root statements) and a
+    /// lower-priority reader can never displace a higher-priority one.
     fn stage(&mut self, slot: usize, statement: Statement<'static>, bytes: usize) {
         self.items.push(PendingSetup {
             slot,
@@ -1448,9 +1454,11 @@ enum ReprepareSample {
     /// The program was rebuilt and is still measurable at `bytes`.
     Measured(usize),
     /// The program was rebuilt and SQLite no longer measures it. The slot leaves
-    /// the gauge and the read continues on the operation-local scalar prepare:
-    /// an unmeasurable reader is an accounting event, never a query error
-    /// (matching `take_pooled` and `doc/diskann.md`).
+    /// the gauge and the read continues - on the operation-local scalar prepare
+    /// for a `RefusedReuse::ReturnSlot` caller, or on the taken statement itself
+    /// for `RefusedReuse::ServeThenDiscard`: an unmeasurable reader is an
+    /// accounting event, never a query error (matching `take_pooled` and
+    /// `doc/diskann.md`).
     Unmeasurable,
 }
 
@@ -1577,7 +1585,8 @@ fn commit_stage(slot: usize) -> CommitStage {
 /// Whether `tier_b_budget` can admit anything at all in that stage.
 ///
 /// A zero Tier-B budget (the tight branch) declines every Tier-B slot, including
-/// `QSLOT_ROOT_SCORE`; a Tier-A commitment is never gated on it.
+/// `QSLOT_ROOT_SCORE` and the exact route's `QSLOT_ROOT_NODE`; a Tier-A
+/// commitment is never gated on it.
 fn commit_admits(stage: CommitStage, tier_b_budget: usize) -> bool {
     match stage {
         CommitStage::TierA => true,
@@ -1692,7 +1701,8 @@ enum ReaderShape {
     /// serves: the published identity, the entries interval columns, the current
     /// entry id and the canonical vector. It serves both the quantized top-R exact
     /// rerank and `quantization=none` exact FP32 scoring. The frozen root's
-    /// node-row payload has no retained shape of its own.
+    /// node-row payload is not one of these shapes: the exact route keeps it in
+    /// its own Tier-B `QSLOT_ROOT_NODE` slot, which validates adjacency.
     RerankPoint,
     /// Single-table published node: identity columns only.
     NodeIdentity,
@@ -3391,7 +3401,10 @@ struct PublishedGraph<'a, 'f> {
     /// Cold lazy route readers this operation prepared but may not admit until
     /// `commit_query_statements` runs (D3.3 Priority 5): `QSLOT_NODE_EXPAND`,
     /// `QSLOT_EXACT_UNFILTERED`, `QSLOT_EXACT_POINT` and
-    /// `QSLOT_CURRENT_VERIFY` as Tier-A, and `QSLOT_ROOT_SCORE` as Tier-B.
+    /// `QSLOT_CURRENT_VERIFY` as Tier-A, and `QSLOT_ROOT_SCORE` as Tier-B. The
+    /// exact route's `QSLOT_ROOT_NODE` is the one Tier-B reader staged through
+    /// `PendingSetupStmts` instead, because it is bounded by the exact envelope
+    /// before it steps and charged at commit after the anchor and the stamp.
     /// Staging keeps `admitted_cap` closed for the whole traversal, so a
     /// mid-traversal lazy reader can never displace a retained route reader.
     staged: Vec<StagedReader>,
@@ -6165,15 +6178,181 @@ fn sql_slab_read(
 
 /// Reads the frozen root's inline payload exactly as Format 6 does.
 ///
-/// Exactly one setup read, issued only on the routes that need it: the empty and
-/// exact routes (root validation) and every cold or degraded graph route
-/// (quantizer setup). A warm navigation-cache hit never reads the root at all,
-/// which is what removes one point seek from every warm query (D6.1).
+/// Exactly one setup read, issued only on the routes that need it: the empty
+/// route (root validation), the exact route through `read_root_node` and every
+/// cold or degraded graph route (quantizer setup). A warm navigation-cache hit
+/// never reads the root at all, which is what removes one point seek from every
+/// warm query (D6.1).
 fn read_root(table: &DiskAnnTable, generation: &Generation) -> Result<Option<Vec<u8>>> {
     let Some(root) = generation.root_local_id else {
         return Ok(None);
     };
     let record = table.read_graph_node(generation, root)?;
+    note(Verb::Setup);
+    Ok(record.frozen_vector)
+}
+
+/// The exact route's frozen-root read through the retained `QSLOT_ROOT_NODE`
+/// Tier-B slot (P3c).
+///
+/// The slot runs the same `graph_node_sql` projection as `read_graph_node`, so
+/// the frozen-root role/vector checks and `decode_u32_ids` adjacency validation
+/// still run on every exact-route query.
+///
+/// Reuse is admitted by `ExactEnvelope::reuse_room`, which credits the resident
+/// slot's own bytes because `live_stmt_bytes` already counts them once. That is
+/// what admits a second ordinary warm query - every warm query holds its own
+/// leased anchor, so refusing reuse while an anchor is leased would make the slot
+/// dead code - and a leaf that a transparent reprepare grew past the current
+/// envelope is served by the taken statement and finalized exactly once instead
+/// of being returned to its slot beside a second prepare of the same size.
+///
+/// A cold prepare is admitted only inside `ExactEnvelope::cold_room` (the unspent
+/// exact reader allowance, with `REPREPARE_HEADROOM` left free) BEFORE it steps,
+/// so the root statement can never raise the peak past the cap the navigation
+/// entry was shrunk to. It is staged through `PendingSetupStmts::stage`, so the
+/// commit charges it to the Tier-B budget strictly after the metadata anchor and
+/// the mutation stamp; the pre-step test is a peak-byte bound, not a budget
+/// reservation, and never pre-deducts from `tier_b_budget`. Retention off, an
+/// unmeasurable statement or a tight envelope reads and finalizes in place
+/// exactly like HEAD.
+fn read_root_node(
+    table: &DiskAnnTable,
+    generation: &Generation,
+    retain: bool,
+    pending: &mut PendingSetupStmts,
+    envelope: ExactEnvelope,
+) -> Result<Option<Vec<u8>>> {
+    let Some(root) = generation.root_local_id else {
+        return Ok(None);
+    };
+    let pooled = with_pooled_reader(
+        table,
+        QSLOT_ROOT_NODE,
+        retain,
+        RefusedReuse::ServeThenDiscard,
+        |bytes| bytes <= envelope.reuse_room(),
+        |statement| {
+            reset_reader(statement)?;
+            root_node_payload(table, generation, root, statement)
+        },
+    );
+    if let Some(outcome) = pooled {
+        return outcome;
+    }
+    let mut statement = table.connection().prepare(&graph_node_sql(table))?;
+    if !retain {
+        // Retention off: HEAD's prepare/read/finalize path, with no sample and
+        // no staging so the forced-hook windows stay byte-for-byte identical.
+        let outcome = root_node_payload(table, generation, root, &mut statement);
+        return finish(statement, outcome);
+    }
+    let Some(bytes) = measure_statement(&statement) else {
+        // An unmeasurable reader is an accounting event, never a query error:
+        // HEAD's transient prepare/finalize path still validates the root.
+        let outcome = root_node_payload(table, generation, root, &mut statement);
+        return finish(statement, outcome);
+    };
+    if bytes > envelope.cold_room() {
+        // The unspent exact allowance cannot hold this statement without
+        // spending the reprepare reserve, so HEAD's prepare/read/finalize path
+        // serves the read; the resident slot (if any) is untouched.
+        let outcome = root_node_payload(table, generation, root, &mut statement);
+        return finish(statement, outcome);
+    }
+    // The counter sampled with the admission measurement. A transparent rebuild
+    // while the statement stepped would make `bytes` describe the old program,
+    // so such a reader is served unpooled rather than retained under a stale
+    // measurement.
+    let reprepares = statement.reprepares();
+    let outcome = root_node_payload(table, generation, root, &mut statement);
+    match outcome {
+        Ok(payload) => {
+            if statement.reprepares() != reprepares {
+                let _ = statement.finish();
+                return Ok(payload);
+            }
+            // Post-verify admission charges this statement to the Tier-B budget
+            // strictly after the metadata anchor and the mutation stamp, so the
+            // cold root can never displace them, and re-measures it if the
+            // counter moved during the commit.
+            pending.stage(QSLOT_ROOT_NODE, statement, bytes);
+            Ok(payload)
+        }
+        Err(error) => finish(statement, Err(error)),
+    }
+}
+
+/// The exact route's statement envelope, captured once its byte accounting ran.
+///
+/// The route split its head into disjoint slices before reading the root, and
+/// the sum is the whole budget:
+///
+/// `owner + nav_cap + allowance + REPREPARE_HEADROOM <= cache_bytes`
+///
+/// where `nav_cap = exact_nav_cache_cap(head, allowance, live)`, `head` is
+/// `cache_bytes - owner`, and the stale-slot trim just ran the pool down to
+/// `allowance - readers.retained_total - guard.held_bytes()` so `live <=
+/// allowance`. Because `nav_cap` already subtracted the reserve, the reserve is
+/// never handed back out as statement room here - neither to a cold prepare nor
+/// to a re-prepared resident:
+///
+/// * a **new** statement may only use the unspent exact reader allowance,
+///   `allowance - live_stmt_bytes`;
+/// * the resident `QSLOT_ROOT_NODE` statement is **already counted once** inside
+///   `live_stmt_bytes` (it is in `pool.aggregate()`), so its own bytes are
+///   credited before the comparison and a transparently re-prepared footprint
+///   must still fit `allowance - (live_stmt_bytes - resident_bytes)`.
+///
+/// The second form is what admits an ordinary warm query: it tests
+/// `live + resident <= allowance` instead of `live + 2 * resident <= allowance`,
+/// while never refusing reuse merely because the operation holds its own leased
+/// anchor (that anchor is inside `live_stmt_bytes` and simply shrinks the
+/// unspent allowance).
+#[derive(Clone, Copy, Debug)]
+struct ExactEnvelope {
+    /// The exact route's reader allowance: `reader_allowance(head, None)`, i.e.
+    /// `head - REPREPARE_HEADROOM` capped at `MAX_READER_BYTES`. It is the whole
+    /// statement budget the route reserved at its two-tier split.
+    allowance: usize,
+    /// `pool.aggregate() + pool.leased_anchor_bytes() +
+    /// readers.retained_total + guard.held_bytes()`: every statement byte
+    /// already live, **including** the resident root slot.
+    live_stmt_bytes: usize,
+    /// The resident `QSLOT_ROOT_NODE` footprint counted inside
+    /// `live_stmt_bytes`; zero when no root statement is retained.
+    resident_bytes: usize,
+}
+
+impl ExactEnvelope {
+    /// Peak-safe room for one freshly prepared statement.
+    ///
+    /// The reserve stays free: `REPREPARE_HEADROOM` is what a later transparent
+    /// reprepare may grow into, not room a new prepare may occupy. Adding it back
+    /// here (`head - live - nav_cap`) would spend it and let the peak reach
+    /// `owner + nav + live + new + headroom > cache_bytes`.
+    fn cold_room(&self) -> usize {
+        self.allowance.saturating_sub(self.live_stmt_bytes)
+    }
+
+    /// Room for the resident root statement, whose own bytes are already counted.
+    ///
+    /// The refreshed footprint of a re-prepared resident is compared against
+    /// this, never against a remainder the resident itself was subtracted from.
+    fn reuse_room(&self) -> usize {
+        self.allowance
+            .saturating_sub(self.live_stmt_bytes.saturating_sub(self.resident_bytes))
+    }
+}
+
+/// Runs the frozen-root node projection and charges the one setup read.
+fn root_node_payload(
+    table: &DiskAnnTable,
+    generation: &Generation,
+    root: u64,
+    statement: &mut Statement<'static>,
+) -> Result<Option<Vec<u8>>> {
+    let record = table.read_graph_node_with(generation, root, statement)?;
     note(Verb::Setup);
     Ok(record.frozen_vector)
 }
@@ -7141,12 +7320,21 @@ impl GraphStore for PublishedGraph<'_, '_> {
         // resolved before the code slabs are borrowed. An unfiltered traversal
         // decides liveness in RAM and needs no SQL at all. Either way the hint is
         // fixed before the code store is borrowed, so scoring never re-enters SQL.
+        //
+        // Core caps one expansion batch at `EXPAND_BATCH_MAX` candidates, so the
+        // ordinary call fills a stack array and allocates nothing. This hook is
+        // provider-agnostic, though, and the crate aborts on panic: a wider slice
+        // takes the unchanged heap path instead of indexing past the array.
         let root_id = self.generation.total_count;
-        let mut hints: Vec<Option<u64>> = Vec::new();
-        reserve(&mut hints, ids.len())?;
-        for &id in ids {
-            if id == root_id {
-                hints.push(None);
+        let fits_stack = ids.len() <= EXPAND_BATCH_MAX;
+        let mut stack_hints = [None; EXPAND_BATCH_MAX];
+        let mut heap_hints: Vec<Option<u64>> = Vec::new();
+        if !fits_stack {
+            reserve(&mut heap_hints, ids.len())?;
+        }
+        for (index, &id) in ids.iter().enumerate() {
+            let hint = if id == root_id {
+                None
             } else if let Some(set) = self.filter {
                 // The hint is the real public rowid, and the collector only
                 // accepts candidates core would also accept: liveness plus
@@ -7158,12 +7346,17 @@ impl GraphStore for PublishedGraph<'_, '_> {
                     .and_then(NavCache::rowid_map)
                     .is_some()
                 {
-                    hints.push(self.rowid_map_hint(id, set));
+                    self.rowid_map_hint(id, set)
                 } else {
-                    hints.push(self.identity(id)?.1.filter(|rowid| set.contains(rowid)));
+                    self.identity(id)?.1.filter(|rowid| set.contains(rowid))
                 }
             } else {
-                hints.push(live_hint(&self.generation, &self.retired, id));
+                live_hint(&self.generation, &self.retired, id)
+            };
+            if fits_stack {
+                stack_hints[index] = hint;
+            } else {
+                heap_hints.push(hint);
             }
         }
         // D6.2: a warm cached traversal scores resident slabs straight from the
@@ -7195,7 +7388,11 @@ impl GraphStore for PublishedGraph<'_, '_> {
                 action(index, id, None, distance)?;
                 continue;
             }
-            let hint = hints[index];
+            let hint = if fits_stack {
+                stack_hints[index]
+            } else {
+                heap_hints[index]
+            };
             if hint.is_some() {
                 insert_top_r(&mut quant.top_r, r_cap, distance, id as u32);
             }
@@ -7506,23 +7703,47 @@ fn override_raises_build_params(
 // snapshot did not move, so no retained statement can ever describe a
 // half-verified read set.
 
-/// One retained-slot reuse cycle: take, re-measure only after a transparent
-/// reprepare, run, then put back (or finalize on failure).
+/// What a pooled reader does when `admit` refuses its measured footprint.
 ///
-/// Returns `None` when retention is off or no slot was retained, so the caller
-/// takes the operation-local prepare path. A slot is never stepped while the
-/// pool's `RefCell` is borrowed.
+/// Every caller whose `admit` never refuses uses `ReturnSlot`, which keeps the
+/// pre-`serve_refused` contract. `ServeThenDiscard` exists for the exact route's
+/// root reader: a replacement prepared for the same read would be the same size,
+/// so the taken statement serves the read and leaves through exactly one
+/// `discard_taken` instead of being put back beside a second VM.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RefusedReuse {
+    /// Put the slot back unchanged and let the caller prepare its own reader.
+    ReturnSlot,
+    /// Serve the read with the taken statement, then finalize it exactly once.
+    ServeThenDiscard,
+}
+
+/// One retained-slot reuse cycle: take, re-measure only after a transparent
+/// reprepare, admit against the caller's envelope, run, then put back (or
+/// finalize on failure).
+///
+/// Returns `None` when retention is off, no slot was retained, or (under
+/// `RefusedReuse::ReturnSlot`) `admit` refuses the measured bytes or the
+/// re-measure is unavailable, so the caller takes the operation-local prepare
+/// path. A refused slot is returned unchanged and is never a "hit". A slot is
+/// never stepped while the pool's `RefCell` is borrowed.
+///
+/// `admit` runs again after the read when SQLite transparently rebuilt the
+/// program while it stepped: a reader that grew past the envelope that admitted
+/// it is finalized instead of retained, but the completed read still succeeds.
 fn with_pooled_reader<T>(
     table: &DiskAnnTable,
     slot: usize,
     retain: bool,
+    refusal: RefusedReuse,
+    admit: impl Fn(usize) -> bool,
     read: impl FnOnce(&mut Statement<'static>) -> Result<T>,
 ) -> Option<Result<T>> {
     if !retain {
         return None;
     }
     let mut retained = table.query_statements().take(slot)?;
-    note_query_stmt_hit();
+    let mut measured = true;
     let current = retained.statement.reprepares();
     match reprepare_sample(retained.reprepares, current, || {
         measure_statement(&retained.statement)
@@ -7533,15 +7754,51 @@ fn with_pooled_reader<T>(
             retained.reprepares = current;
         }
         ReprepareSample::Unmeasurable => {
-            // The slot leaves the gauge exactly once and the read is served from
-            // the caller's transient scalar prepare: an unmeasurable reader is an
-            // accounting event, never a query error.
-            table.query_statements().discard_taken(retained);
-            return None;
+            // An unmeasurable reader is an accounting event, never a query error.
+            // It can never be retained against an unknown footprint; a caller
+            // that must not prepare a second statement for the same read still
+            // serves the read from this one and lets it leave the gauge once.
+            if refusal == RefusedReuse::ReturnSlot {
+                table.query_statements().discard_taken(retained);
+                return None;
+            }
+            measured = false;
         }
     }
+    let admitted = measured && admit(retained.bytes);
+    if admitted {
+        note_query_stmt_hit();
+    } else if refusal == RefusedReuse::ReturnSlot {
+        // The slot is still on the gauge: returning it unchanged leaves the
+        // accounting exactly as it was, and the caller prepares its own reader.
+        table.query_statements().put(slot, retained);
+        return None;
+    }
+    // From here every exit finalizes the taken statement exactly once: it either
+    // goes back through `put` or leaves through `discard_taken`, and a statement
+    // that already served the read is never finalized twice and never put back
+    // beside the replacement the caller would otherwise prepare. A refused
+    // (`ServeThenDiscard`) reader therefore still answers the read with its own
+    // row and leaves the slot empty.
     match read(&mut retained.statement) {
         Ok(value) => {
+            if !admitted {
+                table.query_statements().discard_taken(retained);
+                return Some(Ok(value));
+            }
+            let current = retained.statement.reprepares();
+            if current != retained.reprepares {
+                let Some(bytes) = measure_statement(&retained.statement) else {
+                    table.query_statements().discard_taken(retained);
+                    return Some(Ok(value));
+                };
+                if !admit(bytes) {
+                    table.query_statements().discard_taken(retained);
+                    return Some(Ok(value));
+                }
+                retained.bytes = bytes;
+                retained.reprepares = current;
+            }
             table.query_statements().put(slot, retained);
             Some(Ok(value))
         }
@@ -7671,11 +7928,18 @@ fn read_generation(
     retain: bool,
     pending: &mut PendingSetupStmts,
 ) -> Result<Generation> {
-    let pooled = with_pooled_reader(table, QSLOT_GENERATION, retain, |statement| {
-        reset_reader(statement)?;
-        statement.bind_i64(1, checked_id(id)?)?;
-        table.generation_row(id, statement)
-    });
+    let pooled = with_pooled_reader(
+        table,
+        QSLOT_GENERATION,
+        retain,
+        RefusedReuse::ReturnSlot,
+        |_| true,
+        |statement| {
+            reset_reader(statement)?;
+            statement.bind_i64(1, checked_id(id)?)?;
+            table.generation_row(id, statement)
+        },
+    );
     if let Some(outcome) = pooled {
         return outcome;
     }
@@ -7714,10 +7978,17 @@ fn read_retired_count(
         }
         Ok(count)
     };
-    let pooled = with_pooled_reader(table, QSLOT_RETIRED_COUNT, retain, |statement| {
-        reset_reader(statement)?;
-        read(statement)
-    });
+    let pooled = with_pooled_reader(
+        table,
+        QSLOT_RETIRED_COUNT,
+        retain,
+        RefusedReuse::ReturnSlot,
+        |_| true,
+        |statement| {
+            reset_reader(statement)?;
+            read(statement)
+        },
+    );
     if let Some(outcome) = pooled {
         return outcome;
     }
@@ -7760,10 +8031,17 @@ fn read_schema_pragma(
         }
         Ok(value)
     };
-    let pooled = with_pooled_reader(table, slot, retain, |statement| {
-        reset_reader(statement)?;
-        read(statement)
-    });
+    let pooled = with_pooled_reader(
+        table,
+        slot,
+        retain,
+        RefusedReuse::ReturnSlot,
+        |_| true,
+        |statement| {
+            reset_reader(statement)?;
+            read(statement)
+        },
+    );
     if let Some(outcome) = pooled {
         return pragma_value(outcome);
     }
@@ -8352,12 +8630,19 @@ pub(crate) fn knn(
                     .saturating_sub(graph.readers.retained_total)
                     .saturating_sub(guard.held_bytes());
                 table.query_statements().trim_to_cap_with_leased(pool_cap);
-                let live_stmt_bytes = {
+                // Captured in one borrow: the resident root slot's own bytes are
+                // counted exactly once in `live_stmt_bytes` and credited back by
+                // `ExactEnvelope::reuse_room`. The trim above may already have
+                // finalized the slot, in which case both terms are zero.
+                let (live_stmt_bytes, resident_bytes) = {
                     let pool = table.query_statements();
-                    pool.aggregate()
-                        + pool.leased_anchor_bytes()
-                        + graph.readers.retained_total
-                        + guard.held_bytes()
+                    (
+                        pool.aggregate()
+                            + pool.leased_anchor_bytes()
+                            + graph.readers.retained_total
+                            + guard.held_bytes(),
+                        pool.slot_bytes(QSLOT_ROOT_NODE),
+                    )
                 };
                 let exact_nav_cap =
                     exact_nav_cache_cap(graph.budget.head_bytes(), allowance, live_stmt_bytes);
@@ -8366,8 +8651,23 @@ pub(crate) fn knn(
                 graph.nav_cache = taken.take();
                 // Only now read the frozen root: the survivor above is already
                 // inside the exact envelope, so the root statement and payload
-                // never overlap bytes the cache is still holding.
-                let _root_payload = read_root(table, &graph.generation)?;
+                // never overlap bytes the cache is still holding. The retained
+                // `QSLOT_ROOT_NODE` reader is admitted by the envelope's reuse
+                // room (the resident's own bytes credited once); a cold prepare
+                // is admitted by the envelope's cold room before it steps and
+                // staged for the post-`guard.verify` commit, without touching
+                // `cursor` so `tier_b_budget` keeps its priority order.
+                let _root_payload = read_root_node(
+                    table,
+                    &graph.generation,
+                    retain,
+                    &mut pending,
+                    ExactEnvelope {
+                        allowance,
+                        live_stmt_bytes,
+                        resident_bytes,
+                    },
+                )?;
                 // D2.4: unlike the archived D3.3 note, a surviving navigation
                 // entry CAN exist here - the exact route preserves one when it
                 // fits - and it was already shrunk to `exact_nav_cap` above, so
@@ -10826,7 +11126,7 @@ mod tests {
             .find("keep_nav_cache_inside(&mut taken, exact_nav_cap)")
             .expect("final shrink");
         let root = rest
-            .find("read_root(table, &graph.generation)")
+            .find("let _root_payload = read_root_node(")
             .expect("root read");
         assert!(pre < trim, "the pre-shrink precedes the stale-slot trim");
         assert!(trim < keep, "the trim precedes the final shrink");
@@ -11234,6 +11534,7 @@ mod tests {
         assert_eq!(commit_stage(QSLOT_RERANK_POINT), CommitStage::TierA);
         assert_eq!(commit_stage(QSLOT_NODE_IDENTITY), CommitStage::TierA);
         assert_eq!(commit_stage(QSLOT_ROOT_SCORE), CommitStage::TierB);
+        assert_eq!(commit_stage(QSLOT_ROOT_NODE), CommitStage::TierB);
         assert!(commit_stage(QSLOT_ROOT_SCORE) > commit_stage(QSLOT_RERANK_POINT));
         assert!(commit_stage(QSLOT_NODE_IDENTITY) <= commit_stage(QSLOT_NODE_EXPAND));
         for slot in [
@@ -11241,6 +11542,7 @@ mod tests {
             QSLOT_EXACT_UNFILTERED,
             QSLOT_CURRENT_VERIFY,
             QSLOT_ROOT_SCORE,
+            QSLOT_ROOT_NODE,
         ] {
             assert_eq!(
                 commit_admits(commit_stage(slot), 0),
@@ -11251,7 +11553,681 @@ mod tests {
         assert!(commit_admits(CommitStage::TierB, 1));
         assert!(
             !commit_admits(CommitStage::TierB, 0),
-            "the tight branch retains no Tier-B slot, including QSLOT_ROOT_SCORE"
+            "the tight branch retains no Tier-B slot, including the root slots"
+        );
+    }
+
+    // --- exact-route root envelope (P3c) ------------------------------------
+    //
+    // These tests drive the real `read_root_node` through the fixture host API:
+    // every statement owns an opaque VM whose MEMUSED footprint, REPREPARE
+    // counter, scripted graph-node row and finalize dispatch are observable, so
+    // the envelope arithmetic is exercised with real statements instead of
+    // synthetic integers.
+
+    /// One exact-route statement envelope over explicit byte accounting.
+    fn exact_envelope(allowance: usize, live: usize, resident: usize) -> ExactEnvelope {
+        ExactEnvelope {
+            allowance,
+            live_stmt_bytes: live,
+            resident_bytes: resident,
+        }
+    }
+
+    /// The frozen root's canonical vector bytes: eight finite f32 values.
+    fn frozen_root_vector() -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(32);
+        for value in 1..=8u32 {
+            bytes.extend_from_slice(&(value as f32).to_le_bytes());
+        }
+        bytes
+    }
+
+    /// The scripted `graph_node_sql` row of one frozen root: NULL entry id,
+    /// `state = 2`, the canonical vector and an empty adjacency list.
+    fn frozen_root_rows() -> Vec<Vec<crate::sqlite::host_fixture::Value>> {
+        use crate::sqlite::host_fixture::Value;
+        vec![vec![
+            Value::Null,
+            Value::Int(2),
+            Value::Int(32),
+            Value::Blob(frozen_root_vector()),
+            Value::Int(0),
+            Value::Blob(Vec::new()),
+            Value::Int(1),
+        ]]
+    }
+
+    /// P3c: a warm exact query reuses `QSLOT_ROOT_NODE` - the resident's own
+    /// bytes are credited once, so the test is `live + resident <= allowance`
+    /// and not the impossible `live + 2 * resident <= allowance`.
+    #[test]
+    fn exact_root_node_reuse_credits_the_resident_slot_once() {
+        let _guard = query_stmt_counter_lock();
+        crate::sqlite::host_fixture::install();
+        crate::sqlite::host_fixture::reset_counts();
+        let table =
+            crate::diskann_store::test_table(crate::index_options::DiskAnnOptions::default());
+        let generation = generation_fixture(8, 4);
+        let allowance = reader_allowance(300 * 1024, None);
+        assert_eq!(allowance, MAX_READER_BYTES);
+        let resident = 8 * 1024;
+        let readers = 240 * 1024;
+        let anchor = 4 * 1024;
+        // Cold query 1: nothing is retained yet, so no resident bytes are
+        // credited and the new statement must fit the unspent allowance.
+        let cold = exact_envelope(allowance, readers + anchor, 0);
+        assert_eq!(cold.cold_room(), allowance - readers - anchor);
+        assert!(cold.cold_room() >= resident, "the cold root fits the room");
+        crate::sqlite::host_fixture::script_next(Some(resident), 0, frozen_root_rows());
+        let mut pending = PendingSetupStmts::new();
+        let gauge = instrumentation::vectorlite_test_query_stmt_retained();
+        let misses = instrumentation::vectorlite_test_query_stmt_misses();
+        let payload = read_root_node(&table, &generation, true, &mut pending, cold)
+            .expect("the cold exact-route read succeeds");
+        assert_eq!(
+            payload,
+            Some(frozen_root_vector()),
+            "the caller gets the row the statement projected"
+        );
+        assert_eq!(
+            crate::sqlite::host_fixture::prepared_count(),
+            1,
+            "the cold query prepared exactly one root statement"
+        );
+        assert_eq!(pending.items.len(), 1, "the measured root is staged");
+        // Post-verify admission: the staged statement becomes the resident slot.
+        table.query_statements().set_admitted_cap(allowance);
+        let mut tier_b = ReaderAllowance::new(cold.cold_room());
+        pending.commit(&mut table.query_statements(), &mut tier_b);
+        assert_eq!(
+            table.query_statements().slot_bytes(QSLOT_ROOT_NODE),
+            resident
+        );
+        assert_eq!(
+            instrumentation::vectorlite_test_query_stmt_retained(),
+            gauge + 1,
+            "one admitted slot"
+        );
+        assert_eq!(
+            instrumentation::vectorlite_test_query_stmt_misses(),
+            misses + 1
+        );
+
+        // Query 2 is an ordinary warm exact query that holds its OWN leased
+        // anchor. `live_stmt_bytes` counts the resident slot and that anchor, so
+        // the resident's own bytes are the only ones that may be credited.
+        table.query_statements().register_new_anchor(anchor, 0);
+        let live = {
+            let pool = table.query_statements();
+            pool.aggregate() + pool.leased_anchor_bytes() + readers
+        };
+        assert_eq!(live, readers + anchor + resident);
+        assert!(
+            live <= allowance,
+            "the stale-slot trim keeps live inside it"
+        );
+        let warm = exact_envelope(allowance, live, resident);
+        assert_eq!(warm.reuse_room(), allowance - (live - resident));
+        assert!(
+            resident <= warm.reuse_room(),
+            "the resident statement is admitted by crediting its own bytes"
+        );
+        assert!(
+            resident > allowance - live,
+            "the pre-fix double count (live + resident <= allowance) would refuse"
+        );
+        // The leased anchor is itself a gauged retained statement, so the
+        // baseline for the warm phase is taken after it is registered.
+        let gauge = instrumentation::vectorlite_test_query_stmt_retained();
+        let hits = instrumentation::vectorlite_test_query_stmt_hits();
+        for query in 0..2 {
+            let payload = read_root_node(&table, &generation, true, &mut pending, warm)
+                .unwrap_or_else(|error| panic!("warm query {query} failed: {error}"));
+            assert_eq!(payload, Some(frozen_root_vector()));
+        }
+        assert_eq!(
+            crate::sqlite::host_fixture::prepared_count(),
+            1,
+            "warm exact queries prepared nothing: the slot was reused"
+        );
+        assert_eq!(instrumentation::vectorlite_test_query_stmt_hits(), hits + 2);
+        assert_eq!(
+            table.query_statements().slot_bytes(QSLOT_ROOT_NODE),
+            resident,
+            "every reuse returns the statement to its slot"
+        );
+        assert_eq!(
+            instrumentation::vectorlite_test_query_stmt_retained(),
+            gauge,
+            "a reuse keeps the resident's single gauge credit"
+        );
+
+        // Retention off keeps HEAD's prepare/read/finalize path and never
+        // touches the resident slot.
+        let gauge = instrumentation::vectorlite_test_query_stmt_retained();
+        let finalized = crate::sqlite::host_fixture::finalized_count();
+        // The fixture host answers the same scripted row for the fresh prepare.
+        crate::sqlite::host_fixture::script_next(Some(resident), 0, frozen_root_rows());
+        let payload = read_root_node(&table, &generation, false, &mut pending, warm)
+            .expect("the unpooled read succeeds");
+        assert_eq!(payload, Some(frozen_root_vector()));
+        assert_eq!(crate::sqlite::host_fixture::prepared_count(), 2);
+        assert_eq!(
+            crate::sqlite::host_fixture::finalized_count(),
+            finalized + 1
+        );
+        assert_eq!(
+            table.query_statements().slot_bytes(QSLOT_ROOT_NODE),
+            resident,
+            "an unpooled reader never steals or finalizes the slot"
+        );
+        assert_eq!(
+            instrumentation::vectorlite_test_query_stmt_retained(),
+            gauge
+        );
+    }
+
+    /// P3c: a taken root statement whose REPREPARE counter moved is re-measured
+    /// against the CURRENT envelope, and a footprint that no longer fits is
+    /// served by the taken statement and finalized exactly once - never left in
+    /// the slot beside a second prepare of the same size.
+    #[test]
+    fn taken_root_reprepare_is_compared_with_the_current_envelope() {
+        let _guard = query_stmt_counter_lock();
+        crate::sqlite::host_fixture::install();
+        crate::sqlite::host_fixture::reset_counts();
+        let table =
+            crate::diskann_store::test_table(crate::index_options::DiskAnnOptions::default());
+        let generation = generation_fixture(8, 4);
+        let allowance = reader_allowance(300 * 1024, None);
+        let initial = 8 * 1024;
+        let others = 92 * 1024;
+        // Cold admission at the initial footprint.
+        let cold = exact_envelope(allowance, others, 0);
+        crate::sqlite::host_fixture::script_next(Some(initial), 0, frozen_root_rows());
+        let mut pending = PendingSetupStmts::new();
+        let gauge = instrumentation::vectorlite_test_query_stmt_retained();
+        let payload = read_root_node(&table, &generation, true, &mut pending, cold).unwrap();
+        assert_eq!(payload, Some(frozen_root_vector()));
+        table.query_statements().set_admitted_cap(allowance);
+        let mut tier_b = ReaderAllowance::new(cold.cold_room());
+        pending.commit(&mut table.query_statements(), &mut tier_b);
+        assert_eq!(
+            table.query_statements().slot_bytes(QSLOT_ROOT_NODE),
+            initial
+        );
+        assert_eq!(
+            instrumentation::vectorlite_test_query_stmt_retained(),
+            gauge + 1,
+            "the cold root took one gauge credit"
+        );
+
+        // SQLite transparently rebuilt the idle program: the counter moves and
+        // the measured footprint grows, while the pool still records the
+        // admission sample.
+        let grown = 40 * 1024;
+        crate::sqlite::host_fixture::rebuild_last(grown);
+        let wide = exact_envelope(allowance, others + initial, initial);
+        assert!(
+            grown <= wide.reuse_room(),
+            "the current envelope admits the refreshed footprint"
+        );
+        let samples = instrumentation::vectorlite_test_memused_samples();
+        let hits = instrumentation::vectorlite_test_query_stmt_hits();
+        let payload = read_root_node(&table, &generation, true, &mut pending, wide)
+            .expect("the re-measured reuse succeeds");
+        assert_eq!(payload, Some(frozen_root_vector()));
+        assert_eq!(
+            crate::sqlite::host_fixture::prepared_count(),
+            1,
+            "the taken statement served the read; nothing was prepared"
+        );
+        assert_eq!(
+            instrumentation::vectorlite_test_memused_samples(),
+            samples + 1,
+            "the moved REPREPARE counter forced exactly one re-measure"
+        );
+        assert_eq!(instrumentation::vectorlite_test_query_stmt_hits(), hits + 1);
+        assert_eq!(
+            table.query_statements().slot_bytes(QSLOT_ROOT_NODE),
+            grown,
+            "the slot records the refreshed footprint"
+        );
+        assert_eq!(
+            instrumentation::vectorlite_test_query_stmt_retained(),
+            gauge + 1,
+            "a retained reuse keeps its one gauge credit"
+        );
+
+        // Shrink the envelope so the next refreshed footprint cannot be
+        // re-admitted: the taken statement must serve the row and leave.
+        let tight = exact_envelope(128 * 1024, 128 * 1024, grown);
+        let too_big = tight.reuse_room() + 1;
+        assert!(too_big > tight.reuse_room());
+        crate::sqlite::host_fixture::rebuild_last(too_big);
+        let samples = instrumentation::vectorlite_test_memused_samples();
+        let hits = instrumentation::vectorlite_test_query_stmt_hits();
+        let finalized = crate::sqlite::host_fixture::finalized_count();
+        let payload = read_root_node(&table, &generation, true, &mut pending, tight)
+            .expect("the refused reuse still serves the read");
+        assert_eq!(
+            payload,
+            Some(frozen_root_vector()),
+            "the caller still gets the row from the taken statement"
+        );
+        assert_eq!(
+            instrumentation::vectorlite_test_memused_samples(),
+            samples + 1,
+            "the refusal compared the re-measured footprint, not the stale one"
+        );
+        assert_eq!(
+            crate::sqlite::host_fixture::prepared_count(),
+            1,
+            "no replacement statement was prepared for the same read"
+        );
+        assert_eq!(
+            crate::sqlite::host_fixture::finalized_count(),
+            finalized + 1,
+            "the taken statement was finalized exactly once"
+        );
+        assert_eq!(
+            table.query_statements().slot_bytes(QSLOT_ROOT_NODE),
+            0,
+            "the refused statement is not left in the slot"
+        );
+        assert_eq!(
+            instrumentation::vectorlite_test_query_stmt_retained(),
+            gauge,
+            "its gauge credit left exactly once"
+        );
+        assert_eq!(
+            instrumentation::vectorlite_test_query_stmt_hits(),
+            hits,
+            "a refused reuse is not a hit"
+        );
+    }
+
+    /// P3c: the cold path may only use the unspent exact allowance. The
+    /// reprepare reserve is never room, so a statement one byte over it keeps
+    /// HEAD's prepare/read/finalize path.
+    #[test]
+    fn exact_root_node_cold_room_never_spends_the_reprepare_reserve() {
+        let _guard = query_stmt_counter_lock();
+        crate::sqlite::host_fixture::install();
+        crate::sqlite::host_fixture::reset_counts();
+        let table =
+            crate::diskann_store::test_table(crate::index_options::DiskAnnOptions::default());
+        let generation = generation_fixture(8, 4);
+        let head = 300 * 1024;
+        let allowance = reader_allowance(head, None);
+        assert_eq!(allowance, MAX_READER_BYTES);
+        let live = 244 * 1024;
+        let nav_cap = exact_nav_cache_cap(head, allowance, live);
+        assert_eq!(nav_cap, 28 * 1024);
+        let envelope = exact_envelope(allowance, live, 0);
+        assert_eq!(
+            envelope.cold_room(),
+            allowance - live,
+            "cold room is the unspent allowance, exactly"
+        );
+        assert_eq!(
+            live + envelope.cold_room() + nav_cap + REPREPARE_HEADROOM,
+            head,
+            "owner + nav + live + new + reserve is exactly cache_bytes"
+        );
+        assert!(
+            live + 20 * 1024 + nav_cap + REPREPARE_HEADROOM > head,
+            "the pre-fix 20 KiB admission peaked past cache_bytes"
+        );
+
+        // One byte over the room: HEAD's path serves the read and nothing is
+        // retained.
+        let gauge = instrumentation::vectorlite_test_query_stmt_retained();
+        let finalized = crate::sqlite::host_fixture::finalized_count();
+        crate::sqlite::host_fixture::script_next(
+            Some(envelope.cold_room() + 1),
+            0,
+            frozen_root_rows(),
+        );
+        let mut pending = PendingSetupStmts::new();
+        let payload = read_root_node(&table, &generation, true, &mut pending, envelope)
+            .expect("the over-room statement still serves the read");
+        assert_eq!(payload, Some(frozen_root_vector()));
+        assert!(pending.items.is_empty(), "nothing is staged past the room");
+        assert_eq!(
+            table.query_statements().slot_bytes(QSLOT_ROOT_NODE),
+            0,
+            "the over-room statement is finalized in place"
+        );
+        assert_eq!(
+            crate::sqlite::host_fixture::finalized_count(),
+            finalized + 1
+        );
+        assert_eq!(
+            instrumentation::vectorlite_test_query_stmt_retained(),
+            gauge
+        );
+
+        // Exactly at the room: staged, then admitted by the post-verify commit.
+        crate::sqlite::host_fixture::script_next(Some(envelope.cold_room()), 0, frozen_root_rows());
+        let payload = read_root_node(&table, &generation, true, &mut pending, envelope)
+            .expect("the at-room statement serves and stages");
+        assert_eq!(payload, Some(frozen_root_vector()));
+        assert_eq!(pending.items.len(), 1);
+        assert_eq!(
+            crate::sqlite::host_fixture::prepared_count(),
+            2,
+            "one prepare per cold read"
+        );
+        table.query_statements().set_admitted_cap(allowance);
+        let mut tier_b = ReaderAllowance::new(envelope.cold_room());
+        pending.commit(&mut table.query_statements(), &mut tier_b);
+        assert_eq!(
+            table.query_statements().slot_bytes(QSLOT_ROOT_NODE),
+            envelope.cold_room()
+        );
+        assert_eq!(
+            instrumentation::vectorlite_test_query_stmt_retained(),
+            gauge + 1
+        );
+    }
+
+    /// P3c: a staged cold root is charged only at commit, so the Tier-B budget
+    /// keeps its strict priority order (anchor, stamp, then the setup readers)
+    /// instead of the root pre-deducting itself from `tier_b_budget`.
+    #[test]
+    fn staged_root_is_charged_at_commit_after_the_anchor_and_the_stamp() {
+        let _guard = query_stmt_counter_lock();
+        crate::sqlite::host_fixture::install();
+        crate::sqlite::host_fixture::reset_counts();
+        let table =
+            crate::diskann_store::test_table(crate::index_options::DiskAnnOptions::default());
+
+        // A staged reader that the commit cursor cannot pay for is finalized
+        // instead of admitted, and one that fits is admitted with its gauge
+        // credit - so the charge happens at commit, not at staging.
+        let gauge = instrumentation::vectorlite_test_query_stmt_retained();
+        let finalized = crate::sqlite::host_fixture::finalized_count();
+        let misses = instrumentation::vectorlite_test_query_stmt_misses();
+        let mut pending = PendingSetupStmts::new();
+        crate::sqlite::host_fixture::script_next(Some(2_048), 0, Vec::new());
+        let statement = table
+            .connection()
+            .prepare("root-node")
+            .expect("the fixture host prepares");
+        assert!(pending.items.is_empty(), "staging reserves no Tier-B bytes");
+        pending.stage(QSLOT_ROOT_NODE, statement, 2_048);
+        table.query_statements().set_admitted_cap(64 * 1024);
+        let mut tier_b = ReaderAllowance::new(2_047);
+        pending.commit(&mut table.query_statements(), &mut tier_b);
+        assert_eq!(
+            table.query_statements().slot_bytes(QSLOT_ROOT_NODE),
+            0,
+            "the commit could not pay for the staged root"
+        );
+        assert_eq!(
+            crate::sqlite::host_fixture::finalized_count(),
+            finalized + 1
+        );
+        assert_eq!(
+            instrumentation::vectorlite_test_query_stmt_retained(),
+            gauge
+        );
+
+        let mut pending = PendingSetupStmts::new();
+        crate::sqlite::host_fixture::script_next(Some(2_048), 0, Vec::new());
+        let statement = table
+            .connection()
+            .prepare("root-node")
+            .expect("the fixture host prepares");
+        pending.stage(QSLOT_ROOT_NODE, statement, 2_048);
+        let mut tier_b = ReaderAllowance::new(2_048);
+        pending.commit(&mut table.query_statements(), &mut tier_b);
+        assert_eq!(
+            table.query_statements().slot_bytes(QSLOT_ROOT_NODE),
+            2_048,
+            "the commit cursor paid for the staged root"
+        );
+        assert_eq!(
+            instrumentation::vectorlite_test_query_stmt_retained(),
+            gauge + 1
+        );
+        assert_eq!(
+            instrumentation::vectorlite_test_query_stmt_misses(),
+            misses + 1
+        );
+
+        // The commit order inside `commit_query_statements` is the priority
+        // order: the anchor, then the mutation stamp, then the staged setup
+        // readers (which include the exact route's root).
+        let source = include_str!("query.rs");
+        let commit = source
+            .find("fn commit_query_statements(")
+            .expect("the commit entry point");
+        let rest = &source[commit..];
+        let anchor = rest
+            .find("} else if let Some(bytes) = measure_statement(anchor) {")
+            .expect("the anchor charge");
+        let stamp = rest.find("match stamped {").expect("the stamp charge");
+        let staged = rest
+            .find("pending.commit(&mut pool, &mut cursor);")
+            .expect("the staged setup charge");
+        assert!(anchor < stamp, "the anchor is charged before the stamp");
+        assert!(
+            stamp < staged,
+            "the staged setup readers are charged after the anchor and the stamp"
+        );
+    }
+
+    /// P3c: a reprepare that grows the statement while it steps is re-measured
+    /// after the read and discarded instead of retained; the completed read
+    /// still returns its row and the gauge credit leaves exactly once.
+    #[test]
+    fn post_step_reprepare_growth_is_discarded_instead_of_retained() {
+        let _guard = query_stmt_counter_lock();
+        crate::sqlite::host_fixture::install();
+        crate::sqlite::host_fixture::reset_counts();
+        let table =
+            crate::diskann_store::test_table(crate::index_options::DiskAnnOptions::default());
+        let generation = generation_fixture(8, 4);
+        let allowance = reader_allowance(300 * 1024, None);
+        let initial = 8 * 1024;
+        let others = 200 * 1024;
+        let grown = 64 * 1024;
+        // A retained root statement whose program SQLite rebuilds while it steps.
+        crate::sqlite::host_fixture::script_next(Some(initial), 0, frozen_root_rows());
+        crate::sqlite::host_fixture::script_rebuild_on_step(grown);
+        let statement = table
+            .connection()
+            .prepare("root-node")
+            .expect("the fixture host prepares");
+        table.query_statements().set_admitted_cap(allowance);
+        let gauge = instrumentation::vectorlite_test_query_stmt_retained();
+        assert!(table.query_statements().try_admit_within_cap(
+            QSLOT_ROOT_NODE,
+            RetainedQueryStmt {
+                statement,
+                bytes: initial,
+                reprepares: 0,
+            }
+        ));
+        assert_eq!(
+            instrumentation::vectorlite_test_query_stmt_retained(),
+            gauge + 1
+        );
+        // The envelope admits the footprint that was admitted before (the
+        // counter had not moved yet) but not what the read's rebuild produces.
+        let envelope = exact_envelope(allowance, others + initial, initial);
+        assert!(initial <= envelope.reuse_room());
+        assert!(
+            grown > envelope.reuse_room(),
+            "the mid-read growth leaves the current envelope"
+        );
+        let samples = instrumentation::vectorlite_test_memused_samples();
+        let hits = instrumentation::vectorlite_test_query_stmt_hits();
+        let finalized = crate::sqlite::host_fixture::finalized_count();
+        let mut pending = PendingSetupStmts::new();
+        let payload = read_root_node(&table, &generation, true, &mut pending, envelope)
+            .expect("the read itself succeeds");
+        assert_eq!(
+            payload,
+            Some(frozen_root_vector()),
+            "the caller still gets the row the taken statement projected"
+        );
+        assert_eq!(
+            crate::sqlite::host_fixture::prepared_count(),
+            1,
+            "no replacement statement was prepared for the same read"
+        );
+        assert_eq!(
+            instrumentation::vectorlite_test_memused_samples(),
+            samples + 1,
+            "the post-read rebuild was re-measured exactly once"
+        );
+        assert_eq!(
+            crate::sqlite::host_fixture::finalized_count(),
+            finalized + 1,
+            "the grown statement was finalized exactly once"
+        );
+        assert!(pending.items.is_empty(), "nothing is staged for the commit");
+        assert_eq!(
+            table.query_statements().slot_bytes(QSLOT_ROOT_NODE),
+            0,
+            "the grown statement is not left in the slot"
+        );
+        assert_eq!(
+            instrumentation::vectorlite_test_query_stmt_retained(),
+            gauge,
+            "its gauge credit left exactly once"
+        );
+        assert_eq!(
+            instrumentation::vectorlite_test_query_stmt_hits(),
+            hits + 1,
+            "the reuse was admitted before the rebuild moved the footprint"
+        );
+    }
+
+    /// P3c: a taken root whose rebuild leaves SQLite unable to report MEMUSED is
+    /// not retained either; the read still comes from the taken statement, so no
+    /// replacement is prepared for the same row.
+    #[test]
+    fn unmeasurable_taken_root_serves_the_read_and_leaves_the_gauge_once() {
+        let _guard = query_stmt_counter_lock();
+        crate::sqlite::host_fixture::install();
+        crate::sqlite::host_fixture::reset_counts();
+        let table =
+            crate::diskann_store::test_table(crate::index_options::DiskAnnOptions::default());
+        let generation = generation_fixture(8, 4);
+        let allowance = reader_allowance(300 * 1024, None);
+        let initial = 4 * 1024;
+        let others = 92 * 1024;
+        crate::sqlite::host_fixture::script_next(Some(initial), 0, frozen_root_rows());
+        let statement = table
+            .connection()
+            .prepare("root-node")
+            .expect("the fixture host prepares");
+        table.query_statements().set_admitted_cap(allowance);
+        let gauge = instrumentation::vectorlite_test_query_stmt_retained();
+        assert!(table.query_statements().try_admit_within_cap(
+            QSLOT_ROOT_NODE,
+            RetainedQueryStmt {
+                statement,
+                bytes: initial,
+                reprepares: 0,
+            }
+        ));
+        // The rebuild leaves the VM with a zero MEMUSED report, which SQLite
+        // normalizes to "unknown" rather than "free".
+        crate::sqlite::host_fixture::rebuild_last(0);
+        let envelope = exact_envelope(allowance, others + initial, initial);
+        let hits = instrumentation::vectorlite_test_query_stmt_hits();
+        let finalized = crate::sqlite::host_fixture::finalized_count();
+        let mut pending = PendingSetupStmts::new();
+        let payload = read_root_node(&table, &generation, true, &mut pending, envelope)
+            .expect("an unmeasurable reader is not a query error");
+        assert_eq!(payload, Some(frozen_root_vector()));
+        assert_eq!(
+            crate::sqlite::host_fixture::prepared_count(),
+            1,
+            "the taken statement served the read"
+        );
+        assert_eq!(
+            crate::sqlite::host_fixture::finalized_count(),
+            finalized + 1,
+            "the unmeasurable statement was finalized exactly once"
+        );
+        assert_eq!(
+            table.query_statements().slot_bytes(QSLOT_ROOT_NODE),
+            0,
+            "an unmeasurable statement is never left in the slot"
+        );
+        assert_eq!(
+            instrumentation::vectorlite_test_query_stmt_retained(),
+            gauge,
+            "its gauge credit left exactly once"
+        );
+        assert_eq!(instrumentation::vectorlite_test_query_stmt_hits(), hits);
+        assert!(pending.items.is_empty());
+    }
+
+    /// P3c: a caller whose `admit` refuses under `RefusedReuse::ReturnSlot`
+    /// still gets its slot back untouched, which is what every non-root pooled
+    /// reader relies on.
+    #[test]
+    fn refused_return_slot_readers_keep_their_slot_and_gauge() {
+        let _guard = query_stmt_counter_lock();
+        crate::sqlite::host_fixture::install();
+        crate::sqlite::host_fixture::reset_counts();
+        let table =
+            crate::diskann_store::test_table(crate::index_options::DiskAnnOptions::default());
+        crate::sqlite::host_fixture::script_next(Some(1_024), 0, Vec::new());
+        let statement = table
+            .connection()
+            .prepare("generation")
+            .expect("the fixture host prepares");
+        table.query_statements().set_admitted_cap(64 * 1024);
+        let gauge = instrumentation::vectorlite_test_query_stmt_retained();
+        let finalized = crate::sqlite::host_fixture::finalized_count();
+        assert!(table.query_statements().try_admit_within_cap(
+            QSLOT_GENERATION,
+            RetainedQueryStmt {
+                statement,
+                bytes: 1_024,
+                reprepares: 0,
+            }
+        ));
+        let hits = instrumentation::vectorlite_test_query_stmt_hits();
+        assert!(
+            with_pooled_reader(
+                &table,
+                QSLOT_GENERATION,
+                true,
+                RefusedReuse::ReturnSlot,
+                |_| false,
+                |_| Ok(()),
+            )
+            .is_none(),
+            "the caller falls back to its own prepare"
+        );
+        assert_eq!(
+            table.query_statements().slot_bytes(QSLOT_GENERATION),
+            1_024,
+            "the refused slot is returned unchanged"
+        );
+        assert_eq!(
+            instrumentation::vectorlite_test_query_stmt_hits(),
+            hits,
+            "a refused admission is not a hit"
+        );
+        assert_eq!(
+            crate::sqlite::host_fixture::finalized_count(),
+            finalized,
+            "a returned slot is never finalized"
+        );
+        assert_eq!(
+            instrumentation::vectorlite_test_query_stmt_retained(),
+            gauge + 1
         );
     }
 
@@ -11317,19 +12293,22 @@ mod tests {
     #[test]
     fn root_score_is_a_distinct_lazy_tier_b_slot() {
         use crate::diskann_store::{QUERY_SLOTS, QUERY_TIER_A_SLOTS};
-        // The frozen root's score reader is the thirteenth slot and the last
-        // Tier-B slot: it is admitted lazily from `score_vector`, so it is never
-        // part of a route plan and a quantized route never prepares it.
+        // The frozen root's score reader is slot 12 and the exact route's
+        // node-row reader is slot 13: both are Tier-B slots above every route
+        // reader. The score slot is admitted lazily from `score_vector`; the node
+        // slot only serves the exact route.
         assert_eq!(QSLOT_ROOT_SCORE, 12);
-        assert_eq!(QUERY_SLOTS, QSLOT_ROOT_SCORE + 1);
+        assert_eq!(QSLOT_ROOT_NODE, QSLOT_ROOT_SCORE + 1);
+        assert_eq!(QUERY_SLOTS, QSLOT_ROOT_NODE + 1);
         let highest_route_slot = ReaderShape::ALL
             .iter()
             .filter_map(|shape| shape.slot())
             .max()
             .expect("every route reader has a slot");
-        // Every route reader is a Tier-A slot and the root score is a Tier-B
-        // slot above all of them, so no route plan can ever collide with it.
+        // Every route reader is a Tier-A slot and both root slots are Tier-B
+        // slots above all of them, so no route plan can ever collide with them.
         assert!(QSLOT_ROOT_SCORE > highest_route_slot);
+        assert!(QSLOT_ROOT_NODE > highest_route_slot);
         assert!(highest_route_slot < QUERY_TIER_A_SLOTS);
         for filter in [SearchFilter::None, SearchFilter::Equals(3)] {
             for project in [false, true] {

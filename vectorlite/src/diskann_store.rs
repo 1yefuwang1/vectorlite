@@ -98,6 +98,11 @@ pub(crate) struct DiskAnnTable {
     space: NamedVectorSpace,
     options: DiskAnnOptions,
     descriptor: serde_json::Value,
+    /// Canonical serialization of `descriptor`, produced once when the table is
+    /// opened (P3b). The per-query descriptor check compares stored bytes against
+    /// it and skips the JSON parse on equality; any difference still goes through
+    /// `codec::validate_descriptor`'s unchanged value comparison.
+    descriptor_bytes: Vec<u8>,
     vector_bytes: usize,
     /// Non-Send retained writer statements, finalized in Drop before the
     /// borrowed host connection can close.
@@ -568,15 +573,15 @@ impl WriterStatements {
     }
 }
 
-/// Stable slot numbering for the thirteen retained read-only query statements
-/// (D3.2).
+/// Stable slot numbering for the fourteen retained read-only query statements
+/// (D3.2/P3c).
 ///
 /// Tier-A slots (0..=5) are the per-route readers admitted inside the query's
-/// reader allowance. Tier-B slots (6..=12) are the setup/pragma statements and
-/// the lazily admitted frozen-root score reader, whose retention is bounded by
-/// the pre-`open_navigation` `tier_b_budget` split. Every slot holds only a
-/// `SELECT` or a read-only `PRAGMA`: no DML and no borrowed pointer ever
-/// survives a callback.
+/// reader allowance. Tier-B slots (6..=13) are the setup/pragma statements, the
+/// lazily admitted frozen-root score reader and the exact route's frozen-root
+/// node reader, whose retention is bounded by the pre-`open_navigation`
+/// `tier_b_budget` split. Every slot holds only a `SELECT` or a read-only
+/// `PRAGMA`: no DML and no borrowed pointer ever survives a callback.
 pub(crate) const QSLOT_NODE_EXPAND: usize = 0;
 pub(crate) const QSLOT_RERANK_POINT: usize = 1;
 pub(crate) const QSLOT_NODE_IDENTITY: usize = 2;
@@ -594,8 +599,15 @@ pub(crate) const QSLOT_PRAGMA_SCHEMA_VERSION: usize = 11;
 /// `quantization=none` query neither prepares nor finalizes it. Quantized
 /// routes score the root from their setup-time code distance and never touch it.
 pub(crate) const QSLOT_ROOT_SCORE: usize = 12;
+/// The exact route's frozen-root node read (P3c). It runs the same
+/// `graph_node_sql` shape as `read_graph_node`, so the adjacency validation
+/// (`decode_u32_ids` length bound, self edges, duplicates) still runs on every
+/// exact-route query; the vector-only `QSLOT_ROOT_SCORE` shape could not serve
+/// it. It is a Tier-B slot: a warm query returns it through `with_pooled_reader`
+/// only inside the exact envelope the route just committed to.
+pub(crate) const QSLOT_ROOT_NODE: usize = 13;
 /// Total read-only query slots (Tier-A plus Tier-B).
-pub(crate) const QUERY_SLOTS: usize = 13;
+pub(crate) const QUERY_SLOTS: usize = 14;
 /// First Tier-B slot: slots at or above this index are setup/pragma reads.
 pub(crate) const QUERY_TIER_A_SLOTS: usize = 6;
 
@@ -616,6 +628,7 @@ const _: [usize; QUERY_SLOTS] = [
     QSLOT_PRAGMA_DATA_VERSION,
     QSLOT_PRAGMA_SCHEMA_VERSION,
     QSLOT_ROOT_SCORE,
+    QSLOT_ROOT_NODE,
 ];
 
 /// One retained read-only query statement plus the budget evidence around it.
@@ -759,7 +772,6 @@ impl QueryStatements {
         let _ = anchor.finish();
         note_query_stmt_removed();
     }
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn slot_bytes(&self, slot: usize) -> usize {
         self.slots
             .get(slot)
@@ -1027,7 +1039,11 @@ fn job_sql(table: &DiskAnnTable) -> String {
     format!("SELECT generation_id,parent_generation,cutoff_revision,fence,owner_nonce IS NULL,{},phase,expected_count,scan_entry_id,captured_count,import_cursor,validation_cursor,cleanup_cursor,source_hash IS NULL,{}, {},candidate_hash IS NULL,{},failure_code,cutoff_entry_id,{},{},{},{},{} FROM {} WHERE job_id=?1",blob_projection("owner_nonce",16,true),blob_projection("source_hash",32,true),blob_projection("config_hash",32,true),blob_projection("candidate_hash",32,true),blob_projection("snapshot_chain",32,true),int_projection("degree"),int_projection("build_list_size"),int_projection("alpha_bits"),int_projection("quantization"),table.names.jobs)
 }
 /// The one graph-node projection read by scalar and retained callers alike.
-fn graph_node_sql(table: &DiskAnnTable) -> String {
+///
+/// The query-side `QSLOT_ROOT_NODE` reader prepares this exact text, so the
+/// pooled statement and `read_graph_node` can never disagree about which
+/// columns, length bound or adjacency projection they validate.
+pub(crate) fn graph_node_sql(table: &DiskAnnTable) -> String {
     // Format 6 addresses a node by its packed `node_key` INTEGER PRIMARY KEY, so
     // this is `SEARCH ... USING INTEGER PRIMARY KEY (rowid=?)` with no index and
     // no `generation_id` prefix scan.
@@ -1127,12 +1143,19 @@ impl DiskAnnTable {
         // itself carries no baked degree: the DDL ceiling is MAX_ADJACENCY_BYTES
         // and every read enforces the exact `physical_degree * 4` bound.
         let descriptor = descriptor(&space, &options);
+        // P3b: serialize the canonical descriptor once per table open. The bytes
+        // equal what `create_schema` writes for a fresh table, because both come
+        // from this same declared value, so an untouched descriptor takes the
+        // byte-equality path on every later query.
+        let descriptor_bytes =
+            serde_json::to_vec(&descriptor).map_err(|e| IndexError::new(e.to_string()))?;
         let handle = Self {
             connection,
             names: StorageNames::new(schema, table)?,
             space,
             options,
             descriptor,
+            descriptor_bytes,
             vector_bytes,
             writer: RefCell::new(WriterStatements::new()),
             query_stmts: RefCell::new(QueryStatements::new()),
@@ -1427,6 +1450,7 @@ impl DiskAnnTable {
         validate_descriptor(
             &bounded_blob(anchor, 3, 4, MAX_DESCRIPTOR_BYTES, false, "descriptor")?,
             &self.descriptor,
+            Some(&self.descriptor_bytes),
         )?;
         let metadata = Metadata {
             instance_id,
@@ -1631,27 +1655,7 @@ impl DiskAnnTable {
     /// Point reader only. It never traverses or accepts results; T6 must match
     /// current(public_rowid)->entry_id BEFORE accepting every result version.
     pub(crate) fn read_graph_node(&self, g: &Generation, id: u64) -> Result<GraphNodeRecord> {
-        if id > g.total_count || g.total_count == 0 {
-            return Err(corrupt("DiskANN local node ID exceeds generation"));
-        }
-        // `native_local_id` is a u32 on disk, so the packed key needs the same
-        // bounded integer cast the schema CHECK enforces.
-        let local_id =
-            u32::try_from(id).map_err(|_| corrupt("DiskANN local node ID exceeds generation"))?;
-        // The retained SLOT_GRAPH_NODE statement has one SQL text, so the
-        // generation's exact adjacency bound is a parameter (`?2`) instead of
-        // baked text: a higher-degree generation reuses the same slot safely.
-        let physical_degree = g.build.physical_degree();
-        let max_adjacency = checked_product(physical_degree, 4, "adjacency")?;
-        // The DDL ceiling is the fixed `MAX_ADJACENCY_BYTES`; a generation's own
-        // bound must never exceed it, or the table could store a row the shadow
-        // table's CHECK rejects. `DiskAnnBuildParams::validate` already caps the
-        // degree, so this is the fail-closed cross-check of that invariant.
-        if max_adjacency > MAX_ADJACENCY_BYTES {
-            return Err(corrupt(
-                "DiskANN generation adjacency exceeds MAX_ADJACENCY_BYTES",
-            ));
-        }
+        let (local_id, physical_degree, max_adjacency) = self.graph_node_bounds(g, id)?;
         self.with_writer(
             SLOT_GRAPH_NODE,
             || graph_node_sql(self),
@@ -1661,6 +1665,53 @@ impl DiskAnnTable {
                 self.graph_node_row(g, id, physical_degree, max_adjacency, s)
             },
         )
+    }
+    /// The id cast and adjacency bounds every graph-node reader enforces.
+    ///
+    /// Shared by `read_graph_node` (writer slot) and `read_graph_node_with`
+    /// (query-pool slot) so one shape can never accept a node the other rejects.
+    fn graph_node_bounds(&self, g: &Generation, id: u64) -> Result<(u32, usize, usize)> {
+        if id > g.total_count || g.total_count == 0 {
+            return Err(corrupt("DiskANN local node ID exceeds generation"));
+        }
+        // `native_local_id` is a u32 on disk, so the packed key needs the same
+        // bounded integer cast the schema CHECK enforces.
+        let local_id =
+            u32::try_from(id).map_err(|_| corrupt("DiskANN local node ID exceeds generation"))?;
+        let physical_degree = g.build.physical_degree();
+        // The DDL ceiling is the fixed `MAX_ADJACENCY_BYTES`; a generation's own
+        // bound must never exceed it, or the table could store a row the shadow
+        // table's CHECK rejects. `DiskAnnBuildParams::validate` already caps the
+        // degree, so this is the fail-closed cross-check of that invariant.
+        let max_adjacency = checked_product(physical_degree, 4, "adjacency")?;
+        if max_adjacency > MAX_ADJACENCY_BYTES {
+            return Err(corrupt(
+                "DiskANN generation adjacency exceeds MAX_ADJACENCY_BYTES",
+            ));
+        }
+        Ok((local_id, physical_degree, max_adjacency))
+    }
+    /// Runs the exact `read_graph_node` projection on a caller-owned statement.
+    ///
+    /// The query-side `QSLOT_ROOT_NODE` reader owns its statement across
+    /// queries, so it cannot go through the writer slot; this entry binds the
+    /// same parameters and calls `graph_node_row` unchanged. The frozen-root
+    /// validation (role checks, vector bounds and `decode_u32_ids` adjacency
+    /// length/self-edge/duplicate checks) therefore runs on every exact-route
+    /// query, exactly as the scalar read does.
+    pub(crate) fn read_graph_node_with(
+        &self,
+        g: &Generation,
+        id: u64,
+        s: &mut Statement<'static>,
+    ) -> Result<GraphNodeRecord> {
+        let (local_id, physical_degree, max_adjacency) = self.graph_node_bounds(g, id)?;
+        s.bind_i64(1, pack_gen_key(g.generation_id, local_id)?)?;
+        // The retained statement has one SQL text, so the generation's exact
+        // adjacency bound is a parameter (`?2`) instead of baked text: a
+        // higher-degree generation reuses the same slot safely.
+        s.bind_i64(2, checked_id(max_adjacency as u64)?)?;
+        self.graph_node_row(g, id, physical_degree, max_adjacency, s)
     }
     fn graph_node_row(
         &self,
@@ -2719,22 +2770,52 @@ pub(crate) fn test_table(options: DiskAnnOptions) -> DiskAnnTable {
     let connection =
         unsafe { Connection::borrow(std::ptr::NonNull::<ffi::sqlite3>::dangling().as_ptr()) }
             .unwrap();
+    let space = NamedVectorSpace {
+        vector_name: "embedding".into(),
+        dim: 8,
+        distance_type: DistanceType::L2,
+        vector_type: VectorType::Float32,
+    };
+    // Same descriptor policy as the real constructor, so a test of the retained
+    // canonical bytes sees exactly what a live table holds (P3b).
+    let descriptor = descriptor(&space, &options);
+    let descriptor_bytes = serde_json::to_vec(&descriptor).expect("descriptor serializes");
     DiskAnnTable {
         connection,
         names: StorageNames::new("main", "v").unwrap(),
-        space: NamedVectorSpace {
-            vector_name: "embedding".into(),
-            dim: 8,
-            distance_type: DistanceType::L2,
-            vector_type: VectorType::Float32,
-        },
+        space,
         options,
-        descriptor: serde_json::Value::Null,
+        descriptor,
+        descriptor_bytes,
         vector_bytes: 32,
         writer: RefCell::new(WriterStatements::new()),
         query_stmts: RefCell::new(QueryStatements::new()),
         nav_cache: RefCell::new(None),
         nav_cache_in_use: Cell::new(false),
+    }
+}
+
+#[cfg(test)]
+mod descriptor_bytes_tests {
+    use super::*;
+
+    /// P3b: the retained bytes are exactly the serialization of the declared
+    /// descriptor, which is what lets the per-query check compare bytes and skip
+    /// the parse. Reading the stored copy back through the validator also proves
+    /// the two modules agree on the same canonical form.
+    #[test]
+    fn table_retains_the_canonical_descriptor_serialization() {
+        let table = test_table(DiskAnnOptions::default());
+        assert_eq!(
+            table.descriptor_bytes,
+            serde_json::to_vec(&table.descriptor).expect("descriptor serializes")
+        );
+        validate_descriptor(
+            &table.descriptor_bytes,
+            &table.descriptor,
+            Some(&table.descriptor_bytes),
+        )
+        .unwrap();
     }
 }
 

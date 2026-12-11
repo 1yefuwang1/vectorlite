@@ -858,12 +858,483 @@ pub(crate) fn test_statement() -> Statement<'static> {
     }
 }
 
+/// The in-process fake host API behind the statement, blob and query-pool tests.
+///
+/// Unit tests do not link SQLite, so this installs a fixture extension API for
+/// the whole test binary - the same pattern `ffi::tests` uses in a subprocess.
+/// Every unused entry is a presence-only placeholder that aborts if dispatched.
+///
+/// The statement mocks model one opaque VM per prepared statement:
+///
+/// * `prepare_v2` allocates a distinct opaque handle and records the VM a test
+///   queued with [`script_next`]: a scripted MEMUSED footprint, a REPREPARE
+///   counter and at most two scripted rows;
+/// * `stmt_status(MEMUSED)` reports the scripted footprint (falling back to the
+///   legacy [`STATUS_VALUE`] slot the statement-lifecycle tests still drive) and
+///   `stmt_status(REPREPARE)` reports the counter a scripted rebuild moves;
+/// * `step` walks the scripted rows and the `column_*` entries project the
+///   current one, so a caller such as `read_root_node` consumes a real graph-node
+///   row instead of a no-op closure;
+/// * `reset` rewinds the row cursor, and `finalize` counts the dispatch so a
+///   test can prove a taken statement is finalized exactly once.
+///
+/// The mocks never dereference a SQLite connection or statement and never free a
+/// handle: an allocated opaque handle stands in for a prepared VM, and each one
+/// is a deliberate one-byte test-process leak.
+#[cfg(test)]
+pub(crate) mod host_fixture {
+    use super::*;
+    use std::cell::{Cell, RefCell};
+    use std::collections::HashMap;
+    use std::os::raw::{c_char, c_void};
+    use std::sync::Once;
+
+    thread_local! {
+        pub(crate) static RESET_STATUS: Cell<c_int> = const { Cell::new(ffi::SQLITE_OK as c_int) };
+        pub(crate) static CLEAR_STATUS: Cell<c_int> = const { Cell::new(ffi::SQLITE_OK as c_int) };
+        pub(crate) static STATUS_VALUE: Cell<c_int> = const { Cell::new(0) };
+        pub(crate) static STATUS_OP: Cell<c_int> = const { Cell::new(-1) };
+        pub(crate) static STATUS_RESET_FLAG: Cell<c_int> = const { Cell::new(-1) };
+    }
+
+    /// One SQLite storage class in a scripted row.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub(crate) enum Value {
+        Null,
+        Int(i64),
+        Blob(Vec<u8>),
+    }
+
+    /// The scripted VM one fixture statement owns.
+    struct Vm {
+        /// Scripted MEMUSED footprint; `None` falls back to [`STATUS_VALUE`].
+        bytes: Option<usize>,
+        /// Transparent-rebuild counter (`SQLITE_STMTSTATUS_REPREPARE`).
+        reprepares: c_int,
+        /// Index of the row the next `step` of this read cycle answers.
+        next_row: usize,
+        rows: Vec<Vec<Value>>,
+        /// A transparent rebuild this VM performs on the first step of each read
+        /// cycle: the new MEMUSED footprint, which also moves the counter.
+        rebuild_on_step: Option<usize>,
+        rebuilt: bool,
+    }
+
+    thread_local! {
+        static VMS: RefCell<HashMap<usize, Vm>> = RefCell::new(HashMap::new());
+        static NEXT_ROWS: RefCell<Vec<Vec<Value>>> = const { RefCell::new(Vec::new()) };
+        static NEXT_BYTES: Cell<Option<usize>> = const { Cell::new(None) };
+        static NEXT_REPREPARES: Cell<c_int> = const { Cell::new(0) };
+        static NEXT_REBUILD: Cell<Option<usize>> = const { Cell::new(None) };
+        static PREPARED: Cell<usize> = const { Cell::new(0) };
+        static FINALIZED: Cell<usize> = const { Cell::new(0) };
+        static LAST_KEY: Cell<Option<usize>> = const { Cell::new(None) };
+    }
+
+    /// Queues the VM the next `prepare` on this thread hands out.
+    pub(crate) fn script_next(bytes: Option<usize>, reprepares: c_int, rows: Vec<Vec<Value>>) {
+        NEXT_BYTES.with(|slot| slot.set(bytes));
+        NEXT_REPREPARES.with(|slot| slot.set(reprepares));
+        NEXT_REBUILD.with(|slot| slot.set(None));
+        NEXT_ROWS.with(|queued| *queued.borrow_mut() = rows);
+    }
+
+    /// Makes the next prepared statement rebuild itself on its first step.
+    ///
+    /// SQLite may transparently recompile a statement while it steps; the mock
+    /// models that by replacing the MEASURED footprint and moving REPREPARE
+    /// exactly once per read cycle.
+    pub(crate) fn script_rebuild_on_step(bytes: usize) {
+        NEXT_REBUILD.with(|slot| slot.set(Some(bytes)));
+    }
+
+    /// Reports how many statements the fixture host prepared on this thread.
+    pub(crate) fn prepared_count() -> usize {
+        PREPARED.with(Cell::get)
+    }
+
+    /// Reports how many statements the fixture host finalized on this thread.
+    pub(crate) fn finalized_count() -> usize {
+        FINALIZED.with(Cell::get)
+    }
+
+    /// Zeroes the fixture's prepare/finalize counters.
+    pub(crate) fn reset_counts() {
+        PREPARED.with(|slot| slot.set(0));
+        FINALIZED.with(|slot| slot.set(0));
+    }
+
+    /// Re-scripts the statement the fixture host prepared most recently.
+    ///
+    /// A pool owns its retained statement, so a test that models an idle
+    /// transparent rebuild cannot borrow it: it names the most recent prepare
+    /// instead.
+    pub(crate) fn rebuild_last(bytes: usize) {
+        let Some(key) = LAST_KEY.with(Cell::get) else {
+            return;
+        };
+        VMS.with(|vms| {
+            if let Some(vm) = vms.borrow_mut().get_mut(&key) {
+                vm.bytes = Some(bytes);
+                vm.reprepares += 1;
+            }
+        });
+    }
+
+    unsafe extern "C" fn fixture_version() -> c_int {
+        3_020_000
+    }
+
+    unsafe extern "C" fn fixture_unused() {
+        std::process::abort();
+    }
+
+    unsafe extern "C" fn fixture_prepare(
+        _db: *mut ffi::sqlite3,
+        sql: *const c_char,
+        length: c_int,
+        statement: *mut *mut ffi::sqlite3_stmt,
+        tail: *mut *const c_char,
+    ) -> c_int {
+        // SAFETY: Connection::prepare supplies its writable output slots and the
+        // live NUL-terminated statement text; the mock only stores the opaque
+        // handle and reports the end of the single checked statement.
+        unsafe {
+            let handle = Box::into_raw(Box::new(0u8)).cast::<ffi::sqlite3_stmt>();
+            let vm = Vm {
+                bytes: NEXT_BYTES.with(Cell::get),
+                reprepares: NEXT_REPREPARES.with(Cell::get),
+                next_row: 0,
+                rows: NEXT_ROWS.with(|queued| std::mem::take(&mut *queued.borrow_mut())),
+                rebuild_on_step: NEXT_REBUILD.with(Cell::get),
+                rebuilt: false,
+            };
+            VMS.with(|vms| vms.borrow_mut().insert(handle as usize, vm));
+            LAST_KEY.with(|slot| slot.set(Some(handle as usize)));
+            NEXT_BYTES.with(|slot| slot.set(None));
+            NEXT_REPREPARES.with(|slot| slot.set(0));
+            NEXT_REBUILD.with(|slot| slot.set(None));
+            PREPARED.with(|slot| slot.set(slot.get() + 1));
+            *statement = handle;
+            let offset = usize::try_from(length)
+                .ok()
+                .and_then(|length| length.checked_sub(1))
+                .unwrap_or(0);
+            *tail = sql.add(offset);
+        }
+        ffi::SQLITE_OK as c_int
+    }
+
+    unsafe extern "C" fn fixture_finalize(_statement: *mut ffi::sqlite3_stmt) -> c_int {
+        FINALIZED.with(|slot| slot.set(slot.get() + 1));
+        ffi::SQLITE_OK as c_int
+    }
+
+    unsafe extern "C" fn fixture_reset(statement: *mut ffi::sqlite3_stmt) -> c_int {
+        let status = RESET_STATUS.with(Cell::get);
+        if status == ffi::SQLITE_OK as c_int {
+            VMS.with(|vms| {
+                if let Some(vm) = vms.borrow_mut().get_mut(&(statement as usize)) {
+                    vm.next_row = 0;
+                    vm.rebuilt = false;
+                }
+            });
+        }
+        status
+    }
+
+    unsafe extern "C" fn fixture_clear_bindings(_statement: *mut ffi::sqlite3_stmt) -> c_int {
+        CLEAR_STATUS.with(Cell::get)
+    }
+
+    unsafe extern "C" fn fixture_bind_int64(
+        _statement: *mut ffi::sqlite3_stmt,
+        _index: c_int,
+        _value: i64,
+    ) -> c_int {
+        ffi::SQLITE_OK as c_int
+    }
+
+    unsafe extern "C" fn fixture_stmt_status(
+        statement: *mut ffi::sqlite3_stmt,
+        op: c_int,
+        reset_flag: c_int,
+    ) -> c_int {
+        STATUS_OP.with(|slot| slot.set(op));
+        STATUS_RESET_FLAG.with(|slot| slot.set(reset_flag));
+        let key = statement as usize;
+        if op == ffi::SQLITE_STMTSTATUS_MEMUSED as c_int {
+            return VMS.with(|vms| match vms.borrow().get(&key).and_then(|vm| vm.bytes) {
+                Some(bytes) => c_int::try_from(bytes).unwrap_or(c_int::MAX),
+                None => STATUS_VALUE.with(Cell::get),
+            });
+        }
+        if op == ffi::SQLITE_STMTSTATUS_REPREPARE as c_int {
+            return VMS.with(|vms| vms.borrow().get(&key).map_or(0, |vm| vm.reprepares));
+        }
+        0
+    }
+
+    unsafe extern "C" fn fixture_step(statement: *mut ffi::sqlite3_stmt) -> c_int {
+        VMS.with(|vms| {
+            let mut vms = vms.borrow_mut();
+            let Some(vm) = vms.get_mut(&(statement as usize)) else {
+                return ffi::SQLITE_DONE as c_int;
+            };
+            if vm.next_row >= vm.rows.len() {
+                return ffi::SQLITE_DONE as c_int;
+            }
+            vm.next_row += 1;
+            if !vm.rebuilt {
+                if let Some(bytes) = vm.rebuild_on_step.take() {
+                    vm.bytes = Some(bytes);
+                    vm.reprepares += 1;
+                    vm.rebuilt = true;
+                }
+            }
+            ffi::SQLITE_ROW as c_int
+        })
+    }
+
+    /// Runs `action` against the row the statement is currently positioned on.
+    fn with_row<T>(
+        statement: *mut ffi::sqlite3_stmt,
+        action: impl FnOnce(&[Value]) -> T,
+    ) -> Option<T> {
+        VMS.with(|vms| {
+            let vms = vms.borrow();
+            let vm = vms.get(&(statement as usize))?;
+            if vm.next_row == 0 {
+                return None;
+            }
+            let row = vm.rows.get(vm.next_row - 1)?;
+            Some(action(row))
+        })
+    }
+
+    fn with_column<T>(
+        statement: *mut ffi::sqlite3_stmt,
+        column: c_int,
+        action: impl FnOnce(&Value) -> T,
+    ) -> Option<T> {
+        let column = usize::try_from(column).ok()?;
+        with_row(statement, |row| row.get(column).map(action)).flatten()
+    }
+
+    unsafe extern "C" fn fixture_column_count(statement: *mut ffi::sqlite3_stmt) -> c_int {
+        with_row(statement, |row| {
+            c_int::try_from(row.len()).unwrap_or(c_int::MAX)
+        })
+        .unwrap_or(0)
+    }
+
+    unsafe extern "C" fn fixture_column_type(
+        statement: *mut ffi::sqlite3_stmt,
+        column: c_int,
+    ) -> c_int {
+        with_column(statement, column, |value| match value {
+            Value::Null => ffi::SQLITE_NULL as c_int,
+            Value::Int(_) => ffi::SQLITE_INTEGER as c_int,
+            Value::Blob(_) => ffi::SQLITE_BLOB as c_int,
+        })
+        .unwrap_or(ffi::SQLITE_NULL as c_int)
+    }
+
+    unsafe extern "C" fn fixture_column_int64(
+        statement: *mut ffi::sqlite3_stmt,
+        column: c_int,
+    ) -> i64 {
+        with_column(statement, column, |value| match value {
+            Value::Int(value) => *value,
+            _ => 0,
+        })
+        .unwrap_or(0)
+    }
+
+    unsafe extern "C" fn fixture_column_blob(
+        statement: *mut ffi::sqlite3_stmt,
+        column: c_int,
+    ) -> *const c_void {
+        // The returned pointer belongs to the scripted row's own Vec. The caller
+        // copies it before any call that can re-script or step the VM, and
+        // growing the VM map never moves that Vec's heap buffer.
+        with_column(statement, column, |value| match value {
+            Value::Blob(bytes) => bytes.as_ptr().cast::<c_void>(),
+            _ => std::ptr::null(),
+        })
+        .unwrap_or(std::ptr::null())
+    }
+
+    unsafe extern "C" fn fixture_column_bytes(
+        statement: *mut ffi::sqlite3_stmt,
+        column: c_int,
+    ) -> c_int {
+        with_column(statement, column, |value| match value {
+            Value::Blob(bytes) => c_int::try_from(bytes.len()).unwrap_or(c_int::MAX),
+            _ => 0,
+        })
+        .unwrap_or(0)
+    }
+
+    unsafe extern "C" fn fixture_extended_errcode(_db: *mut ffi::sqlite3) -> c_int {
+        ffi::SQLITE_ERROR as c_int
+    }
+
+    /// Stands in for a host that denies an incremental-BLOB open (`SQLITE_AUTH`).
+    ///
+    /// SQLite's contract on a failed open is a NULL out-handle, so no closable
+    /// handle exists and every other blob stub must stay undispatched.
+    unsafe extern "C" fn fixture_blob_denied(
+        _db: *mut ffi::sqlite3,
+        _schema: *const c_char,
+        _table: *const c_char,
+        _column: *const c_char,
+        _rowid: ffi::sqlite3_int64,
+        _flags: c_int,
+        handle: *mut *mut ffi::sqlite3_blob,
+    ) -> c_int {
+        // SAFETY: open_blob_ro supplies this writable out slot and reads it once.
+        unsafe { handle.write(std::ptr::null_mut()) };
+        ffi::SQLITE_AUTH as c_int
+    }
+
+    unsafe extern "C" fn fixture_errmsg(_db: *mut ffi::sqlite3) -> *const c_char {
+        std::ptr::null()
+    }
+
+    #[allow(clippy::missing_transmute_annotations)]
+    fn fixture_table() -> ffi::sqlite3_api_routines {
+        // SAFETY: every field of sqlite3_api_routines is an optional function
+        // pointer; zero is the valid None representation for all of them.
+        let mut table: ffi::sqlite3_api_routines = unsafe { std::mem::zeroed() };
+        table.libversion_number = Some(fixture_version);
+        macro_rules! present {
+            ($($field:ident),+ $(,)?) => {$(
+                // SAFETY: the fixture installs this entry only so the required
+                // 3.20 prefix validation accepts the table. The placeholder is a
+                // correctly typed stand-in that aborts if it is ever dispatched.
+                table.$field = Some(unsafe {
+                    std::mem::transmute::<unsafe extern "C" fn(), _>(
+                        fixture_unused as unsafe extern "C" fn(),
+                    )
+                });
+            )+};
+        }
+        present!(
+            value_type,
+            value_bytes,
+            value_blob,
+            value_text,
+            value_int64,
+            value_pointer,
+            result_double,
+            result_null,
+            result_blob,
+            result_text,
+            result_error,
+            result_pointer,
+            malloc,
+            free,
+            declare_vtab,
+            vtab_config,
+            create_module_v2,
+            create_function_v2,
+            prepare_v2,
+            finalize,
+            reset,
+            clear_bindings,
+            bind_int64,
+            bind_blob,
+            bind_text,
+            bind_pointer,
+            context_db_handle,
+            user_data,
+            result_error_code,
+            step,
+            column_count,
+            column_type,
+            column_int64,
+            column_blob,
+            column_bytes,
+            column_text,
+            errmsg,
+            extended_errcode,
+            randomness,
+            changes,
+            stmt_status,
+        );
+        table.prepare_v2 = Some(fixture_prepare);
+        table.finalize = Some(fixture_finalize);
+        table.reset = Some(fixture_reset);
+        table.clear_bindings = Some(fixture_clear_bindings);
+        table.bind_int64 = Some(fixture_bind_int64);
+        table.stmt_status = Some(fixture_stmt_status);
+        table.step = Some(fixture_step);
+        table.column_count = Some(fixture_column_count);
+        table.column_type = Some(fixture_column_type);
+        table.column_int64 = Some(fixture_column_int64);
+        table.column_blob = Some(fixture_column_blob);
+        table.column_bytes = Some(fixture_column_bytes);
+        table.extended_errcode = Some(fixture_extended_errcode);
+        table.errmsg = Some(fixture_errmsg);
+        // The incremental-BLOB capability is one optional set: the open is
+        // denied, and every other routine aborts if a handle ever existed.
+        table.blob_open = Some(fixture_blob_denied);
+        macro_rules! absent_handle_routine {
+            ($field:ident) => {
+                // SAFETY: the fixture only needs a correctly typed non-null slot
+                // for capability discovery. The open is denied, so no handle can
+                // ever exist and this placeholder can never be dispatched.
+                table.$field = Some(unsafe {
+                    std::mem::transmute::<unsafe extern "C" fn(), _>(
+                        fixture_unused as unsafe extern "C" fn(),
+                    )
+                });
+            };
+        }
+        absent_handle_routine!(blob_reopen);
+        absent_handle_routine!(blob_read);
+        absent_handle_routine!(blob_bytes);
+        absent_handle_routine!(blob_close);
+        table
+    }
+
+    /// Installs the fixture extension API once for the whole test binary.
+    pub(crate) fn install() {
+        static INSTALL: Once = Once::new();
+        INSTALL.call_once(|| {
+            // Leaked deliberately: set_api retains this table for the rest of the
+            // test process, so it must outlive every statement created below.
+            let table = Box::leak(Box::new(fixture_table()));
+            // SAFETY: the leaked fixture table is readable for the rest of the
+            // process and every installed entry is a correctly typed mock.
+            let installed = unsafe { ffi::set_api(table) };
+            assert_eq!(installed, Ok(()));
+        });
+    }
+
+    /// A borrowed connection whose host pointer the mocks never dereference.
+    pub(crate) fn connection() -> Connection<'static> {
+        Connection {
+            db: NonNull::<ffi::sqlite3>::dangling(),
+            _lifetime: PhantomData,
+            _connection_local: PhantomData,
+        }
+    }
+
+    /// A VM-less statement for the inert retained-slot fixtures.
+    pub(crate) fn statement() -> Statement<'static> {
+        Statement {
+            pointer: None,
+            connection: connection(),
+            state: State::Ready,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::Cell;
-    use std::os::raw::c_char;
-    use std::sync::Once;
 
     #[test]
     fn identifier_quoting_keeps_schema_and_table_separate() {
@@ -997,242 +1468,11 @@ mod tests {
         assert_eq!(error.code, ffi::SQLITE_MISUSE as c_int);
     }
 
-    // --- fake host API for the statement lifecycle fixtures ---
-    //
-    // Unit tests do not link SQLite, so this installs a fixture extension API for
-    // the test binary, the same pattern ffi::tests uses. Every unused entry is a
-    // presence-only placeholder that aborts if dispatched; the mocks below never
-    // dereference a SQLite connection, statement or runtime, so an allocated
-    // opaque handle is enough to stand in for a prepared VM.
-
-    thread_local! {
-        static RESET_STATUS: Cell<c_int> = const { Cell::new(ffi::SQLITE_OK as c_int) };
-        static CLEAR_STATUS: Cell<c_int> = const { Cell::new(ffi::SQLITE_OK as c_int) };
-        static STATUS_VALUE: Cell<c_int> = const { Cell::new(0) };
-        static STATUS_OP: Cell<c_int> = const { Cell::new(-1) };
-        static STATUS_RESET_FLAG: Cell<c_int> = const { Cell::new(-1) };
-    }
-
-    unsafe extern "C" fn fixture_version() -> c_int {
-        3_020_000
-    }
-
-    unsafe extern "C" fn fixture_unused() {
-        std::process::abort();
-    }
-
-    /// Returns a distinct non-null opaque handle standing in for one prepared VM.
-    ///
-    /// The mocks never interpret the allocation as a real statement and the fake
-    /// finalize does not free it, so each handle is a one-byte test-process leak.
-    fn fixture_handle() -> *mut ffi::sqlite3_stmt {
-        Box::into_raw(Box::new(0u8)).cast::<ffi::sqlite3_stmt>()
-    }
-
-    unsafe extern "C" fn fixture_prepare(
-        _db: *mut ffi::sqlite3,
-        sql: *const c_char,
-        length: c_int,
-        statement: *mut *mut ffi::sqlite3_stmt,
-        tail: *mut *const c_char,
-    ) -> c_int {
-        // SAFETY: Connection::prepare supplies its writable output slots and the
-        // live NUL-terminated statement text; the mock only stores the opaque
-        // handle and reports the end of the single checked statement.
-        unsafe {
-            *statement = fixture_handle();
-            let offset = usize::try_from(length)
-                .ok()
-                .and_then(|length| length.checked_sub(1))
-                .unwrap_or(0);
-            *tail = sql.add(offset);
-        }
-        ffi::SQLITE_OK as c_int
-    }
-
-    unsafe extern "C" fn fixture_finalize(_statement: *mut ffi::sqlite3_stmt) -> c_int {
-        ffi::SQLITE_OK as c_int
-    }
-
-    unsafe extern "C" fn fixture_reset(_statement: *mut ffi::sqlite3_stmt) -> c_int {
-        RESET_STATUS.with(|status| status.get())
-    }
-
-    unsafe extern "C" fn fixture_clear_bindings(_statement: *mut ffi::sqlite3_stmt) -> c_int {
-        CLEAR_STATUS.with(|status| status.get())
-    }
-
-    unsafe extern "C" fn fixture_bind_int64(
-        _statement: *mut ffi::sqlite3_stmt,
-        _index: c_int,
-        _value: i64,
-    ) -> c_int {
-        ffi::SQLITE_OK as c_int
-    }
-
-    unsafe extern "C" fn fixture_stmt_status(
-        _statement: *mut ffi::sqlite3_stmt,
-        op: c_int,
-        reset_flag: c_int,
-    ) -> c_int {
-        STATUS_OP.with(|slot| slot.set(op));
-        STATUS_RESET_FLAG.with(|slot| slot.set(reset_flag));
-        if op == ffi::SQLITE_STMTSTATUS_MEMUSED as c_int {
-            STATUS_VALUE.with(|value| value.get())
-        } else {
-            0
-        }
-    }
-
-    unsafe extern "C" fn fixture_extended_errcode(_db: *mut ffi::sqlite3) -> c_int {
-        ffi::SQLITE_ERROR as c_int
-    }
-
-    /// Stands in for a host that denies an incremental-BLOB open (`SQLITE_AUTH`).
-    ///
-    /// SQLite's contract on a failed open is a NULL out-handle, so no closable
-    /// handle exists and every other blob stub must stay undispatched.
-    unsafe extern "C" fn fixture_blob_denied(
-        _db: *mut ffi::sqlite3,
-        _schema: *const c_char,
-        _table: *const c_char,
-        _column: *const c_char,
-        _rowid: ffi::sqlite3_int64,
-        _flags: c_int,
-        handle: *mut *mut ffi::sqlite3_blob,
-    ) -> c_int {
-        // SAFETY: open_blob_ro supplies this writable out slot and reads it once.
-        unsafe { handle.write(std::ptr::null_mut()) };
-        ffi::SQLITE_AUTH as c_int
-    }
-
-    unsafe extern "C" fn fixture_errmsg(_db: *mut ffi::sqlite3) -> *const c_char {
-        std::ptr::null()
-    }
-
-    #[allow(clippy::missing_transmute_annotations)]
-    fn fixture_table() -> ffi::sqlite3_api_routines {
-        // SAFETY: every field of sqlite3_api_routines is an optional function
-        // pointer; zero is the valid None representation for all of them.
-        let mut table: ffi::sqlite3_api_routines = unsafe { std::mem::zeroed() };
-        table.libversion_number = Some(fixture_version);
-        macro_rules! present {
-            ($($field:ident),+ $(,)?) => {$(
-                // SAFETY: the fixture installs this entry only so the required
-                // 3.20 prefix validation accepts the table. The placeholder is a
-                // correctly typed stand-in that aborts if it is ever dispatched.
-                table.$field = Some(unsafe {
-                    std::mem::transmute::<unsafe extern "C" fn(), _>(
-                        fixture_unused as unsafe extern "C" fn(),
-                    )
-                });
-            )+};
-        }
-        present!(
-            value_type,
-            value_bytes,
-            value_blob,
-            value_text,
-            value_int64,
-            value_pointer,
-            result_double,
-            result_null,
-            result_blob,
-            result_text,
-            result_error,
-            result_pointer,
-            malloc,
-            free,
-            declare_vtab,
-            vtab_config,
-            create_module_v2,
-            create_function_v2,
-            prepare_v2,
-            finalize,
-            reset,
-            clear_bindings,
-            bind_int64,
-            bind_blob,
-            bind_text,
-            bind_pointer,
-            context_db_handle,
-            user_data,
-            result_error_code,
-            step,
-            column_count,
-            column_type,
-            column_int64,
-            column_blob,
-            column_bytes,
-            column_text,
-            errmsg,
-            extended_errcode,
-            randomness,
-            changes,
-            stmt_status,
-        );
-        table.prepare_v2 = Some(fixture_prepare);
-        table.finalize = Some(fixture_finalize);
-        table.reset = Some(fixture_reset);
-        table.clear_bindings = Some(fixture_clear_bindings);
-        table.bind_int64 = Some(fixture_bind_int64);
-        table.stmt_status = Some(fixture_stmt_status);
-        table.extended_errcode = Some(fixture_extended_errcode);
-        table.errmsg = Some(fixture_errmsg);
-        // The incremental-BLOB capability is one optional set: the open is
-        // denied, and every other routine aborts if a handle ever existed.
-        table.blob_open = Some(fixture_blob_denied);
-        macro_rules! absent_handle_routine {
-            ($field:ident) => {
-                // SAFETY: the fixture only needs a correctly typed non-null slot
-                // for capability discovery. The open is denied, so no handle can
-                // ever exist and this placeholder can never be dispatched.
-                table.$field = Some(unsafe {
-                    std::mem::transmute::<unsafe extern "C" fn(), _>(
-                        fixture_unused as unsafe extern "C" fn(),
-                    )
-                });
-            };
-        }
-        absent_handle_routine!(blob_reopen);
-        absent_handle_routine!(blob_read);
-        absent_handle_routine!(blob_bytes);
-        absent_handle_routine!(blob_close);
-        table
-    }
-
-    fn install_fixture_api() {
-        static INSTALL: Once = Once::new();
-        INSTALL.call_once(|| {
-            // Leaked deliberately: set_api retains this table for the rest of the
-            // test process, so it must outlive every statement created below.
-            let table = Box::leak(Box::new(fixture_table()));
-            // SAFETY: the leaked fixture table is readable for the rest of the
-            // process and every installed entry is a correctly typed mock.
-            let installed = unsafe { ffi::set_api(table) };
-            assert_eq!(installed, Ok(()));
-        });
-    }
-
-    fn fixture_connection() -> Connection<'static> {
-        Connection {
-            db: NonNull::<ffi::sqlite3>::dangling(),
-            _lifetime: PhantomData,
-            _connection_local: PhantomData,
-        }
-    }
-
-    fn fixture_statement(
-        pointer: Option<NonNull<ffi::sqlite3_stmt>>,
-        state: State,
-    ) -> Statement<'static> {
-        Statement {
-            pointer,
-            connection: fixture_connection(),
-            state,
-        }
-    }
-
+    use super::host_fixture::{
+        connection as fixture_connection, install as install_fixture_api,
+        statement as fixture_statement, CLEAR_STATUS, RESET_STATUS, STATUS_OP, STATUS_RESET_FLAG,
+        STATUS_VALUE,
+    };
     #[test]
     fn blob_handle_falls_back_on_host_denial_and_guards_poisoned_handles() {
         install_fixture_api();
@@ -1390,7 +1630,7 @@ mod tests {
 
         // memory_used: unknown for a consumed statement, and a zero report is
         // normalized to unknown instead of being mistaken for a free reader.
-        assert_eq!(fixture_statement(None, State::Ready).memory_used(), None);
+        assert_eq!(fixture_statement().memory_used(), None);
         STATUS_VALUE.with(|value| value.set(4096));
         assert_eq!(clearing.memory_used(), Some(4096));
         assert_eq!(
