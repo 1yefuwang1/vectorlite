@@ -12,14 +12,17 @@ if(BUILD_TESTING)
     find_package(GTest CONFIG REQUIRED)
     include(GoogleTest)
     add_executable(ops_test ops_test.cpp)
-    target_link_libraries(ops_test PRIVATE ops GTest::gtest GTest::gtest_main)
+    # GTest::gtest_main already carries GTest::gtest in its interface, so listing
+    # both puts libgtest.a on the link line twice and Apple's ld warns.
+    target_link_libraries(ops_test PRIVATE ops GTest::gtest_main)
     gtest_discover_tests(ops_test)
 endif()
 
 if(VECTORLITE_BUILD_BENCHMARKS)
     find_package(benchmark CONFIG REQUIRED)
     add_executable(ops_benchmark ops_benchmark.cpp)
-    target_link_libraries(ops_benchmark PRIVATE ops benchmark::benchmark benchmark::benchmark_main)
+    # benchmark::benchmark_main already carries benchmark::benchmark.
+    target_link_libraries(ops_benchmark PRIVATE ops benchmark::benchmark_main)
 endif()
 
 if(MSVC)

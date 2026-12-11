@@ -346,9 +346,25 @@ pub(crate) fn descriptor(space: &NamedVectorSpace, options: &DiskAnnOptions) -> 
     })
 }
 
-pub(crate) fn validate_descriptor(bytes: &[u8], expected: &serde_json::Value) -> Result<()> {
+/// Validates a stored descriptor against the virtual-table declaration.
+///
+/// `canonical` is the retained canonical serialization of `expected` (P3b),
+/// produced once when the table was opened. A byte-equal stored descriptor
+/// returns before the JSON parse. The `MAX_DESCRIPTOR_BYTES` bound is checked
+/// first, so the "too large" error class never depends on the equality test, and
+/// any length or byte difference falls through to the unchanged value
+/// comparison below - a valid but differently-serialized descriptor is still
+/// accepted, and every existing mismatch diagnostic is preserved.
+pub(crate) fn validate_descriptor(
+    bytes: &[u8],
+    expected: &serde_json::Value,
+    canonical: Option<&[u8]>,
+) -> Result<()> {
     if bytes.len() > MAX_DESCRIPTOR_BYTES {
         return Err(corrupt("DiskANN descriptor is too large"));
+    }
+    if canonical == Some(bytes) {
+        return Ok(());
     }
     let actual: serde_json::Value =
         serde_json::from_slice(bytes).map_err(|_| corrupt("DiskANN descriptor is invalid JSON"))?;
@@ -584,18 +600,25 @@ mod tests {
         let options = DiskAnnOptions::default();
         let expected = descriptor(&space(DistanceType::Cosine), &options);
         let bytes = serde_json::to_vec(&expected).unwrap();
-        validate_descriptor(&bytes, &expected).unwrap();
-        assert!(
-            validate_descriptor(&bytes, &descriptor(&space(DistanceType::L2), &options)).is_err()
-        );
+        validate_descriptor(&bytes, &expected, None).unwrap();
+        assert!(validate_descriptor(
+            &bytes,
+            &descriptor(&space(DistanceType::L2), &options),
+            None
+        )
+        .is_err());
         let mut changed = options.clone();
         changed.cache_bytes *= 2;
+        assert!(validate_descriptor(
+            &bytes,
+            &descriptor(&space(DistanceType::Cosine), &changed),
+            None
+        )
+        .is_err());
+        assert!(validate_descriptor(b"not-json", &expected, None).is_err());
         assert!(
-            validate_descriptor(&bytes, &descriptor(&space(DistanceType::Cosine), &changed))
-                .is_err()
+            validate_descriptor(&vec![b' '; MAX_DESCRIPTOR_BYTES + 1], &expected, None).is_err()
         );
-        assert!(validate_descriptor(b"not-json", &expected).is_err());
-        assert!(validate_descriptor(&vec![b' '; MAX_DESCRIPTOR_BYTES + 1], &expected).is_err());
         assert_eq!(expected["adapter_version"], "0.60");
         assert_eq!(FORMAT_VERSION, 7);
         assert_eq!(expected["format_version"], 7);
@@ -609,9 +632,12 @@ mod tests {
             descriptor(&space(DistanceType::Cosine), &sq8)["options"]["quantization"],
             "sq8"
         );
-        assert!(
-            validate_descriptor(&bytes, &descriptor(&space(DistanceType::Cosine), &sq8)).is_err()
-        );
+        assert!(validate_descriptor(
+            &bytes,
+            &descriptor(&space(DistanceType::Cosine), &sq8),
+            None
+        )
+        .is_err());
         for mode in [
             QuantizationMode::Auto,
             QuantizationMode::None,
@@ -632,25 +658,34 @@ mod tests {
         assert_eq!(expected["normalize"], true);
         let mut obsolete = expected.clone();
         obsolete["format_version"] = serde_json::json!(1);
-        assert!(validate_descriptor(&serde_json::to_vec(&obsolete).unwrap(), &expected).is_err());
+        assert!(
+            validate_descriptor(&serde_json::to_vec(&obsolete).unwrap(), &expected, None).is_err()
+        );
         obsolete = expected.clone();
         obsolete["format_version"] = serde_json::json!(2);
-        assert!(validate_descriptor(&serde_json::to_vec(&obsolete).unwrap(), &expected).is_err());
+        assert!(
+            validate_descriptor(&serde_json::to_vec(&obsolete).unwrap(), &expected, None).is_err()
+        );
         // The unreleased Format 6 layout is rejected fail-closed: its descriptor
         // carries format_version 6 and no per-generation build parameters.
         for version in [5, 6] {
             obsolete = expected.clone();
             obsolete["format_version"] = serde_json::json!(version);
-            let error = validate_descriptor(&serde_json::to_vec(&obsolete).unwrap(), &expected)
-                .expect_err("an older layout version must fail closed");
+            let error =
+                validate_descriptor(&serde_json::to_vec(&obsolete).unwrap(), &expected, None)
+                    .expect_err("an older layout version must fail closed");
             assert_eq!(error.code, ffi::SQLITE_CORRUPT as i32);
         }
         obsolete = expected.clone();
         obsolete["maintenance"] = serde_json::json!("drop-deleted-neighbors");
-        assert!(validate_descriptor(&serde_json::to_vec(&obsolete).unwrap(), &expected).is_err());
+        assert!(
+            validate_descriptor(&serde_json::to_vec(&obsolete).unwrap(), &expected, None).is_err()
+        );
         obsolete = expected.clone();
         obsolete["atomic_write_protocol"] = serde_json::json!("guard-v1");
-        assert!(validate_descriptor(&serde_json::to_vec(&obsolete).unwrap(), &expected).is_err());
+        assert!(
+            validate_descriptor(&serde_json::to_vec(&obsolete).unwrap(), &expected, None).is_err()
+        );
         // The unreleased v1 tagged-slab descriptor carries no layout key and is
         // rejected with its own fail-closed diagnostic.
         let mut tagged = expected.clone();
@@ -658,14 +693,60 @@ mod tests {
             .as_object_mut()
             .expect("descriptor object")
             .remove("quantization_layout");
-        let error = validate_descriptor(&serde_json::to_vec(&tagged).unwrap(), &expected)
+        let error = validate_descriptor(&serde_json::to_vec(&tagged).unwrap(), &expected, None)
             .expect_err("a tagged-slab descriptor must fail closed");
         assert!(error.message.contains("quantization layout"), "{error}");
         let mut wrong = expected.clone();
         wrong["quantization_layout"] = serde_json::json!("v1-tagged");
-        let error = validate_descriptor(&serde_json::to_vec(&wrong).unwrap(), &expected)
+        let error = validate_descriptor(&serde_json::to_vec(&wrong).unwrap(), &expected, None)
             .expect_err("an unknown quantization layout must fail closed");
         assert!(error.message.contains("quantization layout"), "{error}");
+    }
+
+    /// P3b: retained canonical bytes short-circuit the parse on exact equality.
+    #[test]
+    fn canonical_descriptor_bytes_short_circuit_without_changing_the_validator() {
+        let options = DiskAnnOptions::default();
+        let expected = descriptor(&space(DistanceType::Cosine), &options);
+        let canonical = serde_json::to_vec(&expected).unwrap();
+        // 1. Byte-identical. The deliberately unrelated `expected` proves the
+        // equality branch returns before parsing: the full validator would
+        // reject this pair, so a parse here would fail the assertion.
+        validate_descriptor(
+            &canonical,
+            &serde_json::json!({"unrelated": true}),
+            Some(&canonical),
+        )
+        .unwrap();
+        validate_descriptor(&canonical, &expected, Some(&canonical)).unwrap();
+        // 2. A valid descriptor serialized differently (pretty-printed, same
+        // value) is still accepted: the byte comparison misses and the existing
+        // parse path decides.
+        let pretty = serde_json::to_vec_pretty(&expected).unwrap();
+        assert_ne!(pretty, canonical);
+        validate_descriptor(&pretty, &expected, Some(&canonical)).unwrap();
+        // 3. Invalid JSON still fails with the unchanged error class and message.
+        let error = validate_descriptor(b"not-json", &expected, Some(&canonical))
+            .expect_err("invalid JSON must fail even with retained canonical bytes");
+        assert_eq!(error.code, ffi::SQLITE_CORRUPT as i32);
+        assert_eq!(error.message, "DiskANN descriptor is invalid JSON");
+        // The length bound runs before the byte comparison, so an oversized
+        // payload keeps its own "too large" class.
+        let oversized = vec![b' '; MAX_DESCRIPTOR_BYTES + 1];
+        let error = validate_descriptor(&oversized, &expected, Some(&canonical))
+            .expect_err("an oversized descriptor must fail before any comparison");
+        assert_eq!(error.code, ffi::SQLITE_CORRUPT as i32);
+        assert_eq!(error.message, "DiskANN descriptor is too large");
+        // A valid but different descriptor still hits the mismatch diagnostic,
+        // so the fast path never masks a real change.
+        let other = serde_json::to_vec(&descriptor(&space(DistanceType::L2), &options)).unwrap();
+        let error = validate_descriptor(&other, &expected, Some(&canonical))
+            .expect_err("a different declared descriptor must still be rejected");
+        assert_eq!(error.code, ffi::SQLITE_CORRUPT as i32);
+        assert_eq!(
+            error.message,
+            "DiskANN descriptor does not match the virtual-table declaration"
+        );
     }
 
     #[test]
