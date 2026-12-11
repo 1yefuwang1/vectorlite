@@ -117,3 +117,65 @@ VECTORLITE_ARTIFACT=$PWD/build/release/vectorlite/vectorlite.dylib \
 - The diagnostic **T2 P1-only checkpoint** required by the plan was **not captured** after
   integration, so the integrated gain is not attributed to T2 alone; it is recorded as missing rather
   than estimated.
+
+## Linux x86-64 reproduction
+
+This section addresses the macOS-only limitation above: it repeats the predeclared paired protocol on
+a Linux x86-64 host with independently built baseline and candidate artifacts.
+
+- **Host:** `Linux grok-bot-vm-564675171 6.12.115+ #1 SMP PREEMPT_DYNAMIC Wed Dec 9 19:46:16 UTC 2026
+  x86_64 GNU/Linux`, 8 logical CPUs.
+- **Baseline artifact:** built from commit `faaba326b0f74d71f055f3576acdf1cff62016a2` in a separate
+  worktree (`/tmp/vl-baseline`), sha256
+  `5446c5898be9b90cb86327939af4ddc646a7c9c8194349c7877763583b11abfa`.
+- **Candidate artifact:** built from `perf/query-hot-path-batching` at
+  `0f41a26a38850fbabd1e7ef26923d94aa5b460bf`, sha256
+  `b7f14aea39b23b3adbad836e981b59be110e5b888cf7f9b37c3700d9d5c7c2ab`.
+- **Toolchain:** rustc 1.100.1 (20ddd0171 2026-11-25); CPython 3.14.10 (the interpreter used) with
+  in-process SQLite 3.54.1; CMake 4.5.1; Ninja 1.13.2; GCC/G++ 14.2.0 (Debian 14.2.0-19).
+- **Harness:** `benchmark/query_hot_path/ab_benchmark.py`, five interleaved A/B pairs, median of
+  per-pair p50s, `k=10`, `cache_size=-65536`, `synchronous=FULL`, `mmap_size=0`, rotating query
+  vectors after 100 warm-ups, 300 measured repetitions per child. Raw JSON is outside the repository
+  at `/tmp/ab-20k.json` and `/tmp/ab-100k.json`.
+- **Commands:** both trees were configured for Ninja Release (the candidate with `cmake --preset
+  release`, the baseline with the same settings and the pinned vcpkg toolchain) and built with
+  `cmake --build build/release -j8`; fixtures and comparisons were run with
+  `/home/box/.local/bin/python3.14`:
+
+```bash
+python3.14 benchmark/query_hot_path/ab_benchmark.py build --db /tmp/f20k.db \
+    --n 20000 --dim 128 --extension build/release/vectorlite/vectorlite.so
+python3.14 benchmark/query_hot_path/ab_benchmark.py build --db /tmp/f100k.db \
+    --n 100000 --dim 128 --extension build/release/vectorlite/vectorlite.so
+python3.14 benchmark/query_hot_path/ab_benchmark.py compare --db /tmp/f20k.db \
+    --baseline /tmp/vl-baseline/build/release/vectorlite/vectorlite.so \
+    --candidate build/release/vectorlite/vectorlite.so \
+    --cells unfiltered_L100,unfiltered_L64,exact_rowid,exact_512,small_in,empty_route --pairs 5
+# same compare command with --db /tmp/f100k.db
+```
+
+### 20k x 128D Linux
+
+| Cell | Baseline p50 | Candidate p50 | Delta | `rows_identical` |
+|---|---:|---:|---:|---|
+| unfiltered L=100 | 0.7716 ms | 0.5150 ms | **-33.3 %** | true |
+| unfiltered L=64 | 0.5894 ms | 0.3968 ms | -32.7 % | true |
+| exact `rowid = 1` | 0.0355 ms | 0.0196 ms | -44.7 % | true |
+| exact 512-id `IN` | 1.0049 ms | 1.0313 ms | +2.6 % | true |
+| small `IN` (10 ids) | 0.1015 ms | 0.0763 ms | -24.8 % | true |
+| empty route | 0.0327 ms | 0.0168 ms | -48.6 % | true |
+
+### 100k x 128D Linux
+
+| Cell | Baseline p50 | Candidate p50 | Delta | `rows_identical` |
+|---|---:|---:|---:|---|
+| unfiltered L=100 | 0.9951 ms | 0.7169 ms | **-28.0 %** | true |
+| unfiltered L=64 | 0.7130 ms | 0.5062 ms | -29.0 % | true |
+| exact `rowid = 1` | 0.0315 ms | 0.0185 ms | -41.4 % | true |
+| exact 512-id `IN` | 1.0441 ms | 1.0576 ms | +1.3 % | true |
+| small `IN` (10 ids) | 0.1046 ms | 0.0790 ms | -24.4 % | true |
+| empty route | 0.0307 ms | 0.0164 ms | -46.7 % | true |
+
+Linux gate evaluation: the primary metric is met on both fixtures (-33.3 % and -28.0 % at L=100);
+no cell is >= 7 % slower (the worst is the 20k 512-id exact cell at +2.6 %); and ordered
+`(rowid, f32-bits)` rows are identical in every cell and on every pair.
