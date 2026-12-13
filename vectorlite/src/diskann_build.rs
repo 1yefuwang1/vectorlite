@@ -52,6 +52,22 @@ use sha2::{Digest, Sha256};
 mod memory_reader;
 use memory_reader::MemoryStorage;
 
+#[cfg(feature = "memtrace")]
+#[path = "diskann_build/memtrace.rs"]
+mod memtrace;
+#[cfg(not(feature = "memtrace"))]
+mod memtrace {
+    pub(crate) const PHASE_MEDOID: usize = 1;
+    pub(crate) const PHASE_INSERT: usize = 2;
+    pub(crate) const PHASE_PRUNE: usize = 3;
+    pub(crate) const PHASE_EXTRACT: usize = 4;
+    pub(crate) const PHASE_RELABEL: usize = 5;
+    pub(crate) const PHASE_QUANTIZE: usize = 6;
+    pub(crate) const PHASE_HANDOFF: usize = 7;
+    pub(crate) fn begin() {}
+    pub(crate) fn enter(_phase: usize) {}
+}
+
 use crate::{
     diskann_quant::{
         resolve_quantizer_plan, train_and_encode, EffectiveQuantizer, QuantizedArtifact,
@@ -550,6 +566,24 @@ pub struct BuildStats {
     pub prune_time: Duration,
     pub extract_time: Duration,
     pub total_time: Duration,
+    #[cfg(feature = "memtrace")]
+    pub memory_trace: Option<memtrace::Trace>,
+}
+impl BuildStats {
+    /// Statistics JSON extension for `memtrace`; absent unless the feature was
+    /// enabled at compile time, so the normal control JSON shape is unchanged.
+    pub fn memory_trace_json(&self) -> Option<serde_json::Value> {
+        #[cfg(feature = "memtrace")]
+        {
+            self.memory_trace
+                .as_ref()
+                .map(|trace| serde_json::to_value(trace).expect("memtrace JSON serialization"))
+        }
+        #[cfg(not(feature = "memtrace"))]
+        {
+            None
+        }
+    }
 }
 
 /// Immutable CSR in native order, including frozen root N for nonempty inputs.
@@ -1047,6 +1081,7 @@ where
     S: for<'a> InsertStrategy<'a, NativeProvider, &'a [f32]> + PruneStrategy<NativeProvider>,
 {
     let started = Instant::now();
+    memtrace::begin();
     let native_config = config.native_config()?;
     if snapshot.dimension != config.dimension || snapshot.metric != config.metric {
         return Err(BuildError::InvalidInput(
@@ -1086,6 +1121,10 @@ where
         result.topology_digest = result.calculate_topology_digest();
         result.stats.retained_bytes = result.retained_bytes()?;
         result.stats.total_time = started.elapsed();
+        #[cfg(feature = "memtrace")]
+        {
+            result.stats.memory_trace = Some(memtrace::snapshot());
+        }
         result.validate()?;
         return Ok(result);
     }
@@ -1124,6 +1163,10 @@ where
     let mut result = thread.join().map_err(|_| BuildError::NativePanic)??;
     result.stats.coordinator_joined = true;
     result.stats.total_time = started.elapsed();
+    #[cfg(feature = "memtrace")]
+    {
+        result.stats.memory_trace = Some(memtrace::snapshot());
+    }
     Ok(result)
 }
 async fn compute<S>(
@@ -1174,6 +1217,7 @@ where
     )?;
     let medoid_start = Instant::now();
     cancellation.check()?;
+    memtrace::enter(memtrace::PHASE_MEDOID);
     let mut rng = create_rnd_from_optional_seed(Some(config.seed));
     let native_medoid = find_medoid_with_sampling::<f32, _>(
         MemoryStorage::KEY,
@@ -1216,6 +1260,7 @@ where
     drop(medoid);
 
     let insert_start = Instant::now();
+    memtrace::enter(memtrace::PHASE_INSERT);
     for id in 0..population {
         cancellation.check()?;
         let start = id as usize * config.dimension;
@@ -1234,6 +1279,7 @@ where
     }
     cancellation.check()?;
     let prune_start = Instant::now();
+    memtrace::enter(memtrace::PHASE_PRUNE);
     index
         .prune_range(&strategy, &context, 0..end)
         .await
@@ -1243,6 +1289,7 @@ where
     cancellation.check()?;
 
     let extract_start = Instant::now();
+    memtrace::enter(memtrace::PHASE_EXTRACT);
     let mut offsets = reserved_vec(add(end as usize, 1)?)?;
     offsets.push(0);
     let mut neighbors = reserved_vec(mul(end as usize, config.max_degree)?)?;
@@ -1290,6 +1337,7 @@ where
     let medoid_ordinal = u32::try_from(medoid_id).map_err(|_| overflow())?;
     // D8: deterministic breadth-first relabeling from the native medoid, then gather
     // the snapshot in exactly that order for quantizer training and code encoding.
+    memtrace::enter(memtrace::PHASE_RELABEL);
     let (source_ordinals, offsets, neighbors) =
         bfs_relabel(population, medoid_ordinal, &offsets, &neighbors)?;
     let mut ordered = reserved_vec(mul(population as usize, config.dimension)?)?;
@@ -1297,17 +1345,21 @@ where
         let start = source as usize * config.dimension;
         ordered.extend_from_slice(&input[start..start + config.dimension]);
     }
-    let quantized = train_and_encode(
-        &ordered,
-        population as usize,
-        config.dimension,
-        config.metric,
-        config.quantization,
-        config.seed,
-        &cancellation,
-    )?;
+    let quantized = {
+        memtrace::enter(memtrace::PHASE_QUANTIZE);
+        train_and_encode(
+            &ordered,
+            population as usize,
+            config.dimension,
+            config.metric,
+            config.quantization,
+            config.seed,
+            &cancellation,
+        )?
+    };
     drop(ordered);
     drop(input);
+    memtrace::enter(memtrace::PHASE_HANDOFF);
     let mut result = OwnedTopology {
         config_digest: config.digest(),
         config,

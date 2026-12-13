@@ -1,0 +1,216 @@
+#!/usr/bin/env python3
+"""Single-operation DiskANN build driver for memory/wall-clock measurement.
+
+This is deliberately independent of benchmark/diskann_benchmark.py and
+benchmark/real_corpus_benchmark.py. It only drives the public control/scalar SQL
+surface and reads the resulting candidate rows for byte-identity evidence.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import sqlite3
+import struct
+import sys
+import time
+
+import numpy as np
+
+TABLE = "t"
+BUDGET = 2 * 1024 * 1024 * 1024
+
+
+def quote(name: str) -> str:
+    return '"' + name.replace('"', '""') + '"'
+
+
+def connect(path: Path, extension: Path) -> sqlite3.Connection:
+    db = sqlite3.connect(str(path), isolation_level=None, timeout=60)
+    db.execute("PRAGMA journal_mode=WAL")
+    db.execute("PRAGMA synchronous=OFF")
+    db.execute("PRAGMA cache_size=-8192")
+    db.execute("PRAGMA mmap_size=0")
+    db.enable_load_extension(True)
+    db.load_extension(str(extension))
+    db.enable_load_extension(False)
+    return db
+
+
+def create(args: argparse.Namespace) -> None:
+    path = Path(args.db)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.exists():
+        path.unlink()
+    for suffix in ("-wal", "-shm"):
+        Path(str(path) + suffix).unlink(missing_ok=True)
+    base = np.load(Path(args.dataset) / "base.npy", mmap_mode="r")
+    meta = json.loads((Path(args.dataset) / "meta.json").read_text())
+    n, dim = base.shape
+    if n != meta["n"] or dim != meta["dim"]:
+        raise SystemExit(f"dataset shape {base.shape} disagrees with meta {meta}")
+    db = connect(path, Path(args.extension))
+    try:
+        metric = args.metric
+        db.execute(
+            f"CREATE VIRTUAL TABLE {quote(TABLE)} USING vectorlite("
+            f"e float32[{dim}] {metric}, diskann(degree={args.degree}, "
+            f"build_list_size={args.build_list_size}, alpha={args.alpha}, "
+            f"cache_bytes=67108864, quantization={args.quantization}))"
+        )
+        insert = f"INSERT INTO {quote(TABLE)}(rowid,e) VALUES(?,?)"
+        started = time.monotonic()
+        for start in range(0, n, args.chunk):
+            end = min(n, start + args.chunk)
+            raw = np.ascontiguousarray(base[start:end], dtype="<f4").tobytes()
+            rows = [(start + i, raw[i * dim * 4:(i + 1) * dim * 4]) for i in range(end - start)]
+            db.execute("BEGIN")
+            db.executemany(insert, rows)
+            db.execute("COMMIT")
+        db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        print(json.dumps({"database": str(path), "rows": n, "dim": dim, "seconds": time.monotonic() - started}))
+    finally:
+        db.close()
+
+
+def control(db: sqlite3.Connection, operation: str, options: dict | None = None) -> None:
+    db.execute(
+        f"INSERT INTO {quote(TABLE)}(operation,path) VALUES(?,?)",
+        (operation, json.dumps({} if options is None else options)),
+    )
+
+
+def status(db: sqlite3.Connection) -> dict:
+    return json.loads(db.execute("SELECT vectorlite_index_status('main',?)", (TABLE,)).fetchone()[0])
+
+
+def copy_db(source: Path, target: Path) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    for suffix in ("", "-wal", "-shm"):
+        Path(str(target) + suffix).unlink(missing_ok=True)
+    shutil.copy2(source, target)
+
+
+def hash_columns(hasher: hashlib._Hash, values) -> None:
+    for value in values:
+        if value is None:
+            hasher.update(b"\xff" * 8)
+        elif isinstance(value, int):
+            hasher.update(struct.pack("<q", value))
+        elif isinstance(value, float):
+            hasher.update(struct.pack("<d", value))
+        else:
+            raw = bytes(value)
+            hasher.update(struct.pack("<Q", len(raw)))
+            hasher.update(raw)
+
+
+def build(args: argparse.Namespace) -> None:
+    base = Path(args.base_db)
+    run = Path(args.run_db)
+    copy_db(base, run)
+    db = connect(run, Path(args.extension))
+    result: dict = {"dataset": args.name, "extension": args.extension}
+    try:
+        control(db, "index_prepare", {})
+        job = status(db)["current_job"]
+        while job["phase"] == 0:
+            control(db, "index_snapshot_step", {"job_id": job["job_id"], "fence": job["fence"], "max_records": 256, "max_bytes": 64 * 1024 * 1024})
+            job = status(db)["current_job"]
+        if job["phase"] != 1:
+            raise RuntimeError(f"unexpected phase after snapshot: {job['phase']}")
+        control(db, "index_claim_build", {"job_id": job["job_id"], "fence": job["fence"]})
+        started = time.monotonic()
+        candidate = json.loads(db.execute(
+            "SELECT vectorlite_index_build('main',?,?)",
+            (TABLE, json.dumps({"job_id": job["job_id"], "fence": job["fence"], "memory_budget_bytes": args.budget})),
+        ).fetchone()[0])
+        wall = time.monotonic() - started
+        result["candidate"] = candidate
+        result["wall_seconds"] = wall
+        generation = job["generation_id"]
+        total_units = candidate["total_units"]
+        while True:
+            row = db.execute("SELECT import_cursor FROM t_diskann_jobs WHERE job_id=?", (job["job_id"],)).fetchone()
+            if row[0] >= total_units:
+                break
+            control(db, "index_import_step", {"job_id": job["job_id"], "fence": job["fence"], "candidate_token": candidate["candidate_token"], "max_records": 256, "max_bytes": 64 * 1024 * 1024})
+        graph = hashlib.sha256()
+        offsets = hashlib.sha256()
+        offsets.update(struct.pack("<Q", 0))
+        count = 0
+        total_edges = 0
+        cursor = db.execute(
+            "SELECT native_local_id,entry_id,public_rowid,state,neighbors,vector FROM t_diskann_graph_nodes WHERE generation_id=? ORDER BY native_local_id",
+            (generation,),
+        )
+        while True:
+            rows = cursor.fetchmany(1024)
+            if not rows:
+                break
+            for local, entry, public, state, neighbors, vector in rows:
+                hash_columns(graph, (local, entry, public, state, neighbors, vector))
+                total_edges += len(neighbors) // 4
+                offsets.update(struct.pack("<Q", total_edges))
+                count += 1
+        result["graph_count"] = count
+        result["graph_sha256"] = graph.hexdigest()
+        result["offsets_sha256"] = offsets.hexdigest()
+        source = hashlib.sha256()
+        for (ordinal,) in db.execute(
+            "SELECT m.ordinal FROM t_diskann_graph_nodes g JOIN t_diskann_snapshot_map m ON m.entry_id=g.entry_id WHERE g.generation_id=? ORDER BY g.native_local_id",
+            (generation,),
+        ):
+            source.update(struct.pack("<q", ordinal))
+        result["source_ordinals_sha256"] = source.hexdigest()
+        slabs = hashlib.sha256()
+        slab_count = 0
+        for slab_id, payload in db.execute(
+            "SELECT slab_id,payload FROM t_diskann_generation_codes WHERE generation_id=? ORDER BY slab_id",
+            (generation,),
+        ):
+            slabs.update(struct.pack("<q", slab_id))
+            hash_columns(slabs, (payload,))
+            slab_count += 1
+        result["slab_count"] = slab_count
+        result["slabs_sha256"] = slabs.hexdigest()
+        result["generation"] = generation
+        result["stats"] = candidate.get("stats")
+        print(json.dumps(result))
+        if args.out:
+            Path(args.out).write_text(json.dumps(result, indent=2) + "\n")
+    finally:
+        db.close()
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    sub = parser.add_subparsers(dest="command", required=True)
+    create_p = sub.add_parser("create")
+    create_p.add_argument("--dataset", required=True)
+    create_p.add_argument("--db", required=True)
+    create_p.add_argument("--extension", required=True)
+    create_p.add_argument("--metric", default="l2")
+    create_p.add_argument("--degree", type=int, default=32)
+    create_p.add_argument("--build-list-size", type=int, default=100)
+    create_p.add_argument("--alpha", type=float, default=1.2)
+    create_p.add_argument("--quantization", default="auto")
+    create_p.add_argument("--chunk", type=int, default=1024)
+    create_p.set_defaults(func=create)
+    build_p = sub.add_parser("build")
+    build_p.add_argument("--name", required=True)
+    build_p.add_argument("--base-db", required=True)
+    build_p.add_argument("--run-db", required=True)
+    build_p.add_argument("--extension", required=True)
+    build_p.add_argument("--budget", type=int, default=BUDGET)
+    build_p.add_argument("--out")
+    build_p.set_defaults(func=build)
+    args = parser.parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()
