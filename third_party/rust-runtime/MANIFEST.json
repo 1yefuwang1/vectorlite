@@ -1,5 +1,5 @@
 {
-  "cargo_lock_sha256": "236324cf4f89cc937d3575d3f9c99cc4dcb9981b00ad6e7a487b0bab880ac1d1",
+  "cargo_lock_sha256": "982f1f4fc590912dd8d5572d78ea0ea59df983b3764902b2184d593fbba1dab6",
   "collection_method": "cargo metadata --locked --format-version 1 --offline --filter-platform <target>; normal-edge traversal from vectorlite stopping before proc-macro subtrees",
   "excluded_packages": [
     {
