@@ -221,10 +221,8 @@ fn admission_accounts_alignment_native_extra_row_and_phase_members() {
     let cfg = config(BuildMetric::L2Squared, 17);
     let admission = admit(3000, &cfg, limits()).unwrap();
     assert_eq!(admission.input_bytes, 3000 * 17 * 4);
-    assert_eq!(
-        admission.provider_vector_bytes,
-        3001 * 128 + 60 + 3001_usize.div_ceil(16) * size_of::<Mutex<()>>() + 1024
-    );
+    // T5's owned provider reuses the snapshot directly; no second vector store.
+    assert_eq!(admission.provider_vector_bytes, 0);
     // Native R32 default slack gives physical41, graph rows have 42 u32s,
     // padded192 bytes. DefaultProvider passes N+1 then neighbors adds another1.
     assert_eq!(
@@ -464,9 +462,9 @@ impl Drop for FaultStrategy {
 }
 impl<'a> InsertStrategy<'a, NativeProvider, &'a [f32]> for FaultStrategy {
     type SearchAccessor =
-        <FullPrecision as InsertStrategy<'a, NativeProvider, &'a [f32]>>::SearchAccessor;
+        <OwnedFullPrecision as InsertStrategy<'a, NativeProvider, &'a [f32]>>::SearchAccessor;
     type SearchAccessorError = diskann::ANNError;
-    type PruneStrategy = FullPrecision;
+    type PruneStrategy = OwnedFullPrecision;
     fn insert_search_accessor(
         &'a self,
         provider: &'a NativeProvider,
@@ -486,8 +484,8 @@ impl<'a> InsertStrategy<'a, NativeProvider, &'a [f32]> for FaultStrategy {
             }
             _ => {}
         }
-        <FullPrecision as InsertStrategy<'a, NativeProvider, &'a [f32]>>::insert_search_accessor(
-            &FullPrecision,
+        <OwnedFullPrecision as InsertStrategy<'a, NativeProvider, &'a [f32]>>::insert_search_accessor(
+            &OwnedFullPrecision,
             provider,
             context,
             vector,
@@ -495,11 +493,12 @@ impl<'a> InsertStrategy<'a, NativeProvider, &'a [f32]> for FaultStrategy {
         .map_err(|error| diskann::ANNError::message(error.to_string()))
     }
     fn prune_strategy(&self) -> Self::PruneStrategy {
-        FullPrecision
+        OwnedFullPrecision
     }
 }
 impl PruneStrategy<NativeProvider> for FaultStrategy {
-    type PruneAccessor<'a> = <FullPrecision as PruneStrategy<NativeProvider>>::PruneAccessor<'a>;
+    type PruneAccessor<'a> =
+        <OwnedFullPrecision as PruneStrategy<NativeProvider>>::PruneAccessor<'a>;
     type PruneAccessorError = diskann::ANNError;
     fn prune_accessor<'a>(
         &'a self,
@@ -512,8 +511,8 @@ impl PruneStrategy<NativeProvider> for FaultStrategy {
                 "injected public native final prune accessor error",
             ));
         }
-        <FullPrecision as PruneStrategy<NativeProvider>>::prune_accessor(
-            &FullPrecision,
+        <OwnedFullPrecision as PruneStrategy<NativeProvider>>::prune_accessor(
+            &OwnedFullPrecision,
             provider,
             context,
             capacity,
@@ -767,35 +766,49 @@ fn medoid_rejects_empty_and_malformed_snapshots_before_scanning() {
 }
 
 #[test]
-fn native_full_precision_dimension_error_is_propagated_without_partial_success() {
+fn owned_provider_set_element_validates_without_aliasing_and_insert_prune_complete() {
     let cfg = config(BuildMetric::L2Squared, 2);
     let native_cfg = cfg.native_config().unwrap();
-    let provider: NativeProvider = DefaultProvider::new_empty(
-        DefaultProviderParameters::simple(1, 2, Metric::L2, native_cfg.max_degree_u32().get()),
-        CreateFullPrecision::<f32>::new(2, None),
-        NoStore,
-        NoDeletes,
+    let mut provider = OwnedProvider::new(
+        vec![0.0_f32, 0.0],
+        1,
+        2,
+        Metric::L2,
+        native_cfg.max_degree_u32().get(),
     )
     .unwrap();
-    provider
-        .set_start_points(std::iter::once(&[0.0_f32, 0.0][..]))
-        .unwrap();
+    provider.set_start_point(&[0.0_f32, 0.0]).unwrap();
     let index = DiskANNIndex::new(native_cfg, provider, NonZeroUsize::new(1));
     let rt = tokio::runtime::Builder::new_current_thread()
         .build()
         .unwrap();
     rt.block_on(async {
         let error = index
-            .insert(&FullPrecision, &DefaultContext, &0, &[1.0_f32][..])
+            .insert(&OwnedFullPrecision, &DefaultContext, &0, &[1.0_f32][..])
             .await
             .unwrap_err();
-        assert!(error.to_string().to_ascii_lowercase().contains("dimension"));
+        assert!(error.to_string().contains("checked snapshot"), "{error}");
+        let error = index
+            .insert(
+                &OwnedFullPrecision,
+                &DefaultContext,
+                &0,
+                &[1.0_f32, 0.0][..],
+            )
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("checked snapshot"), "{error}");
         index
-            .insert(&FullPrecision, &DefaultContext, &0, &[1.0_f32, 0.0][..])
+            .insert(
+                &OwnedFullPrecision,
+                &DefaultContext,
+                &0,
+                &[0.0_f32, 0.0][..],
+            )
             .await
             .unwrap();
         index
-            .prune_range(&FullPrecision, &DefaultContext, 0..2)
+            .prune_range(&OwnedFullPrecision, &DefaultContext, 0..2)
             .await
             .unwrap();
     });

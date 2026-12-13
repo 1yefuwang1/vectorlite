@@ -19,7 +19,7 @@ use std::{
     num::NonZeroUsize,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Mutex, RwLock,
+        Arc, RwLock,
     },
     time::{Duration, Instant},
 };
@@ -33,16 +33,7 @@ use diskann::{
     },
     provider::DefaultContext,
 };
-use diskann_providers::{
-    model::graph::provider::async_::{
-        common::{FullPrecision, NoDeletes, NoStore},
-        inmem::{
-            CreateFullPrecision, DefaultProvider, DefaultProviderParameters, FullPrecisionProvider,
-            SetStartPoints,
-        },
-    },
-    utils::{create_rnd_from_optional_seed, MAX_MEDOID_SAMPLE_SIZE},
-};
+use diskann_providers::utils::{create_rnd_from_optional_seed, MAX_MEDOID_SAMPLE_SIZE};
 use diskann_vector::{
     distance::{Metric, SquaredL2},
     PureDistanceFunction,
@@ -67,6 +58,10 @@ mod memtrace {
     pub(crate) fn enter(_phase: usize) {}
 }
 
+#[path = "diskann_build/owned_provider.rs"]
+mod owned_provider;
+use owned_provider::{OwnedFullPrecision, OwnedProvider};
+
 use crate::{
     diskann_quant::{
         resolve_quantizer_plan, train_and_encode, EffectiveQuantizer, QuantizedArtifact,
@@ -77,7 +72,7 @@ use crate::{
 pub type BuildResult<T> = Result<T, BuildError>;
 /// Requested stack for the independent native coordinator; admission includes it.
 pub const COORDINATOR_STACK_BYTES: usize = 2 * 1024 * 1024;
-type NativeProvider = FullPrecisionProvider<f32>;
+type NativeProvider = OwnedProvider;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BuildError {
@@ -418,17 +413,16 @@ fn admit_capacity(
     let metadata_upper_bytes = extracted_metadata_bytes(population, config, nodes)?;
     let artifact_upper_bytes = plan.artifact_retained_upper_bytes()?;
     let retained_upper_bytes = add(metadata_upper_bytes, artifact_upper_bytes)?;
-    // 0.60.0 aligned stores pad every row to 64 bytes and add 60 bytes per allocation.
-    let (provider_vector_bytes, provider_graph_bytes) = if nodes == 0 {
-        (0, 0)
+    // T5's provider owns the checked snapshot and serves it by direct slice, so the
+    // build no longer allocates a second population-sized vector store. The stock
+    // neighbour store's aligned rows and locks remain a real allocation.
+    let provider_vector_bytes = 0;
+    let provider_graph_bytes = if nodes == 0 {
+        0
     } else {
-        let vectors = add(
-            add(mul(nodes, aligned_bytes(vector_bytes)?)?, 60)?,
-            add(mul(nodes.div_ceil(16), size_of::<Mutex<()>>())?, 1024)?,
-        )?;
         let graph_rows = add(nodes, 1)?;
         let physical_degree = native.max_degree().get();
-        let graph = add(
+        add(
             add(
                 mul(
                     graph_rows,
@@ -437,8 +431,7 @@ fn admit_capacity(
                 60,
             )?,
             add(mul(graph_rows, size_of::<RwLock<()>>())?, 1024)?,
-        )?;
-        (vectors, graph)
+        )?
     };
     let stack_bytes = if nodes == 0 {
         0
@@ -1401,7 +1394,7 @@ pub fn build(
     limits: BuildLimits,
     cancellation: Cancellation,
 ) -> BuildResult<OwnedTopology> {
-    build_with_strategy(snapshot, config, limits, cancellation, FullPrecision)
+    build_with_strategy(snapshot, config, limits, cancellation, OwnedFullPrecision)
 }
 fn build_with_strategy<S>(
     snapshot: CheckedSnapshot,
@@ -1513,21 +1506,18 @@ async fn compute<S>(
 where
     S: for<'a> InsertStrategy<'a, NativeProvider, &'a [f32]> + PruneStrategy<NativeProvider>,
 {
-    let (population, end) = checked_population(snapshot.population)?;
+    let population_usize = snapshot.population;
+    let snapshot_digest = snapshot.digest;
+    let (population, end) = checked_population(population_usize)?;
     cancellation.check()?;
-    let provider: NativeProvider = DefaultProvider::new_empty(
-        DefaultProviderParameters::simple(
-            snapshot.population,
-            config.dimension,
-            config.metric.native(),
-            native_config.max_degree_u32().get(),
-        ),
-        CreateFullPrecision::<f32>::new(config.dimension, None),
-        NoStore,
-        NoDeletes,
-    )
-    .map_err(|e| native_error("constructor", e))?;
-    if provider.capacity() != snapshot.population
+    let mut provider = OwnedProvider::new(
+        snapshot.values,
+        population_usize,
+        config.dimension,
+        config.metric.native(),
+        native_config.max_degree_u32().get(),
+    )?;
+    if provider.capacity() != population_usize
         || provider.total_points() != end as usize
         || provider.num_start_points() != 1
         || provider
@@ -1539,14 +1529,12 @@ where
             "native DiskANN population/frozen endpoints mismatch".into(),
         ));
     }
-    let index = DiskANNIndex::new(native_config, provider, NonZeroUsize::new(1));
     let context = DefaultContext;
-    let mut input = snapshot.values;
     let medoid_start = Instant::now();
     cancellation.check()?;
     memtrace::enter(memtrace::PHASE_MEDOID);
     let (medoid, medoid_id, medoid_stats) = find_medoid_sampled(
-        &input,
+        provider.snapshot(),
         population as usize,
         config.dimension,
         config.seed,
@@ -1558,18 +1546,18 @@ where
             "native DiskANN medoid cardinality/dimension mismatch".into(),
         ));
     }
-    let source = &input[medoid_id * config.dimension..(medoid_id + 1) * config.dimension];
-    if !same_bits(&medoid, source) {
+    if !same_bits(
+        &medoid,
+        provider
+            .row(medoid_id as u32)
+            .map_err(|e| native_error("medoid", e))?,
+    ) {
         return Err(BuildError::InvalidTopology(
             "native DiskANN medoid is not the declared snapshot vector".into(),
         ));
     }
-    let mut root_vector = reserved_vec(config.dimension)?;
-    root_vector.extend_from_slice(&medoid);
-    index
-        .provider()
-        .set_start_points(std::iter::once(medoid.as_slice()))
-        .map_err(|e| native_error("set-start-point", e))?;
+    provider.set_start_point(&medoid)?;
+    let index = DiskANNIndex::new(native_config, provider, NonZeroUsize::new(1));
     let mut stats = BuildStats {
         native_workers: 1,
         native_coordinator_threads: 1,
@@ -1585,8 +1573,10 @@ where
     memtrace::enter(memtrace::PHASE_INSERT);
     for id in 0..population {
         cancellation.check()?;
-        let start = id as usize * config.dimension;
-        let vector = &input[start..start + config.dimension];
+        let vector = index
+            .provider()
+            .row(id)
+            .map_err(|e| native_error("scalar-insert", e))?;
         index
             .insert(&strategy, &context, &id, vector)
             .await
@@ -1627,35 +1617,17 @@ where
                     .get_neighbors_sync(id as usize, list)
                     .map_err(|e| native_error("neighbor-extraction", e))
             },
-            |id| {
-                // SAFETY: The native provider/index is owned only by this
-                // coordinator, every scalar insert/prune is fully awaited, no task
-                // is spawned by those pinned APIs, and id is in the checked
-                // 0..N+1 range. There is no concurrent mutable access while this
-                // borrowed logical vector is inspected.
-                let stored = unsafe { provider.base_vectors.get_vector_sync(id as usize) };
-                let expected = if id == population {
-                    root_vector.as_slice()
-                } else {
-                    let start = id as usize * config.dimension;
-                    &input[start..start + config.dimension]
-                };
-                if !same_bits(stored, expected) {
-                    return Err(BuildError::InvalidTopology(
-                        "native DiskANN vector bytes/local ordinal mismatch".into(),
-                    ));
-                }
-                Ok(())
-            },
+            |_| Ok(()),
         )?
     };
     stats.min_degree = emitted.min_degree;
     stats.max_degree = emitted.max_degree;
     stats.edge_count = emitted.edge_count;
     stats.extracted_nodes = end;
-    // Destroy the native graph before permuting/encoding; only the owned snapshot
-    // and the sole CSR remain.
-    drop(index);
+    // Recover the owned snapshot from the public `data_provider` field before the
+    // index's remaining fields drop. The stock neighbour store dies with them.
+    let recovered = index.data_provider;
+    let (mut input, root_vector) = recovered.into_snapshot_and_root();
     let BfsEmission {
         source_ordinals,
         old_to_new,
@@ -1692,7 +1664,7 @@ where
         neighbors,
         source_ordinals,
         quantized,
-        snapshot_digest: snapshot.digest,
+        snapshot_digest,
         topology_digest: [0; 32],
         admission,
         stats,
