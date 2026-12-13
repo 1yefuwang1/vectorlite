@@ -95,6 +95,37 @@ def copy_db(source: Path, target: Path) -> None:
     shutil.copy2(source, target)
 
 
+def diagnostics(db: sqlite3.Connection, database: Path) -> dict:
+    status = {}
+    try:
+        for line in Path("/proc/self/status").read_text().splitlines():
+            key, _, value = line.partition(":")
+            if key in {"VmHWM", "VmRSS"}:
+                status[key] = value.strip()
+    except OSError as error:
+        status["error"] = str(error)
+    page_size = db.execute("PRAGMA page_size").fetchone()[0]
+    page_count = db.execute("PRAGMA page_count").fetchone()[0]
+    cache_size = db.execute("PRAGMA cache_size").fetchone()[0]
+    journal_mode = db.execute("PRAGMA journal_mode").fetchone()[0]
+    wal_frames = db.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()[1]
+    return {
+        "process_maxrss_kib": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
+        "proc_status": status,
+        "sqlite": {
+            "page_size": page_size,
+            "page_count": page_count,
+            "database_bytes": page_size * page_count,
+            "file_bytes": database.stat().st_size if database.exists() else 0,
+            "wal_bytes": Path(str(database) + "-wal").stat().st_size
+            if Path(str(database) + "-wal").exists() else 0,
+            "wal_frames": wal_frames,
+            "cache_size": cache_size,
+            "journal_mode": journal_mode,
+        },
+    }
+
+
 def hash_columns(hasher: hashlib._Hash, values) -> None:
     for value in values:
         if value is None:
@@ -141,6 +172,7 @@ def build(args: argparse.Namespace) -> None:
         generation = job["generation_id"]
         if args.skip_evidence:
             result["stats"] = candidate.get("stats")
+            result["diagnostics"] = diagnostics(db, run)
             print(json.dumps(result))
             if args.out:
                 Path(args.out).write_text(json.dumps(result, indent=2) + "\n")
@@ -192,6 +224,7 @@ def build(args: argparse.Namespace) -> None:
         result["slabs_sha256"] = slabs.hexdigest()
         result["generation"] = generation
         result["stats"] = candidate.get("stats")
+        result["diagnostics"] = diagnostics(db, run)
         print(json.dumps(result))
         if args.out:
             Path(args.out).write_text(json.dumps(result, indent=2) + "\n")
