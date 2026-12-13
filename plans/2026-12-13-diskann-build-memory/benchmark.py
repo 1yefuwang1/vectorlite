@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import resource
 import shutil
 import sqlite3
 import struct
@@ -123,15 +124,27 @@ def build(args: argparse.Namespace) -> None:
         if job["phase"] != 1:
             raise RuntimeError(f"unexpected phase after snapshot: {job['phase']}")
         control(db, "index_claim_build", {"job_id": job["job_id"], "fence": job["fence"]})
+        cpu_start = resource.getrusage(resource.RUSAGE_SELF)
         started = time.monotonic()
         candidate = json.loads(db.execute(
             "SELECT vectorlite_index_build('main',?,?)",
             (TABLE, json.dumps({"job_id": job["job_id"], "fence": job["fence"], "memory_budget_bytes": args.budget})),
         ).fetchone()[0])
         wall = time.monotonic() - started
+        cpu_end = resource.getrusage(resource.RUSAGE_SELF)
         result["candidate"] = candidate
         result["wall_seconds"] = wall
+        result["cpu_seconds"] = (
+            (cpu_end.ru_utime - cpu_start.ru_utime)
+            + (cpu_end.ru_stime - cpu_start.ru_stime)
+        )
         generation = job["generation_id"]
+        if args.skip_evidence:
+            result["stats"] = candidate.get("stats")
+            print(json.dumps(result))
+            if args.out:
+                Path(args.out).write_text(json.dumps(result, indent=2) + "\n")
+            return
         total_units = candidate["total_units"]
         while True:
             row = db.execute("SELECT import_cursor FROM t_diskann_jobs WHERE job_id=?", (job["job_id"],)).fetchone()
@@ -207,6 +220,7 @@ def main() -> None:
     build_p.add_argument("--extension", required=True)
     build_p.add_argument("--budget", type=int, default=BUDGET)
     build_p.add_argument("--out")
+    build_p.add_argument("--skip-evidence", action="store_true")
     build_p.set_defaults(func=build)
     args = parser.parse_args()
     args.func(args)

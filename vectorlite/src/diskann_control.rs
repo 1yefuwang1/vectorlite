@@ -606,6 +606,7 @@ fn build(
         "reachable_nodes":stats.reachable_nodes,"edge_count":stats.edge_count,
         "medoid_read_bytes":stats.medoid_read_bytes,"medoid_full_scan_vectors":stats.medoid_full_scan_vectors,
         "medoid_readers_closed":stats.medoid_readers_closed,"native_alive_tasks_at_teardown":stats.native_alive_tasks_at_teardown,
+        "snapshot_base_alignment":stats.snapshot_base_alignment,
         "coordinator_joined":stats.coordinator_joined,"medoid_seconds":stats.medoid_time.as_secs_f64(),
         "insert_seconds":stats.insert_time.as_secs_f64(),"prune_seconds":stats.prune_time.as_secs_f64(),
         "extract_seconds":stats.extract_time.as_secs_f64(),"total_seconds":stats.total_time.as_secs_f64(),

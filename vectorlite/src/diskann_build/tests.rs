@@ -798,13 +798,9 @@ fn owned_provider_set_element_validates_without_aliasing_and_insert_prune_comple
             .await
             .unwrap_err();
         assert!(error.to_string().contains("checked snapshot"), "{error}");
+        let row = index.provider().row(0).unwrap();
         index
-            .insert(
-                &OwnedFullPrecision,
-                &DefaultContext,
-                &0,
-                &[0.0_f32, 0.0][..],
-            )
+            .insert(&OwnedFullPrecision, &DefaultContext, &0, row)
             .await
             .unwrap();
         index

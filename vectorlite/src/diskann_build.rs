@@ -779,6 +779,8 @@ pub struct BuildStats {
     pub medoid_read_bytes: u64,
     pub medoid_full_scan_vectors: usize,
     pub medoid_readers_closed: usize,
+    /// Diagnostic: owned snapshot base address modulo 64 bytes.
+    pub snapshot_base_alignment: usize,
     pub native_alive_tasks_at_teardown: usize,
     pub coordinator_joined: bool,
     pub retained_bytes: usize,
@@ -1556,6 +1558,7 @@ where
             "native DiskANN medoid is not the declared snapshot vector".into(),
         ));
     }
+    provider.align_rows()?;
     provider.set_start_point(&medoid)?;
     let index = DiskANNIndex::new(native_config, provider, NonZeroUsize::new(1));
     let mut stats = BuildStats {
@@ -1565,6 +1568,7 @@ where
         medoid_read_bytes: medoid_stats.read_bytes,
         medoid_full_scan_vectors: medoid_stats.full_scan_vectors,
         medoid_readers_closed: medoid_stats.readers_closed,
+        snapshot_base_alignment: index.provider().snapshot_base_alignment(),
         ..BuildStats::default()
     };
     drop(medoid);

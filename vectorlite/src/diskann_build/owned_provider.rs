@@ -23,7 +23,8 @@ use diskann::{
 use diskann_providers::model::graph::provider::async_::SimpleNeighborProviderAsync;
 use diskann_vector::{distance::Metric, PreprocessedDistanceFunction};
 
-use super::{mul, same_bits, BuildError, BuildResult};
+use super::{add, mul, overflow, BuildError, BuildResult};
+use std::mem::size_of;
 
 /// Default full-precision accessor prefetch lookahead, matching the stock
 /// `FastMemoryVectorProviderAsync`.
@@ -35,6 +36,12 @@ pub(crate) struct OwnedProvider {
     dimension: usize,
     metric: Metric,
     root_vector: Vec<f32>,
+    /// In-place rotation applied so row 0 begins on a 64-byte boundary. Zero
+    /// means the allocation was already aligned (or too small to rotate).
+    row_shift: usize,
+    /// Side copy of the one logical row that wraps around the rotated buffer.
+    last_row: Vec<f32>,
+    base_alignment: usize,
     neighbors: SimpleNeighborProviderAsync,
 }
 
@@ -54,12 +61,16 @@ impl OwnedProvider {
         }
         let mut root_vector = super::reserved_vec::<f32>(dimension)?;
         root_vector.resize(dimension, 0.0);
+        let base_alignment = (snapshot.as_ptr() as usize) & 63;
         let provider = Self {
             snapshot,
             population,
             dimension,
             metric,
             root_vector,
+            row_shift: 0,
+            last_row: Vec::new(),
+            base_alignment,
             neighbors: SimpleNeighborProviderAsync::new(population as usize, 1, max_degree, 1.0),
         };
         debug_assert_eq!(provider.total_points(), end as usize);
@@ -86,18 +97,77 @@ impl OwnedProvider {
         &self.neighbors
     }
 
+    #[inline(always)]
     pub(crate) fn snapshot(&self) -> &[f32] {
         &self.snapshot
     }
 
-    pub(crate) fn row(&self, id: u32) -> ANNResult<&[f32]> {
-        self.row_checked(id).map_err(ANNError::message)
+    /// Diagnostic only: the allocation's original base-address offset within a
+    /// 64-byte cache line. No alignment promise is made; the distance kernels are
+    /// unaligned-safe. Alignment is recovered opportunistically by a single
+    /// in-place rotation, not by a second corpus allocation.
+    pub(crate) fn snapshot_base_alignment(&self) -> usize {
+        self.base_alignment
     }
 
+    /// Rotate the owned snapshot in place so logical row 0 starts on a 64-byte
+    /// boundary. A rotated buffer holds every row at its natural `id * dimension`
+    /// offset except the final logical row, which wraps and is served from a
+    /// dimension-sized side copy. No row bytes change and no population-sized
+    /// buffer is allocated.
+    pub(crate) fn align_rows(&mut self) -> BuildResult<()> {
+        let total = self.snapshot.len();
+        let byte_offset = (64 - (self.snapshot.as_ptr() as usize & 63)) & 63;
+        if byte_offset == 0 || !byte_offset.is_multiple_of(size_of::<f32>()) {
+            return Ok(());
+        }
+        let shift = byte_offset / size_of::<f32>();
+        // Tiny fixtures gain nothing from alignment and cannot safely wrap a row.
+        if shift >= total || shift >= self.dimension {
+            return Ok(());
+        }
+        self.snapshot.rotate_right(shift);
+        let first = add(total, shift)?
+            .checked_sub(self.dimension)
+            .ok_or_else(overflow)?;
+        if first >= total {
+            return Err(BuildError::InvalidConfig(
+                "owned snapshot alignment rotation shape".into(),
+            ));
+        }
+        let mut last_row = super::reserved_vec::<f32>(self.dimension)?;
+        last_row.extend_from_slice(&self.snapshot[first..]);
+        last_row.extend_from_slice(&self.snapshot[..shift]);
+        if last_row.len() != self.dimension
+            || (self.snapshot[shift..shift + self.dimension].as_ptr() as usize) & 63 != 0
+        {
+            return Err(BuildError::InvalidConfig(
+                "owned snapshot alignment rotation failed".into(),
+            ));
+        }
+        self.row_shift = shift;
+        self.last_row = last_row;
+        Ok(())
+    }
+
+    #[inline(always)]
+    pub(crate) fn row(&self, id: u32) -> ANNResult<&[f32]> {
+        match self.row_checked(id) {
+            Ok(vector) => Ok(vector),
+            Err(message) => Err(ANNError::message(message)),
+        }
+    }
+
+    #[inline(always)]
     fn row_checked(&self, id: u32) -> Result<&[f32], String> {
         if id < self.population {
-            let start = id as usize * self.dimension;
-            Ok(&self.snapshot[start..start + self.dimension])
+            let index = id as usize;
+            if self.row_shift != 0 && index + 1 == self.population as usize {
+                Ok(&self.last_row)
+            } else {
+                let start = self.row_shift + index * self.dimension;
+                Ok(&self.snapshot[start..start + self.dimension])
+            }
         } else if id == self.population {
             Ok(&self.root_vector)
         } else {
@@ -119,10 +189,14 @@ impl OwnedProvider {
 
     /// Recover the owned snapshot and frozen vector after all native access has
     /// ended. The neighbour store is dropped with the rest of the provider.
-    pub(crate) fn into_snapshot_and_root(self) -> (Vec<f32>, Vec<f32>) {
+    pub(crate) fn into_snapshot_and_root(mut self) -> (Vec<f32>, Vec<f32>) {
+        if self.row_shift != 0 {
+            self.snapshot.rotate_left(self.row_shift);
+        }
         (self.snapshot, self.root_vector)
     }
 
+    #[inline(always)]
     fn prefetch_hint(&self, id: u32) {
         if let Ok(vector) = self.row(id) {
             diskann_vector::prefetch_hint_max::<16, _>(vector);
@@ -169,7 +243,7 @@ impl diskann::provider::SetElement<&[f32]> for OwnedProvider {
     ) -> impl std::future::Future<Output = Result<Self::Guard, Self::SetError>> + Send {
         let validated = (|| {
             let expected = self.row(*id)?;
-            if element.len() != self.dimension || !same_bits(element, expected) {
+            if element.len() != self.dimension || element.as_ptr() != expected.as_ptr() {
                 return Err(ANNError::message(
                     "owned provider set_element disagrees with the checked snapshot row",
                 ));
