@@ -1112,3 +1112,30 @@ fn in_place_edge_remap_preserves_the_frozen_root_and_rejects_missing_maps() {
         Err(BuildError::InvalidTopology(_))
     ));
 }
+
+#[test]
+fn owned_provider_alignment_rotation_preserves_every_logical_row() {
+    let population = 10usize;
+    let dimension = 8usize;
+    let values: Vec<f32> = (0..population * dimension)
+        .map(|index| (index as f32) * 0.5 - 7.0)
+        .collect();
+    let mut provider =
+        OwnedProvider::new(values.clone(), population, dimension, Metric::L2, 4).unwrap();
+    provider.set_start_point(&values[..dimension]).unwrap();
+    provider.align_rows().unwrap();
+    for id in 0..population {
+        assert_eq!(
+            provider.row(id as u32).unwrap(),
+            &values[id * dimension..(id + 1) * dimension],
+            "id={id}"
+        );
+    }
+    assert_eq!(
+        provider.row(population as u32).unwrap(),
+        &values[..dimension]
+    );
+    let (snapshot, root) = provider.into_snapshot_and_root();
+    assert!(same_bits(&snapshot, &values));
+    assert!(same_bits(&root, &values[..dimension]));
+}

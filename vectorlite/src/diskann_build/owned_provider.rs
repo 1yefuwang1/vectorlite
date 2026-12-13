@@ -123,7 +123,7 @@ impl OwnedProvider {
         }
         let shift = byte_offset / size_of::<f32>();
         // Tiny fixtures gain nothing from alignment and cannot safely wrap a row.
-        if shift >= total || shift >= self.dimension {
+        if shift >= total || shift >= self.dimension || add(shift, self.dimension)? > total {
             return Ok(());
         }
         self.snapshot.rotate_right(shift);
