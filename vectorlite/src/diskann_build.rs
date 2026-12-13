@@ -24,6 +24,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use diskann::neighbor::Neighbor;
 use diskann::{
     graph::{
         config::{Builder, MaxDegree, PruneKind},
@@ -289,12 +290,84 @@ pub struct MemoryAdmission {
     pub input_bytes: usize,
     pub provider_vector_bytes: usize,
     pub provider_graph_bytes: usize,
+    /// Phase-member bound for insert-time search/prune scratch.
+    pub insert_workspace_bytes: usize,
+    /// Phase-member bound for extraction/relabel scratch (CSR setup excluded).
+    pub extract_workspace_bytes: usize,
+    /// Phase-member bound for quantizer encode scratch.
+    pub encode_workspace_bytes: usize,
+    /// Retained code-artifact upper bound, also a member of the encode phase.
+    pub artifact_upper_bytes: usize,
     pub native_workspace_bytes: usize,
     pub retained_upper_bytes: usize,
+    pub medoid_reader_bytes: usize,
     pub native_coordinator_stack_bytes: usize,
     pub runtime_and_allocator_allowance_bytes: usize,
     pub external_reservation_bytes: usize,
+    /// Maximum of the documented phase members, not the sum of all fields.
     pub peak_estimate_bytes: usize,
+}
+
+fn next_power_of_two(value: usize) -> BuildResult<usize> {
+    let mut result = 1usize;
+    while result < value {
+        result = result.checked_mul(2).ok_or_else(overflow)?;
+    }
+    Ok(result)
+}
+
+/// The pinned scalar construction allocates two differently-sized visited
+/// structures per insert. The pooled `HashSet<u32>` is hinted with
+/// `ceil(1.1 * physical_degree * 1.3 * (L + frozen))` entries; the per-insert
+/// `Vec<Neighbor<u32, f32>>` uses the pruned degree. Charging twice each covers
+/// allocate-new-before-free-old growth in both containers.
+fn visited_workspace_bytes(
+    native: &diskann::graph::Config,
+    config: &BuildConfig,
+    nodes: usize,
+) -> BuildResult<usize> {
+    const MARGIN_FACTOR: f64 = 1.1;
+    const GRAPH_SLACK_FACTOR: f64 = 1.3;
+    let l_with_frozen = add(config.construction_l, 1)?;
+    let entries = |degree: usize| -> BuildResult<usize> {
+        let estimate =
+            (MARGIN_FACTOR * degree as f64 * GRAPH_SLACK_FACTOR * l_with_frozen as f64).ceil();
+        if !estimate.is_finite() || estimate > usize::MAX as f64 {
+            return Err(overflow());
+        }
+        Ok((estimate as usize).max(nodes))
+    };
+    let hash_entries = entries(native.max_degree().get())?;
+    let bucket_entries = mul(hash_entries, 8)?;
+    let buckets = next_power_of_two(bucket_entries.div_ceil(7))?;
+    let hash_bytes = mul(buckets, 5)?;
+    let record_entries = entries(native.pruned_degree().get())?;
+    let record_bytes = mul(next_power_of_two(record_entries)?, 8)?;
+    mul(add(hash_bytes, record_bytes)?, 2)
+}
+
+fn extracted_metadata_bytes(
+    population: usize,
+    config: &BuildConfig,
+    nodes: usize,
+) -> BuildResult<usize> {
+    let vector_bytes = mul(config.dimension, 4)?;
+    let mut total = size_of::<OwnedTopology>();
+    total = add(total, mul(add(nodes, 1)?, 8)?)?;
+    total = add(total, mul(mul(nodes, config.max_degree)?, 4)?)?;
+    total = add(total, mul(population, size_of::<u32>())?)?;
+    if nodes != 0 {
+        total = add(total, vector_bytes)?;
+    }
+    Ok(total)
+}
+
+fn add_peak(parts: &[usize]) -> BuildResult<usize> {
+    let mut total = 0;
+    for &bytes in parts {
+        total = add(total, bytes)?;
+    }
+    Ok(total)
 }
 
 /// Check N, the frozen node N, and the native exclusive end N+1 before allocation.
@@ -346,86 +419,142 @@ fn admit_capacity(
         config.metric,
         population as u64,
     )?;
-    let mut retained_upper_bytes = add(
-        size_of::<OwnedTopology>(),
-        add(
-            mul(add(nodes, 1)?, 8)?,
-            add(
-                mul(mul(nodes, config.max_degree)?, 4)?,
-                if nodes == 0 { 0 } else { vector_bytes },
-            )?,
-        )?,
-    )?;
-    retained_upper_bytes = add(retained_upper_bytes, mul(population, size_of::<u32>())?)?;
-    retained_upper_bytes = add(retained_upper_bytes, plan.artifact_retained_upper_bytes()?)?;
+    let metadata_upper_bytes = extracted_metadata_bytes(population, config, nodes)?;
+    let artifact_upper_bytes = plan.artifact_retained_upper_bytes()?;
+    let retained_upper_bytes = add(metadata_upper_bytes, artifact_upper_bytes)?;
     // 0.60.0 aligned stores pad every row to 64 bytes and add 60 bytes per allocation.
-    let (provider_vector_bytes, provider_graph_bytes, native_workspace_bytes, runtime_bytes) =
-        if nodes == 0 {
-            (0, 0, 0, 0)
-        } else {
-            let vectors = add(
-                add(mul(nodes, aligned_bytes(vector_bytes)?)?, 60)?,
-                add(mul(nodes.div_ceil(16), size_of::<Mutex<()>>())?, 1024)?,
-            )?;
-            let graph_rows = add(nodes, 1)?;
-            let physical_degree = native.max_degree().get();
-            let graph = add(
-                add(
-                    mul(
-                        graph_rows,
-                        aligned_bytes(mul(add(physical_degree, 1)?, 4)?)?,
-                    )?,
-                    60,
+    let (provider_vector_bytes, provider_graph_bytes) = if nodes == 0 {
+        (0, 0)
+    } else {
+        let vectors = add(
+            add(mul(nodes, aligned_bytes(vector_bytes)?)?, 60)?,
+            add(mul(nodes.div_ceil(16), size_of::<Mutex<()>>())?, 1024)?,
+        )?;
+        let graph_rows = add(nodes, 1)?;
+        let physical_degree = native.max_degree().get();
+        let graph = add(
+            add(
+                mul(
+                    graph_rows,
+                    aligned_bytes(mul(add(physical_degree, 1)?, 4)?)?,
                 )?,
-                add(mul(graph_rows, add(size_of::<RwLock<()>>(), 64)?)?, 1024)?,
-            )?;
-            // Scalar traversal can visit every node. Also admit the native initial
-            // degree*L reserves, geometric Vec/hash growth, queue/prune/validation
-            // buffers and the public medoid helper's 64 MiB dense-reader buffer.
-            // The 750 occlusion cap is NOT used as a bound on total visited nodes.
-            let initial = mul(mul(physical_degree, add(config.construction_l, 1)?)?, 2)?;
-            let visited = mul(initial.max(nodes), 256)?;
-            let mut workspace = READ_WRITE_BLOCK_SIZE;
-            for bytes in [
-                visited,
-                mul(add(config.construction_l, 2)?, 64)?,
-                mul(physical_degree, 256)?,
-                mul(native.max_occlusion_size().get(), 128)?,
-                mul(vector_bytes, 6)?,
-                mul(nodes, 8)?,
-            ] {
-                workspace = add(workspace, bytes)?;
-            }
-            // BFS scratch (the inverse permutation) and the BFS-ordered vector copy
-            // exist only during construction, next to the quantizer's own peak.
-            let bfs = add(
-                mul(population, 4)?,
-                mul(mul(population, config.dimension)?, 4)?,
-            )?;
-            workspace = add(workspace, bfs)?;
-            workspace = add(workspace, plan.encode_workspace_bytes()?)?;
-            // Explicit coordinator stack plus conservative runtime/container/allocator
-            // allowance. Native infallible allocations still are not NOMEM-safe.
-            (vectors, graph, workspace, 6 * 1024 * 1024)
-        };
+                60,
+            )?,
+            add(mul(graph_rows, size_of::<RwLock<()>>())?, 1024)?,
+        )?;
+        (vectors, graph)
+    };
     let stack_bytes = if nodes == 0 {
         0
     } else {
         COORDINATOR_STACK_BYTES
     };
-    let mut peak = 0;
-    for bytes in [
+    let runtime_bytes = if nodes == 0 { 0 } else { 6 * 1024 * 1024 };
+    let external = limits.external_reservation_bytes;
+    if nodes == 0 {
+        let peak = add_peak(&[input_bytes, retained_upper_bytes, external])?;
+        if peak > isize::MAX as usize || peak > limits.memory_budget_bytes {
+            return Err(BuildError::Limit(format!("DiskANN owned build admission requires {peak} bytes; budget is {} bytes (estimate, not RSS cap)", limits.memory_budget_bytes)));
+        }
+        return Ok(MemoryAdmission {
+            input_bytes,
+            provider_vector_bytes: 0,
+            provider_graph_bytes: 0,
+            insert_workspace_bytes: 0,
+            extract_workspace_bytes: 0,
+            encode_workspace_bytes: 0,
+            artifact_upper_bytes,
+            native_workspace_bytes: 0,
+            retained_upper_bytes,
+            medoid_reader_bytes: 0,
+            native_coordinator_stack_bytes: 0,
+            runtime_and_allocator_allowance_bytes: 0,
+            external_reservation_bytes: external,
+            peak_estimate_bytes: peak,
+        });
+    }
+    let visited = visited_workspace_bytes(native, config, nodes)?;
+    // Search queue, prune state, adjacency scratch and the bounded BFS/relabel helpers.
+    let insert_workspace = add_peak(&[
+        visited,
+        mul(add(config.construction_l, 2)?, size_of::<Neighbor<u32>>())?,
+        mul(native.max_degree().get(), 8)?,
+        mul(native.max_occlusion_size().get(), 8)?,
+    ])?;
+    // Extraction writes the final CSR/metadata (charged in retained_upper) while the
+    // native provider is alive, and relabeling keeps one inverse permutation, the BFS
+    // queue/seen bitset and one row of scratch. Until T3 the pre-relabel CSR is still
+    // alive because shadowing does not end the old binding's drop scope, so charge it.
+    let csr_bytes = add(
+        mul(add(nodes, 1)?, 8)?,
+        mul(mul(nodes, config.max_degree)?, 4)?,
+    )?;
+    let relabel_bytes = add_peak(&[
+        mul(population, size_of::<u32>())?,
+        mul(population, 4)?,
+        population.div_ceil(8),
+        vector_bytes,
+        mul(config.max_degree, 8)?,
+    ])?;
+    let extract_workspace = add_peak(&[csr_bytes, relabel_bytes])?;
+    // Pre-T3 encode retains the BFS-ordered gather and the shadowed pre-relabel CSR;
+    // the quantizer owns its flat code buffer and parameter scratch.
+    let gather_bytes = mul(mul(population, config.dimension)?, 4)?;
+    let encode_workspace = add_peak(&[plan.encode_workspace_bytes()?, gather_bytes, csr_bytes])?;
+    let insert_phase = add_peak(&[
         input_bytes,
         provider_vector_bytes,
         provider_graph_bytes,
-        native_workspace_bytes,
-        retained_upper_bytes,
+        insert_workspace,
         stack_bytes,
         runtime_bytes,
-        limits.external_reservation_bytes,
-    ] {
-        peak = add(peak, bytes)?;
-    }
+        external,
+    ])?;
+    let medoid_reader_bytes = if population <= 2 * MAX_MEDOID_SAMPLE_SIZE {
+        // The pinned dense sample reader's buffered block.
+        READ_WRITE_BLOCK_SIZE
+    } else {
+        0
+    };
+    let medoid_phase = add_peak(&[
+        input_bytes,
+        provider_vector_bytes,
+        provider_graph_bytes,
+        medoid_reader_bytes,
+        stack_bytes,
+        runtime_bytes,
+        external,
+    ])?;
+    let extract_phase = add_peak(&[
+        input_bytes,
+        provider_vector_bytes,
+        provider_graph_bytes,
+        metadata_upper_bytes,
+        extract_workspace,
+        stack_bytes,
+        runtime_bytes,
+        external,
+    ])?;
+    let encode_phase = add_peak(&[
+        input_bytes,
+        retained_upper_bytes,
+        encode_workspace,
+        stack_bytes,
+        runtime_bytes,
+        external,
+    ])?;
+    let handoff_phase = add_peak(&[retained_upper_bytes, runtime_bytes, external])?;
+    let peak = *[
+        input_bytes,
+        medoid_phase,
+        insert_phase,
+        extract_phase,
+        encode_phase,
+        handoff_phase,
+    ]
+    .iter()
+    .max()
+    .ok_or_else(overflow)?;
     if peak > isize::MAX as usize || peak > limits.memory_budget_bytes {
         return Err(BuildError::Limit(format!("DiskANN owned build admission requires {peak} bytes; budget is {} bytes (estimate, not RSS cap)", limits.memory_budget_bytes)));
     }
@@ -433,11 +562,18 @@ fn admit_capacity(
         input_bytes,
         provider_vector_bytes,
         provider_graph_bytes,
-        native_workspace_bytes,
+        insert_workspace_bytes: insert_workspace,
+        extract_workspace_bytes: extract_workspace,
+        encode_workspace_bytes: encode_workspace,
+        artifact_upper_bytes,
+        native_workspace_bytes: insert_workspace
+            .max(extract_workspace)
+            .max(encode_workspace),
         retained_upper_bytes,
+        medoid_reader_bytes,
         native_coordinator_stack_bytes: stack_bytes,
         runtime_and_allocator_allowance_bytes: runtime_bytes,
-        external_reservation_bytes: limits.external_reservation_bytes,
+        external_reservation_bytes: external,
         peak_estimate_bytes: peak,
     })
 }

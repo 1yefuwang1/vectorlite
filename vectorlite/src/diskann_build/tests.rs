@@ -221,7 +221,7 @@ fn descriptor_validation_precedes_native_allocation() {
 }
 
 #[test]
-fn admission_accounts_alignment_native_extra_row_and_dense_medoid_overlap() {
+fn admission_accounts_alignment_native_extra_row_and_phase_members() {
     let cfg = config(BuildMetric::L2Squared, 17);
     let admission = admit(3000, &cfg, limits()).unwrap();
     assert_eq!(admission.input_bytes, 3000 * 17 * 4);
@@ -233,20 +233,64 @@ fn admission_accounts_alignment_native_extra_row_and_dense_medoid_overlap() {
     // padded192 bytes. DefaultProvider passes N+1 then neighbors adds another1.
     assert_eq!(
         admission.provider_graph_bytes,
-        3002 * 192 + 60 + 3002 * (size_of::<RwLock<()>>() + 64) + 1024
+        3002 * 192 + 60 + 3002 * size_of::<RwLock<()>>() + 1024
     );
-    assert!(admission.native_workspace_bytes >= 64 * 1024 * 1024);
+    assert_eq!(admission.medoid_reader_bytes, 64 * 1024 * 1024);
+    assert_eq!(
+        admission.native_workspace_bytes,
+        admission
+            .insert_workspace_bytes
+            .max(admission.extract_workspace_bytes)
+            .max(admission.encode_workspace_bytes)
+    );
+    let metadata = admission.retained_upper_bytes - admission.artifact_upper_bytes;
+    let stack = admission.native_coordinator_stack_bytes;
+    let runtime = admission.runtime_and_allocator_allowance_bytes;
+    let external = admission.external_reservation_bytes;
+    let medoid = admission.input_bytes
+        + admission.provider_vector_bytes
+        + admission.provider_graph_bytes
+        + admission.medoid_reader_bytes
+        + stack
+        + runtime
+        + external;
+    let insert = admission.input_bytes
+        + admission.provider_vector_bytes
+        + admission.provider_graph_bytes
+        + admission.insert_workspace_bytes
+        + stack
+        + runtime
+        + external;
+    let extract = admission.input_bytes
+        + admission.provider_vector_bytes
+        + admission.provider_graph_bytes
+        + metadata
+        + admission.extract_workspace_bytes
+        + stack
+        + runtime
+        + external;
+    let encode = admission.input_bytes
+        + admission.retained_upper_bytes
+        + admission.encode_workspace_bytes
+        + stack
+        + runtime
+        + external;
+    let handoff = admission.retained_upper_bytes + runtime + external;
     assert_eq!(
         admission.peak_estimate_bytes,
-        admission.input_bytes
-            + admission.provider_vector_bytes
-            + admission.provider_graph_bytes
-            + admission.native_workspace_bytes
-            + admission.retained_upper_bytes
-            + admission.native_coordinator_stack_bytes
-            + admission.runtime_and_allocator_allowance_bytes
-            + admission.external_reservation_bytes
+        [
+            admission.input_bytes,
+            medoid,
+            insert,
+            extract,
+            encode,
+            handoff
+        ]
+        .into_iter()
+        .max()
+        .unwrap()
     );
+    assert!(admission.peak_estimate_bytes > admission.retained_upper_bytes);
     let mut low = limits();
     low.memory_budget_bytes = admission.peak_estimate_bytes - 1;
     assert!(matches!(admit(3000, &cfg, low), Err(BuildError::Limit(_))));
@@ -258,6 +302,69 @@ fn admission_accounts_alignment_native_extra_row_and_dense_medoid_overlap() {
     assert!(admit(0, &cfg, low).is_err());
     assert!(admit(usize::MAX, &cfg, limits()).is_err());
     println!("memory admission17D/3k: {admission:?}");
+}
+
+#[test]
+fn visited_workspace_uses_both_pinned_structures_and_evaluates_to_known_constants() {
+    let cfg = config(BuildMetric::L2Squared, 2);
+    let native = cfg.native_config().unwrap();
+    for population in [100, 3000] {
+        let nodes = population + 1;
+        assert_eq!(
+            visited_workspace_bytes(&native, &cfg, nodes).unwrap(),
+            212_992,
+            "N={population}"
+        );
+    }
+    let mut high_l = cfg.clone();
+    high_l.construction_l = 1000;
+    assert_eq!(
+        visited_workspace_bytes(&native, &high_l, 101).unwrap(),
+        2_359_296
+    );
+    assert_eq!(
+        visited_workspace_bytes(&native, &cfg, 500_001).unwrap(),
+        18_874_368
+    );
+    assert_eq!(size_of::<Neighbor<u32>>(), 8);
+}
+
+#[test]
+fn admission_boundary_shapes_never_estimate_below_their_phase_members() {
+    for (population, dimension, construction_l) in [
+        (1usize, 1usize, 100usize),
+        (100, 2, 100),
+        (3000, 17, 100),
+        (100, 2, 1000),
+        (100_000, 128, 100),
+        (500_000, 128, 100),
+        (60_000, 784, 100),
+    ] {
+        let mut cfg = config(BuildMetric::L2Squared, dimension);
+        cfg.construction_l = construction_l;
+        let mut budget = limits();
+        budget.memory_budget_bytes = 2 * 1024 * 1024 * 1024;
+        let admission = admit(population, &cfg, budget).unwrap();
+        assert!(admission.peak_estimate_bytes >= admission.input_bytes);
+        assert!(admission.peak_estimate_bytes >= admission.retained_upper_bytes);
+        assert_eq!(
+            admission.medoid_reader_bytes,
+            if population <= 100_000 {
+                64 * 1024 * 1024
+            } else {
+                0
+            }
+        );
+        if population <= 100_000 {
+            assert!(
+                admission.peak_estimate_bytes
+                    >= admission.input_bytes
+                        + admission.provider_vector_bytes
+                        + admission.provider_graph_bytes
+                        + admission.medoid_reader_bytes
+            );
+        }
+    }
 }
 
 #[test]
