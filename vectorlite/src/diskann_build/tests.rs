@@ -910,3 +910,196 @@ fn breadth_first_relabeling_is_a_total_bijection_from_the_medoid() {
         }
     }
 }
+
+fn test_adjacency_slice<'a>(offsets: &[u64], neighbors: &'a [u32], id: u32) -> &'a [u32] {
+    let start = offsets[id as usize] as usize;
+    let end = offsets[id as usize + 1] as usize;
+    &neighbors[start..end]
+}
+
+/// The pre-T3 extraction-then-relabel reference contract, retained only as a test
+/// oracle. Production emits the CSR directly in this same order.
+fn reference_bfs_relabel(
+    population: u32,
+    medoid: u32,
+    offsets: &[u64],
+    neighbors: &[u32],
+) -> (Vec<u32>, Vec<u64>, Vec<u32>) {
+    let live = population as usize;
+    let mut source_ordinals = Vec::new();
+    let mut old_to_new = vec![u32::MAX; live];
+    let mut seen = vec![false; live];
+    let mut queue = Vec::new();
+    if live > 0 {
+        seen[medoid as usize] = true;
+        queue.push(medoid);
+        let mut cursor = 0;
+        while cursor < queue.len() {
+            let node = queue[cursor];
+            for &neighbor in test_adjacency_slice(offsets, neighbors, node) {
+                let index = neighbor as usize;
+                if index < live && !seen[index] {
+                    seen[index] = true;
+                    queue.push(neighbor);
+                }
+            }
+            cursor += 1;
+        }
+        for (ordinal, visited) in seen.iter().enumerate() {
+            if !*visited {
+                queue.push(ordinal as u32);
+            }
+        }
+        for (new, &old) in queue.iter().enumerate() {
+            old_to_new[old as usize] = new as u32;
+        }
+        source_ordinals.extend_from_slice(&queue);
+    }
+    let nodes = live + 1;
+    let mut remapped_offsets = Vec::with_capacity(nodes + 1);
+    remapped_offsets.push(0);
+    let mut remapped = Vec::with_capacity(neighbors.len());
+    let mut remap = |source: u32, local: u32, remapped: &mut Vec<u32>| {
+        for &target in test_adjacency_slice(offsets, neighbors, source) {
+            let value = if target == population {
+                population
+            } else {
+                old_to_new[target as usize]
+            };
+            assert_ne!(value, local);
+            remapped.push(value);
+        }
+        remapped_offsets.push(remapped.len() as u64);
+    };
+    for (local, &source) in source_ordinals.iter().enumerate() {
+        remap(source, local as u32, &mut remapped);
+    }
+    remap(population, population, &mut remapped);
+    (source_ordinals, remapped_offsets, remapped)
+}
+
+fn bfs_fixture(
+    population: u32,
+    medoid: u32,
+    edges: &[Vec<u32>],
+    max_degree: usize,
+) -> (Vec<u32>, Vec<u64>, Vec<u32>, BfsEmission) {
+    let end = population + 1;
+    let mut offsets = vec![0u64];
+    let mut flat = Vec::new();
+    for list in edges {
+        flat.extend_from_slice(list);
+        offsets.push(flat.len() as u64);
+    }
+    let reference = reference_bfs_relabel(population, medoid, &offsets, &flat);
+    let emitted = bfs_emit_native_graph(
+        population,
+        medoid,
+        end,
+        max_degree,
+        &Cancellation::default(),
+        |id, list| {
+            list.overwrite_trusted(&edges[id as usize]);
+            Ok(())
+        },
+        |_| Ok(()),
+    )
+    .unwrap();
+    (reference.0, reference.1, reference.2, emitted)
+}
+
+#[test]
+fn bfs_emission_matches_the_reference_order_and_remap_for_odd_graphs() {
+    // Disconnected graph with an unreachable live node, a frozen-root edge, and
+    // stored-order neighbours. Node 5 is unreachable and must be appended after
+    // the reachable component; the root is the final row.
+    let edges = vec![
+        vec![1, 2, 6],
+        vec![0, 6],
+        vec![0, 3],
+        vec![2, 4],
+        vec![3],
+        vec![6],
+        vec![0],
+    ];
+    let (source, offsets, remapped, emitted) = bfs_fixture(6, 0, &edges, 3);
+    assert_eq!(emitted.source_ordinals, source);
+    assert_eq!(emitted.offsets, offsets);
+    let mut neighbors = emitted.neighbors.clone();
+    remap_edges_in_place(&mut neighbors, &emitted.old_to_new, 6).unwrap();
+    assert_eq!(neighbors, remapped);
+    assert_eq!(emitted.source_ordinals, [0, 1, 2, 3, 4, 5]);
+
+    // A self-loop-free graph whose BFS order is not numeric order.
+    let edges = vec![
+        vec![4, 6],
+        vec![3],
+        vec![6],
+        vec![1, 5],
+        vec![0],
+        vec![3],
+        vec![0],
+    ];
+    let (source, offsets, remapped, emitted) = bfs_fixture(6, 2, &edges, 2);
+    assert_eq!(emitted.source_ordinals, source);
+    assert_eq!(emitted.offsets, offsets);
+    let mut neighbors = emitted.neighbors.clone();
+    remap_edges_in_place(&mut neighbors, &emitted.old_to_new, 6).unwrap();
+    assert_eq!(neighbors, remapped);
+    assert_eq!(emitted.source_ordinals[0], 2);
+}
+
+#[test]
+fn in_place_permutation_is_byte_identical_to_the_reference_gather() {
+    let dimension = 3;
+    for (population, permutation) in [
+        (0usize, vec![]),
+        (1, vec![0]),
+        (4, vec![0, 1, 2, 3]),
+        (5, vec![4, 3, 2, 1, 0]),
+        (6, vec![1, 2, 3, 4, 5, 0]),
+        (7, vec![3, 0, 5, 1, 6, 2, 4]),
+        (8, vec![7, 0, 1, 2, 3, 4, 5, 6]),
+    ] {
+        let values: Vec<f32> = (0..population * dimension)
+            .map(|index| ((index * 17 + 5) as f32) * 0.25 - 9.0)
+            .collect();
+        let mut expected = Vec::new();
+        for &source in &permutation {
+            let start = source as usize * dimension;
+            expected.extend_from_slice(&values[start..start + dimension]);
+        }
+        let mut actual = values.clone();
+        permute_rows_in_place(&mut actual, &permutation, dimension).unwrap();
+        assert!(same_bits(&actual, &expected), "N={population}");
+    }
+    let mut values = vec![1.0_f32, 2.0];
+    assert!(matches!(
+        permute_rows_in_place(&mut values, &[1], 2),
+        Err(BuildError::InvalidTopology(_))
+    ));
+    assert!(matches!(
+        permute_rows_in_place(&mut [1.0_f32], &[0], 2),
+        Err(BuildError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        permute_rows_in_place(&mut [1.0, 2.0], &[0, 2], 1),
+        Err(BuildError::InvalidTopology(_))
+    ));
+}
+
+#[test]
+fn in_place_edge_remap_preserves_the_frozen_root_and_rejects_missing_maps() {
+    let mut edges = [0, 5, 4, 2];
+    remap_edges_in_place(&mut edges, &[4, 2, 3, 0, 1], 5).unwrap();
+    assert_eq!(edges, [4, 5, 1, 3]);
+    let mut invalid = [0];
+    assert!(matches!(
+        remap_edges_in_place(&mut invalid, &[u32::MAX], 1),
+        Err(BuildError::InvalidTopology(_))
+    ));
+    assert!(matches!(
+        remap_edges_in_place(&mut invalid, &[], 1),
+        Err(BuildError::InvalidTopology(_))
+    ));
+}

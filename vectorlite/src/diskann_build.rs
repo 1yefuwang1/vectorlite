@@ -478,13 +478,9 @@ fn admit_capacity(
         mul(native.max_occlusion_size().get(), 8)?,
     ])?;
     // Extraction writes the final CSR/metadata (charged in retained_upper) while the
-    // native provider is alive, and relabeling keeps one inverse permutation, the BFS
-    // queue/seen bitset and one row of scratch. Until T3 the pre-relabel CSR is still
-    // alive because shadowing does not end the old binding's drop scope, so charge it.
-    let csr_bytes = add(
-        mul(add(nodes, 1)?, 8)?,
-        mul(mul(nodes, config.max_degree)?, 4)?,
-    )?;
+    // native provider is alive. T3 emits that CSR directly in BFS order and permutes
+    // the snapshot in place, so relabeling keeps only one inverse permutation, the
+    // BFS queue/seen bitset and one row of scratch.
     let relabel_bytes = add_peak(&[
         mul(population, size_of::<u32>())?,
         mul(population, 4)?,
@@ -492,11 +488,10 @@ fn admit_capacity(
         vector_bytes,
         mul(config.max_degree, 8)?,
     ])?;
-    let extract_workspace = add_peak(&[csr_bytes, relabel_bytes])?;
-    // Pre-T3 encode retains the BFS-ordered gather and the shadowed pre-relabel CSR;
-    // the quantizer owns its flat code buffer and parameter scratch.
-    let gather_bytes = mul(mul(population, config.dimension)?, 4)?;
-    let encode_workspace = add_peak(&[plan.encode_workspace_bytes()?, gather_bytes, csr_bytes])?;
+    let extract_workspace = relabel_bytes;
+    // T3 removes the BFS-ordered gather and the shadowed pre-relabel CSR; the
+    // quantizer still owns its flat code buffer and parameter scratch until T4.
+    let encode_workspace = plan.encode_workspace_bytes()?;
     let insert_phase = add_peak(&[
         input_bytes,
         provider_vector_bytes,
@@ -1114,57 +1109,111 @@ fn validate_neighbors(
     }
     Ok(())
 }
-fn adjacency_slice<'a>(offsets: &[u64], neighbors: &'a [u32], id: u32) -> BuildResult<&'a [u32]> {
-    let index = id as usize;
-    let next = index
-        .checked_add(1)
-        .ok_or_else(|| BuildError::InvalidTopology("DiskANN CSR offset overflow".into()))?;
-    let start = *offsets
-        .get(index)
-        .ok_or_else(|| BuildError::InvalidTopology("invalid DiskANN CSR offsets".into()))?;
-    let end = *offsets
-        .get(next)
-        .ok_or_else(|| BuildError::InvalidTopology("invalid DiskANN CSR offsets".into()))?;
-    let start = usize::try_from(start)
-        .map_err(|_| BuildError::InvalidTopology("invalid DiskANN CSR offsets".into()))?;
-    let end = usize::try_from(end)
-        .map_err(|_| BuildError::InvalidTopology("invalid DiskANN CSR offsets".into()))?;
-    neighbors
-        .get(start..end)
-        .ok_or_else(|| BuildError::InvalidTopology("invalid DiskANN CSR adjacency".into()))
+#[allow(clippy::too_many_arguments)]
+fn emit_native_row<F, G>(
+    old_id: u32,
+    end: u32,
+    max_degree: usize,
+    offsets: &mut Vec<u64>,
+    neighbors: &mut Vec<u32>,
+    list: &mut AdjacencyList<u32>,
+    unique: &mut HashSet<u32>,
+    min_degree: &mut usize,
+    max_degree_seen: &mut usize,
+    cancellation: &Cancellation,
+    neighbors_of: &mut F,
+    check_vector: &mut G,
+) -> BuildResult<()>
+where
+    F: FnMut(u32, &mut AdjacencyList<u32>) -> BuildResult<()>,
+    G: FnMut(u32) -> BuildResult<()>,
+{
+    cancellation.check()?;
+    neighbors_of(old_id, list)?;
+    validate_neighbors(old_id, end, max_degree, list, unique)?;
+    check_vector(old_id)?;
+    neighbors.extend_from_slice(list);
+    offsets.push(u64::try_from(neighbors.len()).map_err(|_| overflow())?);
+    *min_degree = (*min_degree).min(list.len());
+    *max_degree_seen = (*max_degree_seen).max(list.len());
+    Ok(())
 }
 
-/// Deterministic breadth-first relabeling from the native medoid.
-///
-/// Returns the bijection (new local id -> original snapshot ordinal) over the live
-/// ordinals, plus the CSR remapped into the new numbering. Unreachable live nodes are
-/// appended in ascending original ordinal order and the frozen root keeps ordinal
-/// population, so the permutation is total and reproducible for identical input.
-fn bfs_relabel(
+struct BfsEmission {
+    source_ordinals: Vec<u32>,
+    old_to_new: Vec<u32>,
+    offsets: Vec<u64>,
+    neighbors: Vec<u32>,
+    min_degree: usize,
+    max_degree: usize,
+    edge_count: usize,
+}
+
+/// Emit the reference breadth-first CSR directly in BFS row order, while the
+/// neighbour lists are still served by the native provider. Rows are ordered
+/// exactly as the previous extraction-then-relabel flow: FIFO from the medoid,
+/// stored neighbour order, `index < population` traversal guard, unreachable live
+/// nodes ascending, then the frozen root as the final row. Edge ids stay native
+/// until the single in-place remap after encoding.
+fn bfs_emit_native_graph<F, G>(
     population: u32,
     medoid: u32,
-    offsets: &[u64],
-    neighbors: &[u32],
-) -> BuildResult<(Vec<u32>, Vec<u64>, Vec<u32>)> {
+    end: u32,
+    max_degree: usize,
+    cancellation: &Cancellation,
+    mut neighbors_of: F,
+    mut check_vector: G,
+) -> BuildResult<BfsEmission>
+where
+    F: FnMut(u32, &mut AdjacencyList<u32>) -> BuildResult<()>,
+    G: FnMut(u32) -> BuildResult<()>,
+{
     let live = population as usize;
     if medoid >= population {
         return Err(BuildError::InvalidTopology(
             "DiskANN medoid ordinal is outside the live population".into(),
         ));
     }
+    let nodes = add(live, 1)?;
+    let mut offsets = reserved_vec::<u64>(add(nodes, 1)?)?;
+    offsets.push(0);
+    let mut neighbors = reserved_vec::<u32>(mul(nodes, max_degree)?)?;
     let mut source_ordinals = reserved_vec::<u32>(live)?;
     let mut old_to_new = reserved_vec::<u32>(live)?;
     old_to_new.resize(live, u32::MAX);
     let mut seen = reserved_vec::<bool>(live)?;
     seen.resize(live, false);
     let mut queue = reserved_vec::<u32>(live)?;
+    let mut list = AdjacencyList::with_capacity(max_degree);
+    let mut unique = HashSet::new();
+    unique
+        .try_reserve(max_degree)
+        .map_err(|_| BuildError::Allocation)?;
+    let mut min_degree = max_degree;
+    let mut max_degree_seen = 0usize;
     if live > 0 {
         seen[medoid as usize] = true;
         queue.push(medoid);
-        let mut cursor = 0;
+        let mut cursor = 0usize;
         while cursor < queue.len() {
             let node = queue[cursor];
-            for &neighbor in adjacency_slice(offsets, neighbors, node)? {
+            emit_native_row(
+                node,
+                end,
+                max_degree,
+                &mut offsets,
+                &mut neighbors,
+                &mut list,
+                &mut unique,
+                &mut min_degree,
+                &mut max_degree_seen,
+                cancellation,
+                &mut neighbors_of,
+                &mut check_vector,
+            )?;
+            old_to_new[node as usize] = u32::try_from(cursor).map_err(|_| overflow())?;
+            source_ordinals.push(node);
+            for &neighbor in list.iter() {
                 let index = neighbor as usize;
                 if index < live && !seen[index] {
                     seen[index] = true;
@@ -1173,97 +1222,148 @@ fn bfs_relabel(
             }
             cursor += 1;
         }
-        for (ordinal, visited) in seen.iter().enumerate() {
-            if !*visited {
-                queue.push(u32::try_from(ordinal).map_err(|_| overflow())?);
+        for ordinal in 0..live {
+            if !seen[ordinal] {
+                let old = u32::try_from(ordinal).map_err(|_| overflow())?;
+                emit_native_row(
+                    old,
+                    end,
+                    max_degree,
+                    &mut offsets,
+                    &mut neighbors,
+                    &mut list,
+                    &mut unique,
+                    &mut min_degree,
+                    &mut max_degree_seen,
+                    cancellation,
+                    &mut neighbors_of,
+                    &mut check_vector,
+                )?;
+                let new = source_ordinals.len();
+                old_to_new[ordinal] = u32::try_from(new).map_err(|_| overflow())?;
+                source_ordinals.push(old);
             }
         }
-        if queue.len() != live {
-            return Err(BuildError::InvalidTopology(
-                "DiskANN breadth-first order is not a live-node bijection".into(),
-            ));
+        // The frozen root keeps ordinal population and is emitted as the final row.
+        emit_native_row(
+            population,
+            end,
+            max_degree,
+            &mut offsets,
+            &mut neighbors,
+            &mut list,
+            &mut unique,
+            &mut min_degree,
+            &mut max_degree_seen,
+            cancellation,
+            &mut neighbors_of,
+            &mut check_vector,
+        )?;
+    }
+    if source_ordinals.len() != live
+        || offsets.len() != add(nodes, 1)?
+        || old_to_new.contains(&u32::MAX)
+    {
+        return Err(BuildError::InvalidTopology(
+            "DiskANN breadth-first order is not a live-node bijection".into(),
+        ));
+    }
+    Ok(BfsEmission {
+        source_ordinals,
+        old_to_new,
+        offsets,
+        edge_count: neighbors.len(),
+        neighbors,
+        min_degree,
+        max_degree: max_degree_seen,
+    })
+}
+
+/// Cycle-permute the snapshot in place so row `new` holds original ordinal
+/// `source_ordinals[new]`. The content is byte-identical to the previous gather,
+/// but no population-sized second copy is allocated.
+fn permute_rows_in_place(
+    values: &mut [f32],
+    source_ordinals: &[u32],
+    dimension: usize,
+) -> BuildResult<()> {
+    let population = source_ordinals.len();
+    if values.len() != mul(population, dimension)? {
+        return Err(BuildError::InvalidInput(
+            "DiskANN snapshot permutation length mismatch".into(),
+        ));
+    }
+    let words = population.div_ceil(64);
+    let mut done = reserved_vec::<u64>(words)?;
+    done.resize(words, 0);
+    let mut scratch = reserved_vec::<f32>(dimension)?;
+    scratch.resize(dimension, 0.0);
+    let mut visited = 0usize;
+    for start in 0..population {
+        if done[start / 64] & (1u64 << (start % 64)) != 0 {
+            continue;
         }
-        for (new, &old) in queue.iter().enumerate() {
-            let slot = &mut old_to_new[old as usize];
-            if *slot != u32::MAX {
+        let first = source_ordinals[start] as usize;
+        done[start / 64] |= 1u64 << (start % 64);
+        visited += 1;
+        if first == start {
+            continue;
+        }
+        scratch.copy_from_slice(&values[start * dimension..(start + 1) * dimension]);
+        let mut current = start;
+        loop {
+            let next = source_ordinals[current] as usize;
+            if next >= population {
+                return Err(BuildError::InvalidTopology(
+                    "DiskANN breadth-first order contains an outside ordinal".into(),
+                ));
+            }
+            if next == start {
+                values[current * dimension..(current + 1) * dimension].copy_from_slice(&scratch);
+                break;
+            }
+            if done[next / 64] & (1u64 << (next % 64)) != 0 {
                 return Err(BuildError::InvalidTopology(
                     "DiskANN breadth-first order repeats a live node".into(),
                 ));
             }
-            *slot = u32::try_from(new).map_err(|_| overflow())?;
+            done[next / 64] |= 1u64 << (next % 64);
+            visited += 1;
+            values.copy_within(
+                next * dimension..(next + 1) * dimension,
+                current * dimension,
+            );
+            current = next;
         }
-        source_ordinals.extend_from_slice(&queue);
     }
-    let nodes = add(live, 1)?;
-    let mut remapped_offsets = reserved_vec::<u64>(add(nodes, 1)?)?;
-    let mut remapped = reserved_vec::<u32>(neighbors.len())?;
-    remapped_offsets.push(0);
-    for (local, &source) in source_ordinals.iter().enumerate() {
-        let local = u32::try_from(local).map_err(|_| overflow())?;
-        remap_node(
-            local,
-            source,
-            population,
-            offsets,
-            neighbors,
-            &old_to_new,
-            &mut remapped,
-            &mut remapped_offsets,
-        )?;
-    }
-    // The frozen root keeps ordinal population and its own remapped adjacency.
-    remap_node(
-        population,
-        population,
-        population,
-        offsets,
-        neighbors,
-        &old_to_new,
-        &mut remapped,
-        &mut remapped_offsets,
-    )?;
-    if remapped_offsets.len() != add(nodes, 1)? {
+    if visited != population {
         return Err(BuildError::InvalidTopology(
-            "DiskANN relabeled CSR row count mismatch".into(),
+            "DiskANN breadth-first order is not a live-node bijection".into(),
         ));
     }
-    Ok((source_ordinals, remapped_offsets, remapped))
+    Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn remap_node(
-    local: u32,
-    source: u32,
-    population: u32,
-    offsets: &[u64],
-    neighbors: &[u32],
+/// Remap the sole CSR's native ids to BFS-local ids in one in-place pass.
+fn remap_edges_in_place(
+    neighbors: &mut [u32],
     old_to_new: &[u32],
-    remapped: &mut Vec<u32>,
-    remapped_offsets: &mut Vec<u64>,
+    population: u32,
 ) -> BuildResult<()> {
-    for &target in adjacency_slice(offsets, neighbors, source)? {
-        let value = if target == population {
-            population
-        } else {
-            let index = target as usize;
-            let mapped = *old_to_new.get(index).ok_or_else(|| {
-                BuildError::InvalidTopology("DiskANN adjacency target is outside live".into())
-            })?;
-            if mapped == u32::MAX {
-                return Err(BuildError::InvalidTopology(
-                    "DiskANN adjacency target was not relabeled".into(),
-                ));
-            }
-            mapped
-        };
-        if value == local {
+    for target in neighbors {
+        if *target == population {
+            continue;
+        }
+        let mapped = old_to_new.get(*target as usize).copied().ok_or_else(|| {
+            BuildError::InvalidTopology("DiskANN adjacency target is outside live".into())
+        })?;
+        if mapped == u32::MAX {
             return Err(BuildError::InvalidTopology(
-                "DiskANN relabeling produced a self edge".into(),
+                "DiskANN adjacency target was not relabeled".into(),
             ));
         }
-        remapped.push(value);
+        *target = mapped;
     }
-    remapped_offsets.push(u64::try_from(remapped.len()).map_err(|_| overflow())?);
     Ok(())
 }
 
@@ -1441,7 +1541,7 @@ where
     }
     let index = DiskANNIndex::new(native_config, provider, NonZeroUsize::new(1));
     let context = DefaultContext;
-    let input = Arc::new(snapshot.values);
+    let mut input = snapshot.values;
     let medoid_start = Instant::now();
     cancellation.check()?;
     memtrace::enter(memtrace::PHASE_MEDOID);
@@ -1512,65 +1612,63 @@ where
 
     let extract_start = Instant::now();
     memtrace::enter(memtrace::PHASE_EXTRACT);
-    let mut offsets = reserved_vec(add(end as usize, 1)?)?;
-    offsets.push(0);
-    let mut neighbors = reserved_vec(mul(end as usize, config.max_degree)?)?;
-    let mut list = AdjacencyList::with_capacity(config.max_degree);
-    let mut unique = HashSet::new();
-    unique
-        .try_reserve(config.max_degree)
-        .map_err(|_| BuildError::Allocation)?;
-    stats.min_degree = config.max_degree;
-    for id in 0..end {
-        cancellation.check()?;
-        index
-            .provider()
-            .neighbors()
-            .get_neighbors_sync(id as usize, &mut list)
-            .map_err(|e| native_error("neighbor-extraction", e))?;
-        validate_neighbors(id, end, config.max_degree, &list, &mut unique)?;
-        // SAFETY: The native provider/index is owned only by this coordinator,
-        // every scalar insert/prune is fully awaited, no task is spawned by those
-        // pinned APIs, and id is in the checked 0..N+1 range. There is no concurrent
-        // mutable access while this borrowed logical vector is inspected.
-        let stored = unsafe { index.provider().base_vectors.get_vector_sync(id as usize) };
-        let expected = if id == population {
-            root_vector.as_slice()
-        } else {
-            let start = id as usize * config.dimension;
-            &input[start..start + config.dimension]
-        };
-        if !same_bits(stored, expected) {
-            return Err(BuildError::InvalidTopology(
-                "native DiskANN vector bytes/local ordinal mismatch".into(),
-            ));
-        }
-        neighbors.extend_from_slice(&list);
-        offsets.push(u64::try_from(neighbors.len()).map_err(|_| overflow())?);
-        stats.min_degree = stats.min_degree.min(list.len());
-        stats.max_degree = stats.max_degree.max(list.len());
-        stats.extracted_nodes += 1;
-    }
-    stats.edge_count = neighbors.len();
-    drop(unique);
-    drop(list);
-    // Destroy the native graph before relabeling; only owned CSR bytes remain.
-    drop(index);
     let medoid_ordinal = u32::try_from(medoid_id).map_err(|_| overflow())?;
-    // D8: deterministic breadth-first relabeling from the native medoid, then gather
-    // the snapshot in exactly that order for quantizer training and code encoding.
+    let emitted = {
+        let provider = index.provider();
+        bfs_emit_native_graph(
+            population,
+            medoid_ordinal,
+            end,
+            config.max_degree,
+            &cancellation,
+            |id, list| {
+                provider
+                    .neighbors()
+                    .get_neighbors_sync(id as usize, list)
+                    .map_err(|e| native_error("neighbor-extraction", e))
+            },
+            |id| {
+                // SAFETY: The native provider/index is owned only by this
+                // coordinator, every scalar insert/prune is fully awaited, no task
+                // is spawned by those pinned APIs, and id is in the checked
+                // 0..N+1 range. There is no concurrent mutable access while this
+                // borrowed logical vector is inspected.
+                let stored = unsafe { provider.base_vectors.get_vector_sync(id as usize) };
+                let expected = if id == population {
+                    root_vector.as_slice()
+                } else {
+                    let start = id as usize * config.dimension;
+                    &input[start..start + config.dimension]
+                };
+                if !same_bits(stored, expected) {
+                    return Err(BuildError::InvalidTopology(
+                        "native DiskANN vector bytes/local ordinal mismatch".into(),
+                    ));
+                }
+                Ok(())
+            },
+        )?
+    };
+    stats.min_degree = emitted.min_degree;
+    stats.max_degree = emitted.max_degree;
+    stats.edge_count = emitted.edge_count;
+    stats.extracted_nodes = end;
+    // Destroy the native graph before permuting/encoding; only the owned snapshot
+    // and the sole CSR remain.
+    drop(index);
+    let BfsEmission {
+        source_ordinals,
+        old_to_new,
+        offsets,
+        mut neighbors,
+        ..
+    } = emitted;
     memtrace::enter(memtrace::PHASE_RELABEL);
-    let (source_ordinals, offsets, neighbors) =
-        bfs_relabel(population, medoid_ordinal, &offsets, &neighbors)?;
-    let mut ordered = reserved_vec(mul(population as usize, config.dimension)?)?;
-    for &source in &source_ordinals {
-        let start = source as usize * config.dimension;
-        ordered.extend_from_slice(&input[start..start + config.dimension]);
-    }
+    permute_rows_in_place(&mut input, &source_ordinals, config.dimension)?;
     let quantized = {
         memtrace::enter(memtrace::PHASE_QUANTIZE);
         train_and_encode(
-            &ordered,
+            &input,
             population as usize,
             config.dimension,
             config.metric,
@@ -1579,8 +1677,9 @@ where
             &cancellation,
         )?
     };
-    drop(ordered);
     drop(input);
+    remap_edges_in_place(&mut neighbors, &old_to_new, population)?;
+    drop(old_to_new);
     memtrace::enter(memtrace::PHASE_HANDOFF);
     let mut result = OwnedTopology {
         config_digest: config.digest(),
