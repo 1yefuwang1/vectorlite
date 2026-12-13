@@ -32,6 +32,8 @@ diskann-providers = { version = "=0.60.0", default-features = false }
 diskann-quantization = { version = "=0.60.0", default-features = false }
 diskann-utils = { version = "=0.60.0", default-features = false }
 diskann-vector = { version = "=0.60.0", default-features = false }
+rand = "=0.9.5"
+rand_distr = "=0.5.1"
 serde = "1"
 serde_json = "1"
 sha2 = { version = "=0.11.3", default-features = false }

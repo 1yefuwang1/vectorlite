@@ -1,10 +1,6 @@
 use super::*;
-use diskann_providers::storage::StorageReadProvider;
-use memory_reader::ReaderFault;
-use std::{
-    io::{Read, Seek, SeekFrom},
-    sync::atomic::AtomicUsize,
-};
+use diskann_providers::{storage::FileStorageProvider, utils::find_medoid_with_sampling};
+use std::{io::Write, sync::atomic::AtomicUsize};
 
 fn config(metric: BuildMetric, dimension: usize) -> BuildConfig {
     BuildConfig {
@@ -46,7 +42,7 @@ fn initial_native_toy_api_smoke() {
     assert_eq!(output.stats().inserted_vectors, 3);
     assert_eq!(output.stats().pruned_nodes, 4);
     assert_eq!(output.stats().medoid_full_scan_vectors, 3);
-    assert_eq!(output.stats().medoid_readers_closed, 3);
+    assert_eq!(output.stats().medoid_readers_closed, 0);
     assert_eq!(output.stats().native_alive_tasks_at_teardown, 0);
     assert!(output.stats().coordinator_joined);
     println!("native toy: {output:?}");
@@ -101,7 +97,7 @@ fn singleton_native_medoid_root_and_signed_zero_bytes() {
             assert_eq!(output.stats().inserted_vectors, 1);
             assert_eq!(output.stats().pruned_nodes, 2);
             assert_eq!(output.stats().medoid_full_scan_vectors, 1);
-            assert_eq!(output.stats().medoid_readers_closed, 3);
+            assert_eq!(output.stats().medoid_readers_closed, 0);
             assert!(output.stats().coordinator_joined);
             println!(
                 "singleton {metric:?}: offsets={:?}, edges={:?}",
@@ -235,7 +231,7 @@ fn admission_accounts_alignment_native_extra_row_and_phase_members() {
         admission.provider_graph_bytes,
         3002 * 192 + 60 + 3002 * size_of::<RwLock<()>>() + 1024
     );
-    assert_eq!(admission.medoid_reader_bytes, 64 * 1024 * 1024);
+    assert_eq!(admission.medoid_reader_bytes, 0);
     assert_eq!(
         admission.native_workspace_bytes,
         admission
@@ -347,14 +343,7 @@ fn admission_boundary_shapes_never_estimate_below_their_phase_members() {
         let admission = admit(population, &cfg, budget).unwrap();
         assert!(admission.peak_estimate_bytes >= admission.input_bytes);
         assert!(admission.peak_estimate_bytes >= admission.retained_upper_bytes);
-        assert_eq!(
-            admission.medoid_reader_bytes,
-            if population <= 100_000 {
-                64 * 1024 * 1024
-            } else {
-                0
-            }
-        );
+        assert_eq!(admission.medoid_reader_bytes, 0);
         if population <= 100_000 {
             assert!(
                 admission.peak_estimate_bytes
@@ -611,176 +600,170 @@ fn ambient_current_thread_and_multithread_tokio_remain_safe_and_joined() {
     }
 }
 
-fn memory_storage() -> MemoryStorage {
-    MemoryStorage::new(
-        Arc::new(vec![0.0, 0.0, 1.0, 0.0, 0.0, 1.0]),
-        3,
-        2,
-        Cancellation::default(),
+fn medoid_fixture(population: usize, dimension: usize) -> Vec<f32> {
+    (0..population * dimension)
+        .map(|index| {
+            let mixed = (index as u64)
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((mixed >> 40) as f32) / 4096.0 - 4.0
+        })
+        .collect()
+}
+
+fn write_medoid_binary(
+    path: &std::path::Path,
+    values: &[f32],
+    population: usize,
+    dimension: usize,
+) {
+    let mut bytes = Vec::with_capacity(8 + values.len() * 4);
+    bytes.extend_from_slice(&(population as u32).to_le_bytes());
+    bytes.extend_from_slice(&(dimension as u32).to_le_bytes());
+    for value in values {
+        bytes.extend_from_slice(&value.to_le_bytes());
+    }
+    let mut file = std::fs::File::create(path).unwrap();
+    file.write_all(&bytes).unwrap();
+    file.sync_all().unwrap();
+}
+
+fn pinned_medoid(
+    values: &[f32],
+    population: usize,
+    dimension: usize,
+    seed: u64,
+) -> (Vec<f32>, usize) {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("vectors.bin");
+    write_medoid_binary(&path, values, population, dimension);
+    find_medoid_with_sampling::<f32, _>(
+        path.to_str().unwrap(),
+        &FileStorageProvider,
+        MAX_MEDOID_SAMPLE_SIZE,
+        &mut create_rnd_from_optional_seed(Some(seed)),
     )
     .unwrap()
 }
-fn native_medoid_with_audit(storage: &MemoryStorage) -> BuildResult<(Vec<f32>, usize)> {
-    let native = find_medoid_with_sampling::<f32, _>(
-        MemoryStorage::KEY,
-        storage,
-        MAX_MEDOID_SAMPLE_SIZE,
-        &mut create_rnd_from_optional_seed(Some(42)),
-    );
-    storage.finish(native.is_ok())?;
-    native.map_err(|error| native_error("medoid", error))
-}
 
 #[test]
-fn checked_memory_read_seek_preserves_exact_le_bytes_and_rejects_outside_seeks() {
-    let storage = memory_storage();
-    assert!(storage.exists(MemoryStorage::KEY));
-    assert!(!storage.exists("arbitrary-file-path"));
-    assert_eq!(storage.get_length(MemoryStorage::KEY).unwrap(), 32);
-    let mut reader = storage.open_reader(MemoryStorage::KEY).unwrap();
-    let mut bytes = Vec::new();
-    for width in [1, 3, 5, 23] {
-        let mut chunk = vec![0; width];
-        reader.read_exact(&mut chunk).unwrap();
-        bytes.extend(chunk);
-    }
-    let mut expected = Vec::new();
-    expected.extend_from_slice(&3_u32.to_le_bytes());
-    expected.extend_from_slice(&2_u32.to_le_bytes());
-    for value in [0_f32, 0.0, 1.0, 0.0, 0.0, 1.0] {
-        expected.extend_from_slice(&value.to_le_bytes());
-    }
-    assert_eq!(bytes, expected);
-    reader.seek(SeekFrom::Start(17)).unwrap();
-    let mut mid = [0; 3];
-    reader.read_exact(&mut mid).unwrap();
-    assert_eq!(mid, expected[17..20]);
-    assert!(reader.seek(SeekFrom::Start(u64::MAX)).is_err());
-    assert!(reader.seek(SeekFrom::End(1)).is_err());
-    assert!(reader.seek(SeekFrom::Current(i64::MIN)).is_err());
-    drop(reader);
-    assert!(
-        matches!(storage.finish(false), Err(BuildError::InputRead(message)) if message.contains("seek outside"))
-    );
-}
-
-#[test]
-fn public_medoid_memory_bridge_requires_all_readers_closed_and_exact_scan() {
-    let storage = memory_storage();
-    let mut reader = storage.open_reader(MemoryStorage::KEY).unwrap();
-    let mut header = [0; 8];
-    reader.read_exact(&mut header).unwrap();
-    assert!(
-        matches!(storage.finish(false), Err(BuildError::InputRead(message)) if message.contains("escaped"))
-    );
-    drop(reader);
-    assert!(
-        matches!(storage.finish(true), Err(BuildError::InputRead(message)) if message.contains("cardinality"))
-    );
-    let complete = memory_storage();
-    let (root, ordinal) = native_medoid_with_audit(&complete).unwrap();
-    assert_eq!(ordinal, 0);
-    assert_eq!(root, [0.0, 0.0]);
-    let stats = complete.finish(true).unwrap();
-    assert_eq!(stats.full_scan_vectors, 3);
-    assert_eq!(stats.readers_closed, 3);
-    assert_eq!(stats.bytes_read, 72);
-}
-
-#[test]
-fn public_medoid_read_open_and_length_errors_fail_closed() {
-    for fault in [
-        ReaderFault::Open(0),
-        ReaderFault::Open(1),
-        ReaderFault::Open(2),
-        ReaderFault::Length,
-        ReaderFault::Read {
-            reader: 0,
-            at: 0,
-            eof: false,
-        },
-        ReaderFault::Read {
-            reader: 1,
-            at: 8,
-            eof: false,
-        },
-        ReaderFault::Read {
-            reader: 2,
-            at: 8,
-            eof: false,
-        },
-    ] {
-        let mut storage = memory_storage();
-        storage.set_fault(fault);
-        assert!(
-            native_medoid_with_audit(&storage).is_err(),
-            "fault={fault:?}"
-        );
+fn direct_sampled_medoid_matches_the_pinned_helper_and_scans_every_row() {
+    for (population, dimension) in [(3usize, 2usize), (100, 3), (50_001, 3), (100_001, 2)] {
+        let values = medoid_fixture(population, dimension);
+        let (root, ordinal, stats) =
+            find_medoid_sampled(&values, population, dimension, 42, &Cancellation::default())
+                .unwrap();
+        let (pinned_root, pinned_ordinal) = pinned_medoid(&values, population, dimension, 42);
+        assert_eq!(ordinal, pinned_ordinal, "N={population} D={dimension}");
+        assert_eq!(root, pinned_root, "N={population} D={dimension}");
+        assert_eq!(stats.full_scan_vectors, population);
+        assert_eq!(stats.readers_closed, 0);
+        assert!(stats.read_bytes >= (population * dimension * 4) as u64);
+        assert!(stats.read_bytes <= 2 * (population * dimension * 4) as u64);
+        // Pass 2 really visits every row, not only the sampled rows.
+        let mut checks = 0;
+        find_medoid_sampled_with(&values, population, dimension, 42, || {
+            checks += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert!(checks >= population, "N={population} checks={checks}");
     }
 }
 
 #[test]
-fn swallowed_native_iterator_read_errors_and_eof_are_recovered_by_latch() {
-    for at in [16, 24, 28] {
-        for eof in [false, true] {
-            let mut storage = memory_storage();
-            storage.set_fault(ReaderFault::Read { reader: 2, at, eof });
-            // The unmodified public helper actually succeeds using a truncated
-            // nearest-vector scan. It is not sufficient to trust its Result.
-            let native = find_medoid_with_sampling::<f32, _>(
-                MemoryStorage::KEY,
-                &storage,
-                MAX_MEDOID_SAMPLE_SIZE,
-                &mut create_rnd_from_optional_seed(Some(42)),
-            );
-            assert!(
-                native.is_ok(),
-                "qualify the upstream swallowed-error hazard"
-            );
-            assert!(
-                matches!(storage.finish(true), Err(BuildError::InputRead(message)) if message.contains("injected medoid read failure"))
-            );
+fn f32_centroid_contract_selects_the_same_row_as_the_pinned_helper() {
+    let values = [16777216.0_f32, 1.0, 1.0, 1.0, -16777216.0, 0.0];
+    let (root, ordinal, _) =
+        find_medoid_sampled(&values, 6, 1, 42, &Cancellation::default()).unwrap();
+    assert_eq!(ordinal, 5);
+    assert_eq!(root, [0.0]);
+    let (pinned_root, pinned_ordinal) = pinned_medoid(&values, 6, 1, 42);
+    assert_eq!(ordinal, pinned_ordinal);
+    assert_eq!(root, pinned_root);
+}
+
+#[test]
+fn unsampled_true_nearest_row_is_still_selected() {
+    const POPULATION: usize = 50_001;
+    // Mirror the pinned Bernoulli draw only to identify an unsampled ordinal.
+    let sampling_rate = MAX_MEDOID_SAMPLE_SIZE as f64 / POPULATION as f64;
+    let distribution = StandardUniform;
+    let (seed, sampled, target) = (1..1024)
+        .find_map(|seed| {
+            let mut rng = create_rnd_from_optional_seed(Some(seed));
+            let mut sampled = vec![false; POPULATION];
+            for slot in &mut sampled {
+                let draw: f64 = distribution.sample(&mut rng);
+                *slot = draw < sampling_rate;
+            }
+            sampled
+                .iter()
+                .position(|flag| !flag)
+                .map(|target| (seed, sampled, target))
+        })
+        .expect("a deterministic seed must leave at least one row unsampled");
+    // Every sampled row is 0 or 4, so the f32 centroid is 2. Every unsampled row
+    // sits exactly at 2; a sample-only implementation can only find sampled rows.
+    let mut values = vec![2.0_f32; POPULATION];
+    let mut sampled_index = 0usize;
+    for (ordinal, is_sampled) in sampled.iter().enumerate() {
+        if *is_sampled {
+            values[ordinal] = if sampled_index.is_multiple_of(2) {
+                0.0
+            } else {
+                4.0
+            };
+            sampled_index += 1;
         }
     }
+    let (root, ordinal, _) =
+        find_medoid_sampled(&values, POPULATION, 1, seed, &Cancellation::default()).unwrap();
+    assert_eq!(ordinal, target);
+    assert_eq!(root, [2.0]);
 }
 
 #[test]
-fn medoid_sparse_sampling_seek_errors_and_exact_full_scan_are_qualified() {
-    let population = 100_001;
-    let values: Vec<f32> = (0..population).map(|id| id as f32).collect();
-    let good = MemoryStorage::new(
-        Arc::new(values.clone()),
-        population,
-        1,
-        Cancellation::default(),
-    )
-    .unwrap();
-    let (root, ordinal) = native_medoid_with_audit(&good).unwrap();
-    assert_eq!(root[0], ordinal as f32);
-    assert_eq!(
-        good.finish(true).unwrap().full_scan_vectors,
-        population as usize
-    );
-    let mut bad =
-        MemoryStorage::new(Arc::new(values), population, 1, Cancellation::default()).unwrap();
-    bad.set_fault(ReaderFault::Seek(1));
-    assert!(
-        matches!(native_medoid_with_audit(&bad), Err(BuildError::InputRead(message)) if message.contains("seek failure"))
-    );
+fn exact_ties_keep_the_first_ordinal_and_mid_scan_cancellation_is_terminal() {
+    let values = [0.0_f32, 0.0, 0.0];
+    let (root, ordinal, _) =
+        find_medoid_sampled(&values, 3, 1, 42, &Cancellation::default()).unwrap();
+    assert_eq!(ordinal, 0);
+    assert_eq!(root, [0.0]);
+    let cancelled = Cancellation::default();
+    cancelled.cancel();
+    assert!(matches!(
+        find_medoid_sampled(&values, 3, 1, 42, &cancelled),
+        Err(BuildError::Cancelled)
+    ));
+    let mut checks = 0;
+    let error = find_medoid_sampled_with(&values, 3, 1, 42, || {
+        checks += 1;
+        if checks == 2 {
+            Err(BuildError::Cancelled)
+        } else {
+            Ok(())
+        }
+    })
+    .unwrap_err();
+    assert!(matches!(error, BuildError::Cancelled));
+    assert_eq!(checks, 2);
 }
 
 #[test]
-fn medoid_first_error_latch_keeps_original_error_over_cancellation() {
-    let cancel = Cancellation::default();
-    let storage = MemoryStorage::new(Arc::new(vec![1.0]), 1, 1, cancel.clone()).unwrap();
-    assert!(storage.open_reader("not-the-owned-object").is_err());
-    cancel.cancel();
-    let mut reader = storage.open_reader(MemoryStorage::KEY).unwrap();
-    assert!(reader.read(&mut [0; 1]).is_err());
-    drop(reader);
-    assert!(
-        matches!(storage.finish(false), Err(BuildError::InputRead(message)) if message.contains("unknown native medoid"))
-    );
+fn medoid_rejects_empty_and_malformed_snapshots_before_scanning() {
+    assert!(matches!(
+        find_medoid_sampled(&[], 0, 1, 42, &Cancellation::default()),
+        Err(BuildError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        find_medoid_sampled(&[1.0], 1, 2, 42, &Cancellation::default()),
+        Err(BuildError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        find_medoid_sampled(&[1.0], 1, 0, 42, &Cancellation::default()),
+        Err(BuildError::InvalidInput(_))
+    ));
 }
 
 #[test]
@@ -819,17 +802,6 @@ fn native_full_precision_dimension_error_is_propagated_without_partial_success()
     assert_eq!(rt.metrics().num_alive_tasks(), 0);
     drop(index);
     drop(rt);
-}
-
-#[test]
-fn cancelled_medoid_reads_fail_terminally_instead_of_retrying_interrupted() {
-    let cancel = Cancellation::default();
-    let storage = MemoryStorage::new(Arc::new(vec![1.0, 0.0]), 1, 2, cancel.clone()).unwrap();
-    cancel.cancel();
-    assert!(matches!(
-        native_medoid_with_audit(&storage),
-        Err(BuildError::Cancelled)
-    ));
 }
 
 #[test]

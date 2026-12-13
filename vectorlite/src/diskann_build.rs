@@ -41,17 +41,15 @@ use diskann_providers::{
             SetStartPoints,
         },
     },
-    utils::{
-        create_rnd_from_optional_seed, find_medoid_with_sampling, MAX_MEDOID_SAMPLE_SIZE,
-        READ_WRITE_BLOCK_SIZE,
-    },
+    utils::{create_rnd_from_optional_seed, MAX_MEDOID_SAMPLE_SIZE},
 };
-use diskann_vector::distance::Metric;
+use diskann_vector::{
+    distance::{Metric, SquaredL2},
+    PureDistanceFunction,
+};
+use rand::distr::Distribution;
+use rand_distr::StandardUniform;
 use sha2::{Digest, Sha256};
-
-#[path = "diskann_build/memory_reader.rs"]
-mod memory_reader;
-use memory_reader::MemoryStorage;
 
 #[cfg(feature = "memtrace")]
 #[path = "diskann_build/memtrace.rs"]
@@ -87,7 +85,6 @@ pub enum BuildError {
     InvalidConfig(String),
     Limit(String),
     Allocation,
-    InputRead(String),
     Native {
         stage: &'static str,
         message: String,
@@ -105,7 +102,6 @@ impl fmt::Display for BuildError {
             Self::InvalidInput(s)
             | Self::InvalidConfig(s)
             | Self::Limit(s)
-            | Self::InputRead(s)
             | Self::InvalidTopology(s)
             | Self::Coordinator(s) => f.write_str(s),
             Self::Native { stage, message } => write!(f, "DiskANN {stage}: {message}"),
@@ -510,12 +506,9 @@ fn admit_capacity(
         runtime_bytes,
         external,
     ])?;
-    let medoid_reader_bytes = if population <= 2 * MAX_MEDOID_SAMPLE_SIZE {
-        // The pinned dense sample reader's buffered block.
-        READ_WRITE_BLOCK_SIZE
-    } else {
-        0
-    };
+    // T2 computes the sampled medoid directly over the owned snapshot; the pinned
+    // dense reader no longer exists on any shape.
+    let medoid_reader_bytes = 0;
     let medoid_phase = add_peak(&[
         input_bytes,
         provider_vector_bytes,
@@ -655,6 +648,110 @@ fn validate_numeric(vector: &[f32], metric: BuildMetric) -> BuildResult<()> {
         }.into()));
     }
     Ok(())
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct MedoidStats {
+    read_bytes: u64,
+    full_scan_vectors: usize,
+    readers_closed: usize,
+}
+
+/// Reproduce the pinned sampled-medoid helper directly over the owned snapshot.
+///
+/// Pass 1 draws the same deterministic Bernoulli sample from the seeded `StdRng`
+/// and accumulates an **f32** centroid of the sampled rows only (no norm pass).
+/// Pass 2 evaluates `SquaredL2` between that centroid and every original row in
+/// ordinal order, keeping the first strict minimum. This is exactly the pinned
+/// two-pass contract; a sample-only scan or an f64 centroid changes the graph.
+fn find_medoid_sampled(
+    values: &[f32],
+    population: usize,
+    dimension: usize,
+    seed: u64,
+    cancellation: &Cancellation,
+) -> BuildResult<(Vec<f32>, usize, MedoidStats)> {
+    find_medoid_sampled_with(values, population, dimension, seed, || cancellation.check())
+}
+
+fn find_medoid_sampled_with<F>(
+    values: &[f32],
+    population: usize,
+    dimension: usize,
+    seed: u64,
+    mut check: F,
+) -> BuildResult<(Vec<f32>, usize, MedoidStats)>
+where
+    F: FnMut() -> BuildResult<()>,
+{
+    let length = mul(population, dimension)?;
+    if values.len() != length || population == 0 || dimension == 0 {
+        return Err(BuildError::InvalidInput(
+            "invalid native medoid snapshot shape".into(),
+        ));
+    }
+    let sampling_rate = if MAX_MEDOID_SAMPLE_SIZE >= population {
+        1.0
+    } else {
+        MAX_MEDOID_SAMPLE_SIZE as f64 / population as f64
+    };
+    let mut rng = create_rnd_from_optional_seed(Some(seed));
+    let distribution = StandardUniform;
+    let mut centroid = reserved_vec::<f32>(dimension)?;
+    centroid.resize(dimension, 0.0);
+    let mut sampled = 0usize;
+    let mut read_bytes = 0u64;
+    for ordinal in 0..population {
+        let draw: f64 = distribution.sample(&mut rng);
+        if draw < sampling_rate {
+            check()?;
+            let start = ordinal * dimension;
+            for (target, &value) in centroid.iter_mut().zip(&values[start..start + dimension]) {
+                *target += value;
+            }
+            sampled += 1;
+            read_bytes = read_bytes
+                .checked_add((dimension * 4) as u64)
+                .ok_or_else(overflow)?;
+        }
+    }
+    if sampled == 0 {
+        return Err(native_error(
+            "medoid",
+            "Trying to compute centroid on zero vectors",
+        ));
+    }
+    let divisor = sampled as f32;
+    for value in &mut centroid {
+        *value /= divisor;
+    }
+    let mut best = f32::MAX;
+    let mut best_id = None;
+    for ordinal in 0..population {
+        check()?;
+        let start = ordinal * dimension;
+        let distance = SquaredL2::evaluate(centroid.as_slice(), &values[start..start + dimension]);
+        if distance < best {
+            best = distance;
+            best_id = Some(ordinal);
+        }
+        read_bytes = read_bytes
+            .checked_add((dimension * 4) as u64)
+            .ok_or_else(overflow)?;
+    }
+    let best_id = best_id.ok_or_else(|| native_error("medoid", "medoid not found"))?;
+    let start = best_id * dimension;
+    let mut medoid = reserved_vec::<f32>(dimension)?;
+    medoid.extend_from_slice(&values[start..start + dimension]);
+    Ok((
+        medoid,
+        best_id,
+        MedoidStats {
+            read_bytes,
+            full_scan_vectors: population,
+            readers_closed: 0,
+        },
+    ))
 }
 
 /// Cooperative cancellation only; it cannot preempt an arbitrary native operation.
@@ -1345,26 +1442,16 @@ where
     let index = DiskANNIndex::new(native_config, provider, NonZeroUsize::new(1));
     let context = DefaultContext;
     let input = Arc::new(snapshot.values);
-    let storage = MemoryStorage::new(
-        input.clone(),
-        population,
-        config.dimension,
-        cancellation.clone(),
-    )?;
     let medoid_start = Instant::now();
     cancellation.check()?;
     memtrace::enter(memtrace::PHASE_MEDOID);
-    let mut rng = create_rnd_from_optional_seed(Some(config.seed));
-    let native_medoid = find_medoid_with_sampling::<f32, _>(
-        MemoryStorage::KEY,
-        &storage,
-        MAX_MEDOID_SAMPLE_SIZE,
-        &mut rng,
-    );
-    // The public helper internally has an error-as-EOF iterator. A first-error
-    // latch and exact full-scan/closed-reader postconditions make it fail closed.
-    let io = storage.finish(native_medoid.is_ok())?;
-    let (medoid, medoid_id) = native_medoid.map_err(|e| native_error("medoid", e))?;
+    let (medoid, medoid_id, medoid_stats) = find_medoid_sampled(
+        &input,
+        population as usize,
+        config.dimension,
+        config.seed,
+        &cancellation,
+    )?;
     cancellation.check()?;
     if medoid_id >= population as usize || medoid.len() != config.dimension {
         return Err(BuildError::InvalidTopology(
@@ -1387,12 +1474,11 @@ where
         native_workers: 1,
         native_coordinator_threads: 1,
         medoid_time: medoid_start.elapsed(),
-        medoid_read_bytes: io.bytes_read,
-        medoid_full_scan_vectors: io.full_scan_vectors,
-        medoid_readers_closed: io.readers_closed,
+        medoid_read_bytes: medoid_stats.read_bytes,
+        medoid_full_scan_vectors: medoid_stats.full_scan_vectors,
+        medoid_readers_closed: medoid_stats.readers_closed,
         ..BuildStats::default()
     };
-    drop(storage);
     drop(medoid);
 
     let insert_start = Instant::now();
