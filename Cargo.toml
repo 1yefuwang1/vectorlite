@@ -26,7 +26,9 @@ path = "benchmark/distance_kernels.rs"
 harness = false
 
 [dependencies]
-bytemuck = { version = "1", default-features = false, features = ["derive"] }# Keep the pre-1.0 graph/provider contracts behind our private SQLite adapter.
+bytemuck = { version = "1", default-features = false, features = ["derive"] }
+
+# Keep the pre-1.0 graph/provider contracts behind our private SQLite adapter.
 diskann = { version = "=0.60.0", default-features = false }
 diskann-providers = { version = "=0.60.0", default-features = false }
 diskann-quantization = { version = "=0.60.0", default-features = false }

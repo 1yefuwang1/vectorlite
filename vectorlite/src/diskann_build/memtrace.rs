@@ -141,12 +141,21 @@ impl Counter {
         let live = self.live.load(Ordering::Relaxed);
         self.active_phase.store(phase, Ordering::Relaxed);
         self.entries[phase].store(live, Ordering::Relaxed);
-        self.bump_phase(phase, live);
+        // A phase boundary starts a fresh high-water mark at the current live total;
+        // a previous, larger peak for this phase must not survive a re-entry.
+        self.phases[phase].store(live, Ordering::Relaxed);
     }
 
     fn begin(&self) {
         let live = self.live.load(Ordering::Relaxed);
         self.baseline.store(live, Ordering::Relaxed);
+        // Every build is a new census: a prior build's global and per-phase peaks must
+        // not leak into this one even when the same process runs both.
+        self.peak.store(0, Ordering::Relaxed);
+        for (peak, entry) in self.phases.iter().zip(self.entries.iter()) {
+            peak.store(0, Ordering::Relaxed);
+            entry.store(0, Ordering::Relaxed);
+        }
         self.enter(PHASE_MATERIALIZE);
     }
 
@@ -292,5 +301,82 @@ mod tests {
         assert_eq!(trace.phases[PHASE_EXTRACT].peak_requested_bytes, 15);
         assert_eq!(trace.phases[PHASE_QUANTIZE].peak_requested_bytes, 23);
         assert_eq!(trace.peak_requested_bytes, 23);
+    }
+
+    #[test]
+    fn begin_resets_every_counter_between_two_consecutive_builds() {
+        let counter = Counter::new();
+        counter.begin();
+        counter.enter(PHASE_INSERT);
+        counter.add(8192);
+        let first = counter.snapshot();
+        assert_eq!(first.peak_requested_bytes, 8192);
+        assert_eq!(first.phases[PHASE_INSERT].peak_requested_bytes, 8192);
+        counter.sub(8192);
+        counter.begin();
+        let second = counter.snapshot();
+        assert_eq!(second.baseline_requested_bytes, 0);
+        assert_eq!(second.live_requested_bytes, 0);
+        assert_eq!(second.peak_requested_bytes, 0);
+        for phase in &second.phases {
+            assert_eq!(phase.peak_requested_bytes, 0, "{}", phase.phase);
+            assert_eq!(phase.live_at_entry_bytes, 0, "{}", phase.phase);
+        }
+    }
+
+    #[test]
+    fn allocation_before_begin_does_not_leak_into_later_phase_peaks() {
+        let counter = Counter::new();
+        counter.add(1 << 20);
+        counter.begin();
+        let started = counter.snapshot();
+        assert_eq!(started.baseline_requested_bytes, 1 << 20);
+        assert_eq!(started.peak_requested_bytes, 0);
+        assert_eq!(
+            started.phases[PHASE_MATERIALIZE].peak_requested_bytes,
+            1 << 20
+        );
+        counter.enter(PHASE_EXTRACT);
+        counter.add(4096);
+        let trace = counter.snapshot();
+        assert_eq!(trace.phases[PHASE_EXTRACT].live_at_entry_bytes, 1 << 20);
+        assert_eq!(
+            trace.phases[PHASE_EXTRACT].peak_requested_bytes,
+            (1 << 20) + 4096
+        );
+        assert_eq!(trace.peak_requested_bytes, (1 << 20) + 4096);
+    }
+
+    #[test]
+    fn entering_a_phase_resets_that_phase_high_water_to_the_current_live_total() {
+        let counter = Counter::new();
+        counter.begin();
+        counter.enter(PHASE_EXTRACT);
+        counter.add(1000);
+        counter.enter(PHASE_INSERT);
+        counter.sub(900);
+        counter.enter(PHASE_EXTRACT);
+        let trace = counter.snapshot();
+        assert_eq!(trace.live_requested_bytes, 100);
+        assert_eq!(trace.phases[PHASE_EXTRACT].live_at_entry_bytes, 100);
+        assert_eq!(trace.phases[PHASE_EXTRACT].peak_requested_bytes, 100);
+        assert_eq!(trace.phases[PHASE_INSERT].peak_requested_bytes, 1000);
+    }
+
+    #[test]
+    fn worker_thread_allocation_marker_is_attributed_to_the_active_phase() {
+        let counter = Counter::new();
+        counter.begin();
+        counter.enter(PHASE_INSERT);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                // Simulate an allocator callback on the private runtime worker while
+                // the coordinator has globally tagged the insert phase.
+                counter.add(4096);
+            });
+        });
+        let trace = counter.snapshot();
+        assert_eq!(trace.phases[PHASE_INSERT].peak_requested_bytes, 4096);
+        assert_eq!(trace.peak_requested_bytes, 4096);
     }
 }

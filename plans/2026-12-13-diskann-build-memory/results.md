@@ -21,7 +21,7 @@ never below it). The graph is byte-identical on all three shapes.
 | Shape | Raw vectors | Baseline live peak | Final live peak | Final / raw | Hard ceiling | Measured target |
 |---|---:|---:|---:|---:|---:|---:|
 | SIFT 100k x 128 | 48.83 MiB | 182.75 MiB | **84.08 MiB** | 1.72x | 2.0x | ~1.9x |
-| SIFT 500k x 128 | 244.14 MiB | 750.00 MiB | **420.16 MiB** | 1.72x | 2.0x | ~1.9x |
+| SIFT 500k x 128 | 244.14 MiB | 750.00 MiB | **420.16 MiB** | 1.72x | 2.0x | 412-426 MiB |
 | Fashion 60k x 784 | 179.44 MiB | 435.58 MiB | **211.26 MiB** | 1.18x | 2.0x | ~1.24x |
 
 The working tree is clean and the full suite is green. `cargo fmt`, Clippy, Cargo workspace
@@ -66,9 +66,10 @@ instrumentation does not change the build). "Final" is the T5 build.
 | quantize | 150.02 | 76.44 | **749.99** | 381.92 | 420.64 | **211.26** |
 | handoff | 40.63 | 27.70 | 203.06 | 138.25 | 39.61 | 31.87 |
 
-The baseline peak is at quantize (749.99 MiB at 500k). The final peak is at extract
-(420.16 MiB at 500k); encode falls to 381.92 MiB. At 100k and Fashion the final peak is the
-quantize phase.
+The baseline peak is at quantize (749.99 MiB at 500k). The final peak is at extract:
+420.16 MiB at 500k and 84.08 MiB at 100k; the quantize phase falls to 381.92 MiB at 500k and
+76.44 MiB at 100k. At Fashion the final peak is the quantize phase (211.26 MiB, above
+extract's 200.63 MiB).
 
 The plan asked for the untouched baseline encode peak and the post-T3/T4 pre-T5 Extract
 peak as separate measurements:

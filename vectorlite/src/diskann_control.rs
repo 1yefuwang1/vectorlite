@@ -551,6 +551,10 @@ fn build(
     let config = jobs::build_config_for(&table, &j.build);
     native::admit(n, &config, limits).map_err(native_error)?;
     let sessions = registration.sessions(Some(budget as u64))?;
+    // Start the allocator census before SQL materialization so the materialize phase
+    // owns those allocations; the native coordinator deliberately does not reset it.
+    #[cfg(feature = "memtrace")]
+    native::memtrace_begin();
     let materialized = guard.materialize(|readers| {
         jobs::materialize_snapshot(&table, &b, readers, budget.saturating_sub(external))
     })?;

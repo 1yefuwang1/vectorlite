@@ -305,7 +305,10 @@ fn visited_workspace_uses_both_pinned_structures_and_evaluates_to_known_constant
     for population in [100, 3000] {
         let nodes = population + 1;
         assert_eq!(
-            visited_workspace_bytes(&native, &cfg, nodes).unwrap(),
+            visited_workspace_bytes(&native, &cfg, nodes)
+                .unwrap()
+                .total()
+                .unwrap(),
             212_992,
             "N={population}"
         );
@@ -313,14 +316,104 @@ fn visited_workspace_uses_both_pinned_structures_and_evaluates_to_known_constant
     let mut high_l = cfg.clone();
     high_l.construction_l = 1000;
     assert_eq!(
-        visited_workspace_bytes(&native, &high_l, 101).unwrap(),
+        visited_workspace_bytes(&native, &high_l, 101)
+            .unwrap()
+            .total()
+            .unwrap(),
         2_359_296
     );
     assert_eq!(
-        visited_workspace_bytes(&native, &cfg, 500_001).unwrap(),
+        visited_workspace_bytes(&native, &cfg, 500_001)
+            .unwrap()
+            .total()
+            .unwrap(),
         18_874_368
     );
     assert_eq!(size_of::<Neighbor<u32>>(), 8);
+}
+
+#[test]
+fn large_l_admission_retains_the_pooled_search_scratch_in_extract_and_encode() {
+    let mut cfg = config(BuildMetric::L2Squared, 2);
+    cfg.construction_l = 65_536;
+    let population = 100usize;
+    let native = cfg.native_config().unwrap();
+    let visited = visited_workspace_bytes(&native, &cfg, population + 1).unwrap();
+    // Analytical split: R32/L65536 hints a 3.9M-entry pooled set (8,388,608
+    // buckets at 5 bytes) and a 4.2M-entry record, each charged twice for growth.
+    assert_eq!(visited.pooled_hash_bytes, 83_886_080);
+    assert_eq!(visited.per_insert_record_bytes, 67_108_864);
+    let mut budget = limits();
+    budget.memory_budget_bytes = 2 * 1024 * 1024 * 1024;
+    let admission = admit(population, &cfg, budget).unwrap();
+    // The relabel scratch excludes the retained pool, which both phases must add.
+    let relabel =
+        4 * population + 4 * population + population + population.div_ceil(8) + 8 + 32 * 8;
+    assert_eq!(
+        admission.extract_workspace_bytes,
+        relabel + visited.pooled_hash_bytes
+    );
+    let plan = resolve_quantizer_plan(
+        cfg.quantization,
+        cfg.dimension,
+        cfg.metric,
+        population as u64,
+    )
+    .unwrap();
+    assert_eq!(
+        admission.encode_workspace_bytes,
+        plan.encode_workspace_bytes().unwrap() + 4 * population + visited.pooled_hash_bytes
+    );
+    let metadata = admission.retained_upper_bytes - admission.artifact_upper_bytes;
+    let stack = admission.native_coordinator_stack_bytes;
+    let runtime = admission.runtime_and_allocator_allowance_bytes;
+    let external = admission.external_reservation_bytes;
+    let medoid = admission.input_bytes
+        + admission.provider_vector_bytes
+        + admission.provider_graph_bytes
+        + admission.medoid_reader_bytes
+        + stack
+        + runtime
+        + external;
+    let insert = admission.input_bytes
+        + admission.provider_vector_bytes
+        + admission.provider_graph_bytes
+        + admission.insert_workspace_bytes
+        + stack
+        + runtime
+        + external;
+    let extract = admission.input_bytes
+        + admission.provider_vector_bytes
+        + admission.provider_graph_bytes
+        + metadata
+        + admission.extract_workspace_bytes
+        + stack
+        + runtime
+        + external;
+    let encode = admission.input_bytes
+        + admission.retained_upper_bytes
+        + admission.encode_workspace_bytes
+        + stack
+        + runtime
+        + external;
+    let handoff = admission.retained_upper_bytes + runtime + external;
+    assert_eq!(
+        admission.peak_estimate_bytes,
+        [
+            admission.input_bytes,
+            medoid,
+            insert,
+            extract,
+            encode,
+            handoff
+        ]
+        .into_iter()
+        .max()
+        .unwrap()
+    );
+    assert!(admission.peak_estimate_bytes >= extract);
+    assert!(admission.peak_estimate_bytes >= encode);
+    assert!(extract - visited.pooled_hash_bytes > 0);
 }
 
 #[test]
@@ -1115,15 +1208,25 @@ fn in_place_edge_remap_preserves_the_frozen_root_and_rejects_missing_maps() {
 
 #[test]
 fn owned_provider_alignment_rotation_preserves_every_logical_row() {
-    let population = 10usize;
-    let dimension = 8usize;
+    let population = 12usize;
+    let dimension = 16usize;
     let values: Vec<f32> = (0..population * dimension)
         .map(|index| (index as f32) * 0.5 - 7.0)
         .collect();
     let mut provider =
         OwnedProvider::new(values.clone(), population, dimension, Metric::L2, 4).unwrap();
     provider.set_start_point(&values[..dimension]).unwrap();
-    provider.align_rows().unwrap();
+    // A safe `Vec` always starts at its own allocation, so a literal sub-slice base
+    // cannot be constructed without aliasing it. A sub-slice of a larger allocation
+    // would present a nonzero base offset within a cache line, so feed that offset
+    // directly; dimension 16 means any such offset must rotate.
+    provider.align_rows_from_offset(12).unwrap();
+    assert_ne!(
+        provider.row_shift(),
+        0,
+        "a misaligned base with dimension >= 16 and a 12-byte offset must rotate"
+    );
+    assert_eq!(provider.row_shift(), 3);
     for id in 0..population {
         assert_eq!(
             provider.row(id as u32).unwrap(),

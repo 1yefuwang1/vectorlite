@@ -472,13 +472,13 @@ touching the others. No schema, format or protocol change is planned.
 
 | ID | Task | Status |
 |---|---|---|
-| T0 | Measurement (phase-tagged allocator census) | pending |
-| T1 | Phase-aware admission | pending |
-| T2 | Sampled medoid without dense reader | pending |
-| T3 | Single-CSR emission and in-place permutation | pending |
-| T4 | Slab-direct encoding | pending |
-| T5 | Owned zero-copy vector store | pending |
-| T6 | Integration and acceptance | pending |
+| T0 | Measurement (phase-tagged allocator census) | completed |
+| T1 | Phase-aware admission | completed |
+| T2 | Sampled medoid without dense reader | completed |
+| T3 | Single-CSR emission and in-place permutation | completed |
+| T4 | Slab-direct encoding | completed |
+| T5 | Owned zero-copy vector store | completed |
+| T6 | Integration and acceptance | completed |
 
 Statuses track progress only; they are not review approvals.
 

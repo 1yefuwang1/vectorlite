@@ -54,8 +54,15 @@ mod memtrace {
     pub(crate) const PHASE_RELABEL: usize = 5;
     pub(crate) const PHASE_QUANTIZE: usize = 6;
     pub(crate) const PHASE_HANDOFF: usize = 7;
-    pub(crate) fn begin() {}
     pub(crate) fn enter(_phase: usize) {}
+}
+
+/// Start the process-wide allocator census before any build-side SQL materialization.
+/// The control frontend owns this boundary; the native coordinator must not reset a
+/// trace that already contains the materialize phase.
+#[cfg(feature = "memtrace")]
+pub(crate) fn memtrace_begin() {
+    memtrace::begin();
 }
 
 #[path = "diskann_build/owned_provider.rs"]
@@ -283,9 +290,11 @@ pub struct MemoryAdmission {
     pub provider_graph_bytes: usize,
     /// Phase-member bound for insert-time search/prune scratch.
     pub insert_workspace_bytes: usize,
-    /// Phase-member bound for extraction/relabel scratch (CSR setup excluded).
+    /// Phase-member bound for extraction/relabel scratch (CSR setup excluded) plus
+    /// the retained pooled search scratch, which stays live until `compute` returns.
     pub extract_workspace_bytes: usize,
-    /// Phase-member bound for quantizer encode scratch.
+    /// Phase-member bound for quantizer encode scratch plus the retained pooled search
+    /// scratch and the BFS old-to-new remap table, both live until after encoding.
     pub encode_workspace_bytes: usize,
     /// Retained code-artifact upper bound, also a member of the encode phase.
     pub artifact_upper_bytes: usize,
@@ -312,11 +321,27 @@ fn next_power_of_two(value: usize) -> BuildResult<usize> {
 /// `ceil(1.1 * physical_degree * 1.3 * (L + frozen))` entries; the per-insert
 /// `Vec<Neighbor<u32, f32>>` uses the pruned degree. Charging twice each covers
 /// allocate-new-before-free-old growth in both containers.
+///
+/// The two charges are reported separately because they have different lifetimes:
+/// `DiskANNIndex` owns the pooled `HashSet` through its private `SearchScratch`, while
+/// the pruned record `Vec` is a local inside the pinned insert call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct VisitedWorkspace {
+    pooled_hash_bytes: usize,
+    per_insert_record_bytes: usize,
+}
+
+impl VisitedWorkspace {
+    fn total(self) -> BuildResult<usize> {
+        add(self.pooled_hash_bytes, self.per_insert_record_bytes)
+    }
+}
+
 fn visited_workspace_bytes(
     native: &diskann::graph::Config,
     config: &BuildConfig,
     nodes: usize,
-) -> BuildResult<usize> {
+) -> BuildResult<VisitedWorkspace> {
     const MARGIN_FACTOR: f64 = 1.1;
     const GRAPH_SLACK_FACTOR: f64 = 1.3;
     let l_with_frozen = add(config.construction_l, 1)?;
@@ -334,7 +359,10 @@ fn visited_workspace_bytes(
     let hash_bytes = mul(buckets, 5)?;
     let record_entries = entries(native.pruned_degree().get())?;
     let record_bytes = mul(next_power_of_two(record_entries)?, 8)?;
-    mul(add(hash_bytes, record_bytes)?, 2)
+    Ok(VisitedWorkspace {
+        pooled_hash_bytes: mul(hash_bytes, 2)?,
+        per_insert_record_bytes: mul(record_bytes, 2)?,
+    })
 }
 
 fn extracted_metadata_bytes(
@@ -465,7 +493,7 @@ fn admit_capacity(
     let visited = visited_workspace_bytes(native, config, nodes)?;
     // Search queue, prune state, adjacency scratch and the bounded BFS/relabel helpers.
     let insert_workspace = add_peak(&[
-        visited,
+        visited.total()?,
         mul(add(config.construction_l, 2)?, size_of::<Neighbor<u32>>())?,
         mul(native.max_degree().get(), 8)?,
         mul(native.max_occlusion_size().get(), 8)?,
@@ -473,18 +501,31 @@ fn admit_capacity(
     // Extraction writes the final CSR/metadata (charged in retained_upper) while the
     // native provider is alive. T3 emits that CSR directly in BFS order and permutes
     // the snapshot in place, so relabeling keeps only one inverse permutation, the
-    // BFS queue/seen bitset and one row of scratch.
+    // BFS queue/seen and one row of scratch. `seen` is a `Vec<bool>` (one byte per
+    // live row), not a bitset; the separate `population.div_ceil(8)` charge is the
+    // cycle-permutation bitset, and both are live at different points in the phase.
     let relabel_bytes = add_peak(&[
         mul(population, size_of::<u32>())?,
         mul(population, 4)?,
+        population,
         population.div_ceil(8),
         vector_bytes,
         mul(config.max_degree, 8)?,
     ])?;
-    let extract_workspace = relabel_bytes;
-    // T3 removes the BFS-ordered gather and the shadowed pre-relabel CSR; the
-    // quantizer still owns its flat code buffer and parameter scratch until T4.
-    let encode_workspace = plan.encode_workspace_bytes()?;
+    // The extraction only moves `index.data_provider` out of the index. The remaining
+    // fields, including the pooled `SearchScratch` (and its growth-inclusive HashSet),
+    // live until `compute` returns, so that retained charge is a member of extraction.
+    // The per-insert pruned record Vec is a local inside the pinned insert call and is
+    // already gone. Both lifetimes follow from the pinned types.
+    let extract_workspace = add_peak(&[relabel_bytes, visited.pooled_hash_bytes])?;
+    // Encode runs while the BFS old-to-new table is still live (it is dropped only
+    // after the remap that follows encoding) and while the partially moved index still
+    // owns the pooled search scratch.
+    let encode_workspace = add_peak(&[
+        plan.encode_workspace_bytes()?,
+        mul(population, size_of::<u32>())?,
+        visited.pooled_hash_bytes,
+    ])?;
     let insert_phase = add_peak(&[
         input_bytes,
         provider_vector_bytes,
@@ -1409,7 +1450,8 @@ where
     S: for<'a> InsertStrategy<'a, NativeProvider, &'a [f32]> + PruneStrategy<NativeProvider>,
 {
     let started = Instant::now();
-    memtrace::begin();
+    // The census is started by the control frontend before SQL materialization.
+    // Resetting it here would erase the materialize phase from the trace.
     let native_config = config.native_config()?;
     if snapshot.dimension != config.dimension || snapshot.metric != config.metric {
         return Err(BuildError::InvalidInput(
@@ -1512,6 +1554,10 @@ where
     let snapshot_digest = snapshot.digest;
     let (population, end) = checked_population(population_usize)?;
     cancellation.check()?;
+    // Provider construction happens before the medoid scan but belongs to the medoid
+    // phase: the frontend starts the trace in the materialize phase, and the provider
+    // is not part of SQL materialization.
+    memtrace::enter(memtrace::PHASE_MEDOID);
     let mut provider = OwnedProvider::new(
         snapshot.values,
         population_usize,
@@ -1534,7 +1580,6 @@ where
     let context = DefaultContext;
     let medoid_start = Instant::now();
     cancellation.check()?;
-    memtrace::enter(memtrace::PHASE_MEDOID);
     let (medoid, medoid_id, medoid_stats) = find_medoid_sampled(
         provider.snapshot(),
         population as usize,
@@ -1628,8 +1673,11 @@ where
     stats.max_degree = emitted.max_degree;
     stats.edge_count = emitted.edge_count;
     stats.extracted_nodes = end;
-    // Recover the owned snapshot from the public `data_provider` field before the
-    // index's remaining fields drop. The stock neighbour store dies with them.
+    // Recover the owned snapshot from the public `data_provider` field. This is only a
+    // partial move: the stock neighbour store dies with the recovered provider, while
+    // the index's remaining fields, including its private pooled `SearchScratch`, live
+    // until `compute` returns. The admission charges that retained hash pool in both
+    // the extract and encode phases for exactly this reason.
     let recovered = index.data_provider;
     let (mut input, root_vector) = recovered.into_snapshot_and_root();
     let BfsEmission {

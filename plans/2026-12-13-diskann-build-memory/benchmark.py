@@ -41,8 +41,41 @@ def connect(path: Path, extension: Path) -> sqlite3.Connection:
     return db
 
 
+def database_files(path: Path) -> tuple[Path, Path, Path]:
+    """The SQLite database file and its two sidecars, as absolute real paths."""
+    resolved = Path(os.path.realpath(path))
+    return (
+        resolved,
+        Path(str(resolved) + "-wal"),
+        Path(str(resolved) + "-shm"),
+    )
+
+
+def refuse_alias(source: Path, target: Path) -> None:
+    """Refuse a copy target that names the source database or one of its sidecars."""
+    overlap = set(database_files(source)) & set(database_files(target))
+    if overlap:
+        names = ", ".join(sorted(str(path) for path in overlap))
+        raise SystemExit(
+            f"refusing to write {target}: it aliases the base database {source} "
+            f"({names}); choose a different --run-db"
+        )
+
+
+def refuse_existing_database(path: Path, overwrite: bool) -> None:
+    """Refuse to replace an existing database or sidecar without --overwrite."""
+    existing = [candidate for candidate in database_files(path) if candidate.exists()]
+    if existing and not overwrite:
+        names = ", ".join(str(candidate) for candidate in existing)
+        raise SystemExit(
+            f"refusing to overwrite existing database {path} ({names}); "
+            "pass --overwrite to replace it"
+        )
+
+
 def create(args: argparse.Namespace) -> None:
     path = Path(args.db)
+    refuse_existing_database(path, args.overwrite)
     path.parent.mkdir(parents=True, exist_ok=True)
     if path.exists():
         path.unlink()
@@ -88,8 +121,15 @@ def status(db: sqlite3.Connection) -> dict:
     return json.loads(db.execute("SELECT vectorlite_index_status('main',?)", (TABLE,)).fetchone()[0])
 
 
-def copy_db(source: Path, target: Path) -> None:
+def copy_db(source: Path, target: Path, overwrite: bool = False) -> None:
+    source = Path(os.path.realpath(source))
+    target = Path(os.path.realpath(target))
+    # Check aliasing before any unlink: target may be the source or its WAL/SHM.
+    refuse_alias(source, target)
+    refuse_existing_database(target, overwrite)
     target.parent.mkdir(parents=True, exist_ok=True)
+    if not source.exists():
+        raise SystemExit(f"base database does not exist: {source}")
     for suffix in ("", "-wal", "-shm"):
         Path(str(target) + suffix).unlink(missing_ok=True)
     shutil.copy2(source, target)
@@ -109,8 +149,12 @@ def diagnostics(db: sqlite3.Connection, database: Path) -> dict:
     cache_size = db.execute("PRAGMA cache_size").fetchone()[0]
     journal_mode = db.execute("PRAGMA journal_mode").fetchone()[0]
     wal_frames = db.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()[1]
+    # ru_maxrss is bytes on macOS and KiB on Linux; keep the key truthful per host.
+    maxrss_key = (
+        "process_maxrss_bytes" if sys.platform == "darwin" else "process_maxrss_kib"
+    )
     return {
-        "process_maxrss_kib": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
+        maxrss_key: resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
         "proc_status": status,
         "sqlite": {
             "page_size": page_size,
@@ -143,7 +187,7 @@ def hash_columns(hasher: hashlib._Hash, values) -> None:
 def build(args: argparse.Namespace) -> None:
     base = Path(args.base_db)
     run = Path(args.run_db)
-    copy_db(base, run)
+    copy_db(base, run, args.overwrite)
     db = connect(run, Path(args.extension))
     result: dict = {"dataset": args.name, "extension": args.extension}
     try:
@@ -245,6 +289,9 @@ def main() -> None:
     create_p.add_argument("--alpha", type=float, default=1.2)
     create_p.add_argument("--quantization", default="auto")
     create_p.add_argument("--chunk", type=int, default=1024)
+    create_p.add_argument(
+        "--overwrite", action="store_true", help="replace an existing database"
+    )
     create_p.set_defaults(func=create)
     build_p = sub.add_parser("build")
     build_p.add_argument("--name", required=True)
@@ -254,6 +301,9 @@ def main() -> None:
     build_p.add_argument("--budget", type=int, default=BUDGET)
     build_p.add_argument("--out")
     build_p.add_argument("--skip-evidence", action="store_true")
+    build_p.add_argument(
+        "--overwrite", action="store_true", help="replace an existing run database"
+    )
     build_p.set_defaults(func=build)
     args = parser.parse_args()
     args.func(args)

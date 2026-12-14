@@ -110,14 +110,39 @@ impl OwnedProvider {
         self.base_alignment
     }
 
+    /// Test-only view of the applied rotation, so the alignment test can prove that a
+    /// misaligned base really rotated instead of taking the early return.
+    #[cfg(test)]
+    pub(crate) fn row_shift(&self) -> usize {
+        self.row_shift
+    }
+
     /// Rotate the owned snapshot in place so logical row 0 starts on a 64-byte
     /// boundary. A rotated buffer holds every row at its natural `id * dimension`
     /// offset except the final logical row, which wraps and is served from a
     /// dimension-sized side copy. No row bytes change and no population-sized
     /// buffer is allocated.
     pub(crate) fn align_rows(&mut self) -> BuildResult<()> {
-        let total = self.snapshot.len();
         let byte_offset = (64 - (self.snapshot.as_ptr() as usize & 63)) & 63;
+        self.align_rows_from_offset(byte_offset)?;
+        if self.row_shift != 0
+            && (self.snapshot[self.row_shift..self.row_shift + self.dimension].as_ptr() as usize)
+                & 63
+                != 0
+        {
+            return Err(BuildError::InvalidConfig(
+                "owned snapshot alignment rotation failed".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Apply the rotation for a known base byte offset. Production derives the offset
+    /// from the allocation pointer; the alignment test injects the offset a sub-slice
+    /// of a larger allocation would have, because safe allocation APIs always return a
+    /// `Vec` at its own base.
+    pub(crate) fn align_rows_from_offset(&mut self, byte_offset: usize) -> BuildResult<()> {
+        let total = self.snapshot.len();
         if byte_offset == 0 || !byte_offset.is_multiple_of(size_of::<f32>()) {
             return Ok(());
         }
@@ -138,9 +163,7 @@ impl OwnedProvider {
         let mut last_row = super::reserved_vec::<f32>(self.dimension)?;
         last_row.extend_from_slice(&self.snapshot[first..]);
         last_row.extend_from_slice(&self.snapshot[..shift]);
-        if last_row.len() != self.dimension
-            || (self.snapshot[shift..shift + self.dimension].as_ptr() as usize) & 63 != 0
-        {
+        if last_row.len() != self.dimension {
             return Err(BuildError::InvalidConfig(
                 "owned snapshot alignment rotation failed".into(),
             ));
