@@ -4,6 +4,16 @@
 This is deliberately independent of benchmark/diskann_benchmark.py and
 benchmark/real_corpus_benchmark.py. It only drives the public control/scalar SQL
 surface and reads the resulting candidate rows for byte-identity evidence.
+
+Two timing modes are provided:
+
+* ``build`` is the original native-only timing mode. It times index_prepare,
+  index_snapshot_step, index_claim_build and vectorlite_index_build; import is
+  only performed for optional evidence and validate/publish are not called.
+* ``e2e`` times the complete deferred-build pipeline through publication:
+  index_prepare, index_snapshot_step, index_claim_build,
+  vectorlite_index_build, index_import_step, index_validate_step and
+  index_publish. It reports total wall/CPU seconds and a per-stage breakdown.
 """
 from __future__ import annotations
 
@@ -184,6 +194,203 @@ def hash_columns(hasher: hashlib._Hash, values) -> None:
             hasher.update(raw)
 
 
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def required_steps(
+    db: sqlite3.Connection,
+    operation: str,
+    phase: int,
+    key: dict,
+    token: dict | None,
+    max_records: int,
+    max_bytes: int,
+    limit: int,
+) -> int:
+    """Drive a bounded maintenance step while the job remains in ``phase``."""
+    options = {
+        **key,
+        **(token or {}),
+        "max_records": max_records,
+        "max_bytes": max_bytes,
+    }
+    steps = 0
+    while True:
+        current = status(db)["current_job"]
+        if current is None or current["phase"] != phase:
+            return steps
+        if steps >= limit:
+            raise RuntimeError(
+                f"{operation} failed to leave phase {phase} within {limit} bounded steps"
+            )
+        control(db, operation, options)
+        steps += 1
+
+
+def e2e(args: argparse.Namespace) -> None:
+    """Time the complete build pipeline from index_prepare through publication."""
+    base = Path(args.base_db)
+    run = Path(args.run_db)
+    copy_started = time.monotonic()
+    copy_db(base, run, args.overwrite)
+    copy_seconds = time.monotonic() - copy_started
+    db = connect(run, Path(args.extension))
+    result: dict = {
+        "dataset": args.name,
+        "mode": "end_to_end",
+        "extension": args.extension,
+        "extension_sha256": sha256_file(Path(args.extension)),
+        "base_db": str(base),
+        "run_db": str(run),
+        "journal_mode": "WAL",
+        "cache_bytes": 67108864,
+        "max_records": args.max_records,
+        "max_bytes": args.max_bytes,
+        "memory_budget_bytes": args.budget,
+        "copy_db_seconds": copy_seconds,
+    }
+    try:
+        cpu_start = resource.getrusage(resource.RUSAGE_SELF)
+        pipeline_started = time.monotonic()
+
+        prepare_started = time.monotonic()
+        control(db, "index_prepare", {})
+        prepare_seconds = time.monotonic() - prepare_started
+        job = status(db)["current_job"]
+        if job is None:
+            raise RuntimeError("index_prepare did not create a job")
+        key = {"job_id": job["job_id"], "fence": job["fence"]}
+        limit = job["cutoff_entry_id"] + 4
+
+        snapshot_started = time.monotonic()
+        snapshot_steps = required_steps(
+            db,
+            "index_snapshot_step",
+            0,
+            key,
+            None,
+            args.max_records,
+            args.max_bytes,
+            limit,
+        )
+        snapshot_seconds = time.monotonic() - snapshot_started
+        job = status(db)["current_job"]
+        if job is None or job["phase"] != 1:
+            raise RuntimeError(
+                f"unexpected phase after snapshot: {None if job is None else job['phase']}"
+            )
+
+        claim_started = time.monotonic()
+        control(db, "index_claim_build", key)
+        claim_seconds = time.monotonic() - claim_started
+
+        build_started = time.monotonic()
+        candidate = json.loads(
+            db.execute(
+                "SELECT vectorlite_index_build('main',?,?)",
+                (
+                    TABLE,
+                    json.dumps(
+                        {
+                            **key,
+                            "memory_budget_bytes": args.budget,
+                        }
+                    ),
+                ),
+            ).fetchone()[0]
+        )
+        build_seconds = time.monotonic() - build_started
+        token = {"candidate_token": candidate["candidate_token"]}
+
+        import_started = time.monotonic()
+        import_steps = required_steps(
+            db,
+            "index_import_step",
+            2,
+            key,
+            token,
+            args.max_records,
+            args.max_bytes,
+            limit,
+        )
+        import_seconds = time.monotonic() - import_started
+
+        validate_started = time.monotonic()
+        validate_steps = required_steps(
+            db,
+            "index_validate_step",
+            3,
+            key,
+            token,
+            args.max_records,
+            args.max_bytes,
+            limit,
+        )
+        validate_seconds = time.monotonic() - validate_started
+        before_publish = status(db)["current_job"]
+        if before_publish is None or before_publish["phase"] != 4:
+            raise RuntimeError(
+                "candidate validation did not reach publication phase: "
+                f"{None if before_publish is None else before_publish['phase']}"
+            )
+
+        publish_started = time.monotonic()
+        control(db, "index_publish", {**key, **token})
+        publish_seconds = time.monotonic() - publish_started
+
+        pipeline_wall = time.monotonic() - pipeline_started
+        cpu_end = resource.getrusage(resource.RUSAGE_SELF)
+        cpu_seconds = (
+            (cpu_end.ru_utime - cpu_start.ru_utime)
+            + (cpu_end.ru_stime - cpu_start.ru_stime)
+        )
+
+        stages = {
+            "prepare_seconds": prepare_seconds,
+            "snapshot_seconds": snapshot_seconds,
+            "claim_seconds": claim_seconds,
+            "build_seconds": build_seconds,
+            "import_seconds": import_seconds,
+            "validate_seconds": validate_seconds,
+            "publish_seconds": publish_seconds,
+        }
+        final_status = status(db)
+        if final_status["current_job"] is not None:
+            raise RuntimeError("maintenance job is still active after index_publish")
+        if final_status.get("published_generation") is None:
+            raise RuntimeError("index_publish did not publish a generation")
+
+        result.update(
+            {
+                "candidate": candidate,
+                "generation": job["generation_id"],
+                "published_generation": final_status["published_generation"],
+                "eligible_count": final_status.get("eligible_count"),
+                "wall_seconds": pipeline_wall,
+                "cpu_seconds": cpu_seconds,
+                "stage_sum_seconds": sum(stages.values()),
+                "stages": stages,
+                "step_counts": {
+                    "snapshot_steps": snapshot_steps,
+                    "import_steps": import_steps,
+                    "validate_steps": validate_steps,
+                },
+                "stats": candidate.get("stats"),
+                "diagnostics": diagnostics(db, run),
+            }
+        )
+        print(json.dumps(result))
+        if args.out:
+            Path(args.out).write_text(json.dumps(result, indent=2) + "\n")
+    finally:
+        db.close()
+
+
 def build(args: argparse.Namespace) -> None:
     base = Path(args.base_db)
     run = Path(args.run_db)
@@ -305,6 +512,22 @@ def main() -> None:
         "--overwrite", action="store_true", help="replace an existing run database"
     )
     build_p.set_defaults(func=build)
+    e2e_p = sub.add_parser(
+        "e2e",
+        help="time the complete pipeline through import, validate and publish",
+    )
+    e2e_p.add_argument("--name", required=True)
+    e2e_p.add_argument("--base-db", required=True)
+    e2e_p.add_argument("--run-db", required=True)
+    e2e_p.add_argument("--extension", required=True)
+    e2e_p.add_argument("--budget", type=int, default=BUDGET)
+    e2e_p.add_argument("--max-records", type=int, default=256)
+    e2e_p.add_argument("--max-bytes", type=int, default=64 * 1024 * 1024)
+    e2e_p.add_argument("--out")
+    e2e_p.add_argument(
+        "--overwrite", action="store_true", help="replace an existing run database"
+    )
+    e2e_p.set_defaults(func=e2e)
     args = parser.parse_args()
     args.func(args)
 

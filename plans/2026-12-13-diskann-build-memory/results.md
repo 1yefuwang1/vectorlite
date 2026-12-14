@@ -163,13 +163,45 @@ source database. The pager is reported as geometry, not residency:
 
 ## 7. Wall-clock A/B
 
+### 7.1 Pre-registered pair-rejection rule (written before measurement)
+
+This rule is fixed in advance of the end-to-end campaign on the 8222bc6 baseline and
+6838d41 HEAD extensions, and does not use the HEAD/baseline wall-time ratio being tested.
+
+Before any corpus build, a fixed CPU/memory calibration workload (`calib.c`, 64M x uint64
+initialize plus four strided passes) was run 15 times on this host:
+
+- calibration wall seconds: min 0.184257, median 0.195488, max 0.211471;
+- calibration CPU seconds: min 0.184244, max 0.211459.
+
+The pair-rejection rule is:
+
+1. **Host-load band.** The calibration wall-time ceiling is **0.25 s** (1.18x the
+   calibration maximum, 1.28x its median). Each side run is bracketed by one calibration
+   immediately before and one immediately after it. A pair is rejected when any of the four
+   bracket calibration runs exceeds 0.25 s wall seconds.
+2. **CPU agreement.** Reject a pair when the two sides' total pipeline CPU-seconds differ
+   by more than 10% of the baseline side:
+   `abs(cpu_head - cpu_baseline) / cpu_baseline > 0.10`.
+3. **Scheduling integrity.** Reject a pair when either side has
+   `wall_seconds > 1.15 * cpu_seconds` (more than 15% of wall time is not explained by
+   process CPU time).
+
+All rejected pairs and their numbers/reasons are archived; additional alternating pairs are
+run until at least three clean pairs exist per shape. A pair is never excluded for its
+wall-time ratio. Regression decision: compute per-shape medians of the accepted pairs and
+the HEAD/baseline median wall ratio; a median ratio above 1.02 (the plan's 2% noise floor)
+is a confirmed regression, and any positive median slowdown is reported explicitly.
+
+### 7.2 Campaign notes (historical context)
+
 The host used for this campaign showed large, intermittent external-load bursts: identical
 binaries at the same 100k shape ranged from ~17 s to ~295 s, and 500k runs from ~125 s to
 ~550 s. Those bursts inflate wall time without changing the build work. Measurements were
 therefore repeated; contaminated pairs (either side outside the ~125-150 s clean band) were
 excluded and rerun, as D4 requires for an in-band pair.
 
-### 7.1 Three uncontended alternating pairs, SIFT 500k
+### 7.3 Supplementary native-only T4-vs-T5 pairs, SIFT 500k
 
 Alternating order was used: pairs 1-2 are A/B and pair 3 is B/A.
 
@@ -187,7 +219,7 @@ Contaminated runs were not used to certify the result; representative examples:
 271.67/243.31 s, 142.57/249.52 s, 239.88/129.04 s, 157.21/465.36 s, 387.56/125.78 s,
 137.61/547.75 s and 249.42/128.73 s. Every one contains a host burst on one side only.
 
-### 7.2 Same-condition paired runs
+### 7.4 Supplementary same-condition native-only paired runs
 
 To remove host drift, one T4 and one T5 build were also started simultaneously on separate
 cores and compared pairwise. Absolute times are inflated by the two builds competing, but
