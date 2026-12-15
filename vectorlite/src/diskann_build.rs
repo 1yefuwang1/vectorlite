@@ -526,11 +526,21 @@ fn admit_capacity(
         mul(population, size_of::<u32>())?,
         visited.pooled_hash_bytes,
     ])?;
+    // Row-sized buffers coexist with the snapshot in each phase: the eagerly
+    // allocated frozen root, the f32 centroid and the copied medoid vector in the
+    // medoid phase; the root, the rotated last-row side copy and the accessor's
+    // owned query buffer (`VectorRepr::query_distance` boxes the query) in
+    // insert/prune; the last-row side copy in extract, where the root row is
+    // already part of the metadata upper bound.
+    let medoid_rows = mul(vector_bytes, 3)?;
+    let insert_rows = mul(vector_bytes, 3)?;
+    let extract_rows = vector_bytes;
     let insert_phase = add_peak(&[
         input_bytes,
         provider_vector_bytes,
         provider_graph_bytes,
         insert_workspace,
+        insert_rows,
         stack_bytes,
         runtime_bytes,
         external,
@@ -543,6 +553,7 @@ fn admit_capacity(
         provider_vector_bytes,
         provider_graph_bytes,
         medoid_reader_bytes,
+        medoid_rows,
         stack_bytes,
         runtime_bytes,
         external,
@@ -553,6 +564,7 @@ fn admit_capacity(
         provider_graph_bytes,
         metadata_upper_bytes,
         extract_workspace,
+        extract_rows,
         stack_bytes,
         runtime_bytes,
         external,
