@@ -151,7 +151,7 @@ impl Counter {
         self.baseline.store(live, Ordering::Relaxed);
         // Every build is a new census: a prior build's global and per-phase peaks must
         // not leak into this one even when the same process runs both.
-        self.peak.store(0, Ordering::Relaxed);
+        self.peak.store(live, Ordering::Relaxed);
         for (peak, entry) in self.phases.iter().zip(self.entries.iter()) {
             peak.store(0, Ordering::Relaxed);
             entry.store(0, Ordering::Relaxed);

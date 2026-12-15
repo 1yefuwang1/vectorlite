@@ -142,6 +142,11 @@ impl OwnedProvider {
     /// of a larger allocation would have, because safe allocation APIs always return a
     /// `Vec` at its own base.
     pub(crate) fn align_rows_from_offset(&mut self, byte_offset: usize) -> BuildResult<()> {
+        if self.row_shift != 0 {
+            return Err(BuildError::InvalidConfig(
+                "owned snapshot is already aligned".into(),
+            ));
+        }
         let total = self.snapshot.len();
         if byte_offset == 0 || !byte_offset.is_multiple_of(size_of::<f32>()) {
             return Ok(());

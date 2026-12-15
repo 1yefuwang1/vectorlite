@@ -83,6 +83,17 @@ def refuse_existing_database(path: Path, overwrite: bool) -> None:
         )
 
 
+def refuse_out_alias(out: str, *databases: Path) -> None:
+    """Refuse an --out target that names a database or one of its sidecars."""
+    resolved = Path(os.path.realpath(out))
+    for database in databases:
+        if resolved in set(database_files(database)):
+            raise SystemExit(
+                f"refusing to write --out {out}: it aliases database {database}; "
+                "choose a different --out"
+            )
+
+
 def create(args: argparse.Namespace) -> None:
     path = Path(args.db)
     refuse_existing_database(path, args.overwrite)
@@ -236,6 +247,8 @@ def e2e(args: argparse.Namespace) -> None:
     """Time the complete build pipeline from index_prepare through publication."""
     base = Path(args.base_db)
     run = Path(args.run_db)
+    if args.out:
+        refuse_out_alias(args.out, base, run)
     copy_started = time.monotonic()
     copy_db(base, run, args.overwrite)
     copy_seconds = time.monotonic() - copy_started
@@ -394,6 +407,8 @@ def e2e(args: argparse.Namespace) -> None:
 def build(args: argparse.Namespace) -> None:
     base = Path(args.base_db)
     run = Path(args.run_db)
+    if args.out:
+        refuse_out_alias(args.out, base, run)
     copy_db(base, run, args.overwrite)
     db = connect(run, Path(args.extension))
     result: dict = {"dataset": args.name, "extension": args.extension}
