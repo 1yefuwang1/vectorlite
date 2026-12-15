@@ -331,7 +331,9 @@ mod tests {
         counter.begin();
         let started = counter.snapshot();
         assert_eq!(started.baseline_requested_bytes, 1 << 20);
-        assert_eq!(started.peak_requested_bytes, 0);
+        // begin() seeds the global peak with the current live total, so the peak is
+        // never below the live total even when the build allocates nothing.
+        assert_eq!(started.peak_requested_bytes, 1 << 20);
         assert_eq!(
             started.phases[PHASE_MATERIALIZE].peak_requested_bytes,
             1 << 20
