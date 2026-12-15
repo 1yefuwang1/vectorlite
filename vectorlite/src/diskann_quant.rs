@@ -55,8 +55,21 @@ pub(crate) const PQ_TRAIN_SAMPLE_LIMIT: usize = 4_096;
 pub(crate) const PQ_LLOYDS_REPS: usize = 10;
 /// One code byte can address at most this many PQ centers.
 pub(crate) const PQ_MAX_CENTERS: usize = 256;
+/// One contiguous compressor matrix holds at most this many rows.
+const PQ_BATCH_ROWS: usize = 256;
 /// Temporary SQL allowance charged by the query-side setup peak estimate.
 pub(crate) const QUANT_SETUP_STMT_OVERHEAD: usize = 16 * 1024;
+
+#[cfg(test)]
+thread_local! {
+    /// Last PQ compressor batch allocation length observed on this test thread.
+    static LAST_PQ_BATCH_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn last_pq_batch_bytes() -> usize {
+    LAST_PQ_BATCH_BYTES.with(std::cell::Cell::get)
+}
 
 const CODE_MAGIC: [u8; 4] = *b"VLQ6";
 const HDR_DOMAIN: &[u8; 8] = b"VLQ6HDR0";
@@ -486,18 +499,17 @@ impl QuantizerPlan {
 
     /// Temporary owned-RAM peak for one build-side encode of this plan.
     ///
-    /// Covers the whole code buffer, the SQ8 shift copy, and for PQ the deterministic
-    /// training sample, the trained pivots, the transposed pivot blocks (padded to 16
-    /// lanes like the upstream micro-kernel), the ADC scratch and the parameters.
+    /// T4 writes each row directly into its final slab, so the scalar paths keep
+    /// only the parameter/shift scratch. PQ keeps one bounded compressor batch of
+    /// `min(256, population)` rows plus its deterministic training sample, pivots,
+    /// transposed pivot blocks, ADC scratch and parameters.
     pub(crate) fn encode_workspace_bytes(&self) -> BuildResult<usize> {
         if !self.is_quantized() {
             return Ok(0);
         }
         let population = self.population as usize;
         let dim = self.dim as usize;
-        let stride = self.code_stride as usize;
-        let mut total = quant_mul(population, stride)?;
-        total = quant_add(total, self.param_total_bytes as usize)?;
+        let mut total = self.param_total_bytes as usize;
         match self.effective {
             EffectiveQuantizer::None => Ok(0),
             EffectiveQuantizer::Sq8 | EffectiveQuantizer::Sq4 => {
@@ -508,15 +520,25 @@ impl QuantizerPlan {
                 let k = self.pq_centers_k as usize;
                 let padded = k.div_ceil(16) * 16;
                 let sample = quant_mul(population.min(PQ_TRAIN_SAMPLE_LIMIT), dim)?;
+                total = quant_add(total, pq_batch_bytes(self)?)?;
                 total = quant_add(total, quant_mul(sample, 4)?)?;
                 total = quant_add(total, quant_mul(quant_mul(k, dim)?, 4)?)?;
                 total = quant_add(total, quant_mul(quant_mul(dim, padded)?, 4)?)?;
                 total = quant_add(total, quant_mul(quant_mul(m, k)?, 4)?)?;
-                total = quant_add(total, quant_mul(m, 256)?)?;
+                total = quant_add(total, quant_mul(m, PQ_BATCH_ROWS)?)?;
                 quant_add(total, quant_mul(quant_add(m, 1)?, size_of::<usize>())?)
             }
         }
     }
+}
+
+/// The exact PQ compressor batch allocation for this plan: one contiguous matrix of
+/// `min(PQ_BATCH_ROWS, population)` rows, `m` code bytes each.
+fn pq_batch_bytes(plan: &QuantizerPlan) -> BuildResult<usize> {
+    quant_mul(
+        PQ_BATCH_ROWS.min(plan.population as usize),
+        plan.pq_chunks_m as usize,
+    )
 }
 
 /// The single shared quantizer-plan resolver (D5).
@@ -807,29 +829,32 @@ fn concat_rows(rows: &[Vec<u8>]) -> BuildResult<Vec<u8>> {
     Ok(output)
 }
 
-/// Pack one contiguous code buffer into raw tagless per-slab rows.
+/// Allocate one empty raw tagless row per code slab, in final wire order.
 ///
-/// The v2-tagless layout stores exactly `slab_vec_count * code_stride` bytes per
-/// slab: no per-slab checksum tag and no aggregate tag sequence. Full
-/// cryptographic integrity of every code byte is enforced by the SHA-256
-/// topology digest at build/import/validation time.
-fn pack_code_slabs(
-    codes: &[u8],
-    population: usize,
+/// SQ8/SQ4 and the bounded PQ batch writer fill these rows directly, so no
+/// population-sized flat code buffer is allocated during a build.
+fn allocate_code_slabs(
+    plan: &QuantizerPlan,
     stride: usize,
-    vectors_per_slab: usize,
-) -> BuildResult<Vec<Vec<u8>>> {
+    rows: &mut Vec<Vec<u8>>,
+) -> BuildResult<()> {
+    let population = plan.population as usize;
+    let vectors_per_slab = plan.vectors_per_slab as usize;
+    if vectors_per_slab == 0 || stride == 0 {
+        return Err(BuildError::InvalidInput(
+            "DiskANN code-slab geometry is empty".into(),
+        ));
+    }
     let slab_count = population.div_ceil(vectors_per_slab);
-    let mut slabs = quant_reserve::<Vec<u8>>(slab_count)?;
     for slab_index in 0..slab_count {
         let first = slab_index * vectors_per_slab;
         let count = (population - first).min(vectors_per_slab);
-        let packed = &codes[first * stride..(first + count) * stride];
-        let mut row = quant_reserve::<u8>(packed.len())?;
-        row.extend_from_slice(packed);
-        slabs.push(row);
+        let len = quant_mul(count, stride)?;
+        let mut row = quant_reserve::<u8>(len)?;
+        row.resize(len, 0);
+        rows.push(row);
     }
-    Ok(slabs)
+    Ok(())
 }
 
 /// Split serialized parameters into consecutive slab-sized rows.
@@ -1033,13 +1058,24 @@ where
             "DiskANN scalar parameter length does not match the plan".into(),
         ));
     }
-    let mut codes = quant_reserve::<u8>(quant_mul(population, stride)?)?;
-    codes.resize(population * stride, 0);
+    let params_hash64 = vlq6_hash64(PARAM_DOMAIN, 0, &params);
+    // v2-tagless: the aggregate code checksum field is a reserved zero.
+    let header = plan.header(params_hash64, 0);
+    let mut rows = quant_reserve::<Vec<u8>>(plan.max_code_row_count as usize)?;
+    let mut header_row = quant_reserve::<u8>(CODE_HEADER_BYTES)?;
+    header_row.extend_from_slice(&header.encode());
+    rows.push(header_row);
+    rows.extend(split_param_rows(&params)?);
+    let first_slab = rows.len();
+    allocate_code_slabs(plan, stride, &mut rows)?;
+    let vectors_per_slab = plan.vectors_per_slab as usize;
     for (index, vector) in vectors.chunks_exact(dim).enumerate() {
         if index % 256 == 0 {
             cancellation.check()?;
         }
-        let row = &mut codes[index * stride..(index + 1) * stride];
+        let slab = index / vectors_per_slab;
+        let within = index % vectors_per_slab;
+        let row = &mut rows[first_slab + slab][within * stride..(within + 1) * stride];
         match metric {
             BuildMetric::L2Squared => {
                 let slice = match MutBitSlice::<NBITS, Unsigned>::new(&mut row[..code_bytes], dim) {
@@ -1079,17 +1115,6 @@ where
         }
     }
     cancellation.check()?;
-    let slabs = pack_code_slabs(&codes, population, stride, plan.vectors_per_slab as usize)?;
-    drop(codes);
-    let params_hash64 = vlq6_hash64(PARAM_DOMAIN, 0, &params);
-    // v2-tagless: the aggregate code checksum field is a reserved zero.
-    let header = plan.header(params_hash64, 0);
-    let mut rows = quant_reserve::<Vec<u8>>(plan.max_code_row_count as usize)?;
-    let mut header_row = quant_reserve::<u8>(CODE_HEADER_BYTES)?;
-    header_row.extend_from_slice(&header.encode());
-    rows.push(header_row);
-    rows.extend(split_param_rows(&params)?);
-    rows.extend(slabs);
     Ok(Some(QuantizedArtifact::new(header, rows)))
 }
 
@@ -1167,31 +1192,6 @@ fn encode_pq(
     if table.ncenters() != k || table.nchunks() != m || table.dim() != dim {
         return Ok(None);
     }
-    let mut codes = quant_reserve::<u8>(quant_mul(population, m)?)?;
-    codes.resize(population * m, 0);
-    let mut start = 0;
-    while start < population {
-        cancellation.check()?;
-        let end = (start + 256).min(population);
-        let rows = end - start;
-        let from = match rowmajor::Ref::try_from_data(&vectors[start * dim..end * dim], rows, dim) {
-            Ok(from) => from,
-            Err(_) => return Ok(None),
-        };
-        let to = match rowmajor::Mut::try_from_data(&mut codes[start * m..end * m], rows, m) {
-            Ok(to) => to,
-            Err(_) => return Ok(None),
-        };
-        if table.compress_into(from, to).is_err() {
-            return Ok(None);
-        }
-        start = end;
-    }
-    cancellation.check()?;
-    drop(table);
-    drop(pivots);
-    let slabs = pack_code_slabs(&codes, population, m, plan.vectors_per_slab as usize)?;
-    drop(codes);
     let params_hash64 = vlq6_hash64(PARAM_DOMAIN, 0, &params);
     // v2-tagless: the aggregate code checksum field is a reserved zero.
     let header = plan.header(params_hash64, 0);
@@ -1200,7 +1200,47 @@ fn encode_pq(
     header_row.extend_from_slice(&header.encode());
     rows.push(header_row);
     rows.extend(split_param_rows(&params)?);
-    rows.extend(slabs);
+    let first_slab = rows.len();
+    allocate_code_slabs(plan, m, &mut rows)?;
+    let vectors_per_slab = plan.vectors_per_slab as usize;
+    // The pinned compressor writes one contiguous matrix per batch of at most 256
+    // rows; keep exactly that bounded batch and scatter each row into its final slab.
+    // The allocation is sized to the real population (not the 256-row ceiling), and
+    // `pq_batch_bytes` is the same expression `encode_workspace_bytes` admits.
+    let batch_bytes = pq_batch_bytes(plan)?;
+    let mut batch = quant_reserve::<u8>(batch_bytes)?;
+    batch.resize(batch_bytes, 0);
+    #[cfg(test)]
+    LAST_PQ_BATCH_BYTES.with(|bytes| bytes.set(batch.len()));
+    let mut start = 0;
+    while start < population {
+        cancellation.check()?;
+        let end = (start + PQ_BATCH_ROWS).min(population);
+        let batch_rows = end - start;
+        let from =
+            match rowmajor::Ref::try_from_data(&vectors[start * dim..end * dim], batch_rows, dim) {
+                Ok(from) => from,
+                Err(_) => return Ok(None),
+            };
+        let to = match rowmajor::Mut::try_from_data(&mut batch[..batch_rows * m], batch_rows, m) {
+            Ok(to) => to,
+            Err(_) => return Ok(None),
+        };
+        if table.compress_into(from, to).is_err() {
+            return Ok(None);
+        }
+        for row in 0..batch_rows {
+            let ordinal = start + row;
+            let slab = ordinal / vectors_per_slab;
+            let within = ordinal % vectors_per_slab;
+            rows[first_slab + slab][within * m..(within + 1) * m]
+                .copy_from_slice(&batch[row * m..(row + 1) * m]);
+        }
+        start = end;
+    }
+    cancellation.check()?;
+    drop(table);
+    drop(pivots);
     Ok(Some(QuantizedArtifact::new(header, rows)))
 }
 
@@ -2730,6 +2770,71 @@ mod tests {
         &slab[within * stride..(within + 1) * stride]
     }
 
+    /// Reference encode into one contiguous flat code buffer, then pack that buffer
+    /// into slab rows. It exercises the same pinned compressor but never writes into
+    /// the artifact's slab rows, so it can detect a wrong row offset or seam copy.
+    fn reference_flat_slabs(
+        artifact: &QuantizedArtifact,
+        vectors: &[f32],
+        population: usize,
+        dim: usize,
+    ) -> Vec<Vec<u8>> {
+        let header = artifact.header();
+        let params = artifact.param_bytes().unwrap();
+        let stride = header.code_stride as usize;
+        let per_slab = header.vectors_per_slab as usize;
+        let mut flat = vec![0u8; population * stride];
+        match header.effective_kind {
+            EffectiveQuantizer::Sq8 | EffectiveQuantizer::Sq4 => {
+                let nbits = if header.effective_kind == EffectiveQuantizer::Sq8 {
+                    8
+                } else {
+                    4
+                };
+                let (layout, quantizer) =
+                    scalar_layout(header, &params, header.metric, nbits).unwrap();
+                for (index, vector) in vectors.chunks_exact(dim).enumerate() {
+                    let codes = layout.encode_compensated(&quantizer, vector).unwrap();
+                    assert_eq!(codes.len(), stride);
+                    flat[index * stride..(index + 1) * stride].copy_from_slice(&codes);
+                }
+            }
+            EffectiveQuantizer::Pq => {
+                let m = header.pq_chunks_m as usize;
+                let k = header.pq_centers_k as usize;
+                let (offsets, pivots) = pq_param_bytes(header, &params).unwrap();
+                let partition = ChunkOffsets::partition(
+                    NonZeroUsize::new(dim).unwrap(),
+                    NonZeroUsize::new(m).unwrap(),
+                )
+                .unwrap();
+                assert_eq!(offsets.as_slice(), partition.as_slice());
+                let pivot_view = rowmajor::Ref::try_from_data(&pivots, k, dim).unwrap();
+                let table = TransposedTable::from_parts(pivot_view, partition).unwrap();
+                let mut start = 0;
+                while start < population {
+                    let end = (start + PQ_BATCH_ROWS).min(population);
+                    let rows = end - start;
+                    let from =
+                        rowmajor::Ref::try_from_data(&vectors[start * dim..end * dim], rows, dim)
+                            .unwrap();
+                    let to = rowmajor::Mut::try_from_data(&mut flat[start * m..end * m], rows, m)
+                        .unwrap();
+                    table.compress_into(from, to).unwrap();
+                    start = end;
+                }
+            }
+            EffectiveQuantizer::None => panic!("reference encoding requires a quantized artifact"),
+        }
+        let mut slabs = Vec::new();
+        for slab_index in 0..population.div_ceil(per_slab) {
+            let first = slab_index * per_slab;
+            let count = (population - first).min(per_slab);
+            slabs.push(flat[first * stride..(first + count) * stride].to_vec());
+        }
+        slabs
+    }
+
     fn pearson(pairs: &[(f32, f32)]) -> f32 {
         let count = pairs.len() as f32;
         let mean_x = pairs.iter().map(|pair| pair.0).sum::<f32>() / count;
@@ -3269,8 +3374,8 @@ mod tests {
         assert!(peak > 787_204 + 4 * 768 * 256);
         // The build-side workspace covers every temporary of the same plan.
         let workspace = pq.encode_workspace_bytes().unwrap();
-        assert!(workspace > 10_000 * 192 + 787_204);
-        assert!(workspace < retained + 64 * 1024 * 1024);
+        assert!(workspace > 256 * 192 + 787_204);
+        assert!(workspace < 32 * 1024 * 1024);
 
         let sq8 = plan(QuantizationMode::Auto, 128, BuildMetric::L2Squared, 10_000);
         let sq8_header = sq8.header(0, 0);
@@ -3823,5 +3928,102 @@ mod tests {
             root_codes: non_finite_roots,
         };
         assert!(QuantScorer::from_cached(&broken, &query).is_err());
+    }
+
+    #[test]
+    fn slab_direct_encoding_is_byte_identical_to_a_flat_buffer_across_a_seam() {
+        // dim 24 gives PQ m=6 and 640 rows per slab; batches of 256 therefore cross
+        // the 640-row seam (512..767) instead of ending exactly on it. SQ8/SQ4 use
+        // the same dimension and also have a non-multiple seam (160 and 320 rows).
+        let population = 1_100usize;
+        let dim = 24usize;
+        let vectors = dataset(population, dim, 1.0);
+        for mode in [
+            QuantizationMode::Sq8,
+            QuantizationMode::Sq4,
+            QuantizationMode::Pq,
+        ] {
+            let artifact = train_and_encode(
+                &vectors,
+                population,
+                dim,
+                BuildMetric::L2Squared,
+                mode,
+                23,
+                &Cancellation::default(),
+            )
+            .unwrap()
+            .expect("quantized generation");
+            let header = artifact.header();
+            let stride = header.code_stride as usize;
+            let per_slab = header.vectors_per_slab as usize;
+            let expected_slabs = population.div_ceil(per_slab);
+            assert_ne!(per_slab % PQ_BATCH_ROWS, 0, "{mode:?}");
+            assert!(per_slab < population, "{mode:?}");
+            assert_eq!(artifact.code_slabs().len(), expected_slabs, "{mode:?}");
+            for (index, slab) in artifact.code_slabs().iter().enumerate() {
+                let first = index * per_slab;
+                let count = (population - first).min(per_slab);
+                assert_eq!(slab.len(), count * stride, "{mode:?} slab {index}");
+                assert!(slab.len() <= SLAB_DATA_MAX, "{mode:?} slab {index}");
+            }
+            let last_count = population - (expected_slabs - 1) * per_slab;
+            assert_eq!(
+                artifact.code_slabs().last().unwrap().len(),
+                last_count * stride,
+                "{mode:?} partial final slab"
+            );
+            let reference = reference_flat_slabs(&artifact, &vectors, population, dim);
+            assert_eq!(
+                artifact.code_slabs(),
+                reference.as_slice(),
+                "{mode:?} slab payloads differ from the flat-buffer reference"
+            );
+            artifact.validate().unwrap();
+        }
+    }
+
+    #[test]
+    fn small_n_pq_batch_allocation_equals_the_admitted_encode_charge() {
+        let population = 3usize;
+        let dim = 8_000usize;
+        let pq = plan(
+            QuantizationMode::Auto,
+            dim,
+            BuildMetric::L2Squared,
+            population as u64,
+        );
+        assert_eq!(pq.effective, EffectiveQuantizer::Pq);
+        let m = pq.pq_chunks_m as usize;
+        let batch = pq_batch_bytes(&pq).unwrap();
+        assert_eq!(batch, population * m);
+        assert!(batch < PQ_BATCH_ROWS * m);
+        // The admitted workspace charges this exact batch once, alongside the other
+        // documented members (parameter block, sample, pivots, transposed blocks, ADC
+        // scratch, offsets).
+        let expected = pq.param_total_bytes as usize
+            + batch
+            + population * dim * 4
+            + pq.pq_centers_k as usize * dim * 4
+            + dim * 16 * 4
+            + m * pq.pq_centers_k as usize * 4
+            + m * PQ_BATCH_ROWS
+            + (m + 1) * size_of::<usize>();
+        assert_eq!(pq.encode_workspace_bytes().unwrap(), expected);
+        let vectors = dataset(population, dim, 1.0);
+        let artifact = train_and_encode(
+            &vectors,
+            population,
+            dim,
+            BuildMetric::L2Squared,
+            QuantizationMode::Auto,
+            17,
+            &Cancellation::default(),
+        )
+        .unwrap()
+        .expect("quantized generation");
+        artifact.validate().unwrap();
+        assert_eq!(artifact.header().effective_kind, EffectiveQuantizer::Pq);
+        assert_eq!(last_pq_batch_bytes(), batch);
     }
 }

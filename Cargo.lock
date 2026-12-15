@@ -879,6 +879,8 @@ dependencies = [
  "diskann-quantization",
  "diskann-utils",
  "diskann-vector",
+ "rand",
+ "rand_distr",
  "serde",
  "serde_json",
  "sha2",
