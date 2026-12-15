@@ -165,6 +165,13 @@ source database. The pager is reported as geometry, not residency:
 
 ### 7.1 Pre-registered pair-rejection rule (written before measurement)
 
+Extended 500k A/B + profiling campaign pre-registration (2026-12-15):
+[`preregistration-2026-12-15-extended.md`](preregistration-2026-12-15-extended.md)
+SHA-256 `e24f63efabe0238e096f7ee3490a8847a450de376f2acae0e5f9f0bc8cb7b6ee`,
+committed as `e4d544669d7e39b289c8c1e8521bfccc340c56cc` at
+2026-12-15 02:28:50 UTC (`10:28:50 +0800`) before any Part A profiling or Part B
+measurement/corpus build. Its rule is unchanged from the rule below.
+
 This rule was committed in `c8603253f9fcded3549d65e37bb72271eca5b451` before any corpus
 build for this campaign (pre-registration snapshot of this file SHA-256
 `812fdfff2b7f68d10f2053801ad3c5442d00d78ed9807091d830616e311aed46`; driver snapshot
