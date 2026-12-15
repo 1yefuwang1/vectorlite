@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import importlib.util
+import os
 from pathlib import Path
 
 import pytest
@@ -82,3 +83,47 @@ def test_out_alias_is_refused_and_a_distinct_out_is_allowed(tmp_path: Path) -> N
         benchmark.refuse_out_alias(str(base) + "-wal", base)
     assert digest(base) == before
     benchmark.refuse_out_alias(str(tmp_path / "out.json"), base)
+
+
+def test_hardlink_alias_is_refused(tmp_path: Path) -> None:
+    base = tmp_path / "Corpus.db"
+    base.write_bytes(b"base database payload")
+    linked = tmp_path / "linked.db"
+    os.link(base, linked)
+    with pytest.raises(SystemExit):
+        benchmark.refuse_out_alias(str(linked), base)
+    with pytest.raises(SystemExit):
+        benchmark.refuse_alias(base, linked)
+    assert base.read_bytes() == b"base database payload"
+
+
+def test_case_variant_alias_is_refused_when_the_filesystem_is_insensitive(tmp_path: Path) -> None:
+    base = tmp_path / "Corpus.db"
+    base.write_bytes(b"base database payload")
+    variant = tmp_path / "corpus.db"
+    if not variant.exists():
+        pytest.skip("case-sensitive filesystem")
+    with pytest.raises(SystemExit):
+        benchmark.refuse_out_alias(str(variant), base)
+    with pytest.raises(SystemExit):
+        benchmark.refuse_alias(base, variant)
+    assert base.read_bytes() == b"base database payload"
+
+
+def test_write_output_rechecks_aliasing_before_writing(tmp_path: Path) -> None:
+    base = tmp_path / "Corpus.db"
+    base.write_bytes(b"base database payload")
+    run = tmp_path / "run.db"
+    run.write_bytes(b"run database payload")
+
+    class Args:
+        base_db = str(base)
+        run_db = str(run)
+        out = str(run)
+
+    with pytest.raises(SystemExit):
+        benchmark.write_output(Args(), {"x": 1})
+    assert run.read_bytes() == b"run database payload"
+    Args.out = str(tmp_path / "result.json")
+    benchmark.write_output(Args(), {"x": 1})
+    assert Path(Args.out).exists()

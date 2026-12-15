@@ -61,14 +61,31 @@ def database_files(path: Path) -> tuple[Path, Path, Path]:
     )
 
 
+def same_file(left: Path, right: Path) -> bool:
+    """True when two paths name the same entry, or resolve to the same name."""
+    if Path(os.path.realpath(left)) == Path(os.path.realpath(right)):
+        return True
+    try:
+        return os.path.samefile(left, right)
+    except OSError:
+        return False
+
+
+def aliases_database(target: Path, database: Path) -> bool:
+    """True when target names the database or one of its sidecars, by name or inode."""
+    for database_file in database_files(database):
+        for target_file in database_files(target):
+            if same_file(database_file, target_file):
+                return True
+    return False
+
+
 def refuse_alias(source: Path, target: Path) -> None:
-    """Refuse a copy target that names the source database or one of its sidecars."""
-    overlap = set(database_files(source)) & set(database_files(target))
-    if overlap:
-        names = ", ".join(sorted(str(path) for path in overlap))
+    """Refuse a copy target that aliases the source database or one of its sidecars."""
+    if aliases_database(target, source):
         raise SystemExit(
             f"refusing to write {target}: it aliases the base database {source} "
-            f"({names}); choose a different --run-db"
+            "or one of its sidecars; choose a different --run-db"
         )
 
 
@@ -84,14 +101,22 @@ def refuse_existing_database(path: Path, overwrite: bool) -> None:
 
 
 def refuse_out_alias(out: str, *databases: Path) -> None:
-    """Refuse an --out target that names a database or one of its sidecars."""
-    resolved = Path(os.path.realpath(out))
+    """Refuse an --out target that aliases a database or one of its sidecars."""
+    target = Path(out)
     for database in databases:
-        if resolved in set(database_files(database)):
+        if aliases_database(target, database):
             raise SystemExit(
                 f"refusing to write --out {out}: it aliases database {database}; "
                 "choose a different --out"
             )
+
+
+def write_output(args: argparse.Namespace, result: dict) -> None:
+    """Write the --out JSON, re-checking aliasing immediately before the write."""
+    if not args.out:
+        return
+    refuse_out_alias(args.out, Path(args.base_db), Path(args.run_db))
+    Path(args.out).write_text(json.dumps(result, indent=2) + "\n")
 
 
 def create(args: argparse.Namespace) -> None:
@@ -398,8 +423,7 @@ def e2e(args: argparse.Namespace) -> None:
             }
         )
         print(json.dumps(result))
-        if args.out:
-            Path(args.out).write_text(json.dumps(result, indent=2) + "\n")
+        write_output(args, result)
     finally:
         db.close()
 
@@ -440,8 +464,7 @@ def build(args: argparse.Namespace) -> None:
             result["stats"] = candidate.get("stats")
             result["diagnostics"] = diagnostics(db, run)
             print(json.dumps(result))
-            if args.out:
-                Path(args.out).write_text(json.dumps(result, indent=2) + "\n")
+            write_output(args, result)
             return
         total_units = candidate["total_units"]
         while True:
@@ -492,8 +515,7 @@ def build(args: argparse.Namespace) -> None:
         result["stats"] = candidate.get("stats")
         result["diagnostics"] = diagnostics(db, run)
         print(json.dumps(result))
-        if args.out:
-            Path(args.out).write_text(json.dumps(result, indent=2) + "\n")
+        write_output(args, result)
     finally:
         db.close()
 

@@ -577,6 +577,7 @@ pre-registered rule in Section 7.1.
 | `cargo test --locked --workspace` | pass: 431 vectorlite lib tests (430 pre-existing plus 1 new wide-row admission test), 5 build_support tests passed; 0 failed |
 | `cargo test --locked -p vectorlite --lib --features memtrace` | pass: 438 passed, 0 failed (the stale `peak_requested_bytes == 0` expectation at `memtrace.rs:334` was corrected to the seeded live value after the `0a21adb` refresh exposed it) |
 | `cargo test --locked -p vectorlite-sqlite-sys --features abi-check` | pass: 1 test |
+| `pytest plans/2026-12-13-diskann-build-memory/test_benchmark_safety.py` | pass: 8 passed (exact-path, case-variant and hardlink alias identity; overwrite refusal; `--out` re-check before writing) |
 | `PYTHON=/workspace/venv-build-memory-314/bin/python sh build_release.sh` | pass: CTest 43/43; both Python suites 1158 passed, 2 skipped |
 | Byte identity, 100k / 500k / Fashion | pass (Section 4) |
 | 500k live build heap <= 440 MiB | pass: 420.16 MiB |
