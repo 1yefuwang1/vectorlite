@@ -4,7 +4,7 @@
 - **Plan:** [plan.md](plan.md) (v4.1)
 - **Bundle:** `plans/2026-12-13-diskann-build-memory/`
 - **Date:** 2026-12-15 (Asia/Shanghai); T0-T6 acceptance 2026-12-14, end-to-end Section 7 added 2026-12-15.
-- **Branch measured:** `perf/query-hot-path-batching` at `c51a7bf` (worktree HEAD at build `e49e48e`, bundle-only pre-registration commits; baseline `8222bc6`); T0-T6 work originally landed from `oc/diskann-build-memory-20261213`.
+- **Branch measured:** `perf/query-hot-path-batching`; baseline `8222bc6`. The fixed-HEAD memtrace census and admission refresh were measured at `0a21adb` (Section 3 provenance); the six-pair end-to-end campaign measured the `6838d41` extension (identical code through `c51a7bf`); T0-T6 work originally landed from `oc/diskann-build-memory-20261213`.
 - **Host:** Intel(R) Xeon(R) Processor, 8 logical CPUs, Linux 6.12.115+ x86_64; 15.6 GiB RAM.
 - **Toolchain:** rustc/cargo 1.100.1; Python 3.14.10; SQLite 3.54.1; GCC 14.2.0; CMake 3.31.6; Ninja 1.12.1.
 - **Driver:** [benchmark.py](benchmark.py). Every measurement below is a single-operation
@@ -574,8 +574,8 @@ pre-registered rule in Section 7.1.
 |---|---|
 | `cargo fmt --all --check` | pass |
 | `cargo clippy --locked --workspace --all-targets -- -D warnings` | pass |
-| `cargo test --locked --workspace` | pass: 430 pre-existing vectorlite lib tests plus 1 new wide-row admission test (all passed), 5 build_support tests passed; 0 failed (own rerun on `0a21adb`) |
-| `cargo test --locked -p vectorlite --lib --features memtrace` | 437 passed, 1 failed (`allocation_before_begin_does_not_leak_into_later_phase_peaks` at `memtrace.rs:334` still asserts `peak_requested_bytes == 0` after `begin()`, which now seeds the peak with live; command exited 101) |
+| `cargo test --locked --workspace` | pass: 431 vectorlite lib tests (430 pre-existing plus 1 new wide-row admission test), 5 build_support tests passed; 0 failed |
+| `cargo test --locked -p vectorlite --lib --features memtrace` | pass: 438 passed, 0 failed (the stale `peak_requested_bytes == 0` expectation at `memtrace.rs:334` was corrected to the seeded live value after the `0a21adb` refresh exposed it) |
 | `cargo test --locked -p vectorlite-sqlite-sys --features abi-check` | pass: 1 test |
 | `PYTHON=/workspace/venv-build-memory-314/bin/python sh build_release.sh` | pass: CTest 43/43; both Python suites 1158 passed, 2 skipped |
 | Byte identity, 100k / 500k / Fashion | pass (Section 4) |
