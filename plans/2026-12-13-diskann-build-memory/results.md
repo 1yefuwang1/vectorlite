@@ -4,7 +4,7 @@
 - **Plan:** [plan.md](plan.md) (v4.1)
 - **Bundle:** `plans/2026-12-13-diskann-build-memory/`
 - **Date:** 2026-12-15 (Asia/Shanghai); T0-T6 acceptance 2026-12-14, end-to-end Section 7 added 2026-12-15.
-- **Branch measured:** `perf/query-hot-path-batching` at `6838d41` (baseline `8222bc6`); T0-T6 work originally landed from `oc/diskann-build-memory-20261213`.
+- **Branch measured:** `perf/query-hot-path-batching` at `c51a7bf` (worktree HEAD at build `e49e48e`, bundle-only pre-registration commits; baseline `8222bc6`); T0-T6 work originally landed from `oc/diskann-build-memory-20261213`.
 - **Host:** Intel(R) Xeon(R) Processor, 8 logical CPUs, Linux 6.12.115+ x86_64; 15.6 GiB RAM.
 - **Toolchain:** rustc/cargo 1.100.1; Python 3.14.10; SQLite 3.54.1; GCC 14.2.0; CMake 3.31.6; Ninja 1.12.1.
 - **Driver:** [benchmark.py](benchmark.py). Every measurement below is a single-operation
@@ -205,136 +205,302 @@ wall-time ratio. Regression decision: compute per-shape medians of the accepted 
 the HEAD/baseline median wall ratio; a median ratio above 1.02 (the plan's 2% noise floor)
 is a confirmed regression, and any positive median slowdown is reported explicitly.
 
-### 7.2 End-to-end campaign setup
+For the extended 2026-12-15 campaign the same rejection rule applies with **six clean
+interleaved pairs per shape** (`A/B`, `B/A`, `A/B`, `B/A`, `A/B`, `B/A`). The primary
+decision statistic is the ratio of per-side medians against the 2% floor; secondary
+descriptive statistics are the median of per-pair ratios, the full per-pair ratio list and
+per-stage ratios. These terms are fixed in
+[`preregistration-2026-12-15-extended.md`](preregistration-2026-12-15-extended.md)
+(archived above) and were not changed after data existed.
 
-- **Baseline:** `8222bc61bb49386c7c158c4872f024523bd15142`, built from a clean detached
-  worktree at `/workspace/vl-baseline-8222bc6` (vcpkg submodule pinned at
-  `0e54c56a29db185d784a3afeb864b8ca822c1866`). Artifact
-  `/workspace/vl-baseline-8222bc6/build/release/vectorlite/vectorlite.so` SHA-256
-  `66b87ac192a66b425f4bde28aa65d277a2b5410904fb05ccc3781d950462eb27`.
-- **HEAD:** `6838d416816c3e718b6ca15a30290f8a0246f8d2`, built in
-  `/home/box/repos/worktrees/vectorlite-diskann-e2e-wallclock-ab-20261215` (same pinned
-  vcpkg submodule). Artifact
-  `/home/box/repos/worktrees/vectorlite-diskann-e2e-wallclock-ab-20261215/build/release/vectorlite/vectorlite.so`
+### 7.2 Extended campaign setup (pre-registered 2026-12-15)
+
+- **Baseline (`A`):** `8222bc61bb49386c7c158c4872f024523bd15142`, freshly built in
+  release from a clean detached worktree at `/workspace/vl-baseline-extended-8222bc6`
+  (vcpkg submodule pinned at `0e54c56a29db185d784a3afeb864b8ca822c1866`). Artifact
+  `/workspace/vl-baseline-extended-8222bc6/build/release/vectorlite/vectorlite.so`
+  SHA-256 `35f3fdf34be142cbb6d77d8f71297b4c612ddc0c72873af88315825b9f8e1f16`.
+- **HEAD (`B`):** code commit `c51a7bf28c6c3c6bee9d5180602ecdc693801e66`; the worktree
+  HEAD at build time was `e49e48e590927fa61d98a94da9cadd08b74bb8f6`, which differs only
+  in bundle pre-registration/archive files after `c51a7bf`. Built fresh after deleting
+  the prior build tree in `/home/box/repos/worktrees/vectorlite-diskann-e2e-wallclock-ab-20261215`.
+  Artifact `/home/box/repos/worktrees/vectorlite-diskann-e2e-wallclock-ab-20261215/build/release/vectorlite/vectorlite.so`
   SHA-256 `16d0651731998da2d03b651980ad1ebf57185d7411c50075d9ab425a6f6667e0`.
-- **Host and toolchain:** Intel(R) Xeon(R) Processor, 8 logical CPUs, Linux 6.12.115+
-  x86_64, 15.6 GiB RAM; rustc/cargo 1.100.1; GCC/G++ 14.2.0; CMake 3.31.6; Ninja 1.12.1;
-  Python 3.14.10 (`/workspace/venv-build-memory-314/bin/python`, SQLite 3.54.1); NumPy
-  2.5.5. Both artifacts were fresh builds with the same release configuration:
-  `cmake --preset release` (`CMAKE_BUILD_TYPE=Release`) then
-  `cmake --build build/release --parallel 8` (Cargo `--locked --release`, vcpkg
-  dependencies identical). No build setting differed between the sides; they build
-  separate worktrees by design.
-- **Corpora:** real corpora at `/workspace/real-corpus-benchmark/data/sift-100k`
-  (100,000 x 128), `/workspace/real-corpus-benchmark/data/sift-500k` (500,000 x 128) and
-  `/workspace/real-corpus-benchmark/data/fashion-60k` (60,000 x 784), verified against each
-  `meta.json` and reusing the corpora previously used by session
-  `ses_d90e2a82effe2OaYx5852hDXxs` (no synthetic substitute). Base databases were created
-  fresh from those corpora with `benchmark.py create` and copied per run.
-- **Timed pipeline (`benchmark.py e2e`):** `index_prepare`, all `index_snapshot_step`
-  calls, `index_claim_build`, `vectorlite_index_build`, all `index_import_step` calls, all
-  `index_validate_step` calls and `index_publish`; total wall runs from immediately before
-  `index_prepare` to immediately after `index_publish` returns. `copy_db` is outside the
-  timed pipeline and recorded separately. Settings: `max_records=256`, `max_bytes=64 MiB`,
-  `memory_budget_bytes=2 GiB`, WAL, `synchronous=OFF`, `cache_size=-8192`, `mmap_size=0`,
-  `cache_bytes=67108864`, metric `l2`, quantization `auto`. Each run records the loaded
-  extension SHA-256 and asserts the job is published and cleared. The original `build`
-  subcommand remains the native-only timing mode for continuity.
-- **Protocol:** for each shape, 3 pairs were run in alternating order A/B (baseline then
-  HEAD), B/A (HEAD then baseline), A/B; calibration ran immediately before and after every
-  side. All accepted and rejected pair records are archived under
-  `/workspace/scratch/e2e-wallclock-20261215/raw/<shape>/` (`meta.json`,
-  `pairXX-baseline.json`, `pairXX-head.json`, `pairXX.json`, `pairs.json`, `summary.json`)
-  with orchestration `run_ab.py` and aggregate `analysis.json` in the same scratch
-  directory. `pairs.json` SHA-256: sift-100k
-  `fc456f9bda658c78522def1b464c2977ce69eae2fd3b8af9097948ec0d1ab8d5`, sift-500k
-  `5032379c86e2ada3a27794d4a97b990f121b5cfd053e9ad28ecb9c0860808cf5`, fashion-60k
-  `6300be32f4a70206a06db5f8201148b749769671b075f07feddc2388329aaad3`;
-  `analysis.json` `1dfd254f86802e72b8e26e8e79a45d4b9ca6ddea3108f316898ecbb96b0db37f`.
+- **Freshness:** both extension artifacts were built after the pre-registration commits
+  with the same host/toolchain/release flags (`cmake --preset release`,
+  `CMAKE_BUILD_TYPE=Release`, `cmake --build build/release --parallel 8`, Cargo
+  `--locked --release`); no cached/stale extension was measured and the artifact
+  SHA-256 was checked by every `benchmark.py e2e` run. The extended baseline artifact
+  hash differs from the earlier worktree's baseline artifact hash because both are fresh
+  builds from different clean worktree paths; each campaign compares only its own fresh
+  pair of artifacts.
+- **Host/toolchain:** Intel(R) Xeon(R) Processor, 8 logical CPUs, Linux 6.12.115+
+  x86_64, 15.6 GiB RAM; rustc/cargo 1.100.1; GCC/G++ 14.2.0; CMake 3.31.6; Ninja
+  1.12.1; Python 3.14.10 (`/workspace/venv-build-memory-314/bin/python`, SQLite 3.54.1);
+  NumPy 2.5.5; perf 6.12.121 for Part A.
+- **Corpora and settings:** real corpora at `/workspace/real-corpus-benchmark/data/`
+  (`sift-100k` 100,000 x 128, `sift-500k` 500,000 x 128, `fashion-60k` 60,000 x 784),
+  reused from session `ses_d90e2a82effe2OaYx5852hDXxs` with no download or synthetic
+  substitute. Fresh base databases were created in
+  `/workspace/scratch/e2e-extended-20261215/db/` using `benchmark.py create` with the
+  same settings as the previous campaign (file sizes 61,181,952 / 306,167,808 /
+  247,848,960 bytes). Timed `benchmark.py e2e` pipeline:
+  `index_prepare`, all `index_snapshot_step` calls, `index_claim_build`,
+  `vectorlite_index_build`, all `index_import_step` calls, all `index_validate_step`
+  calls and `index_publish`; total wall runs from immediately before `index_prepare`
+  to immediately after `index_publish` returns. `copy_db` remains outside the timed
+  pipeline. Settings: `max_records=256`, `max_bytes=64 MiB`, `budget=2 GiB`, WAL,
+  `synchronous=OFF`, `cache_size=-8192`, `mmap_size=0`, `cache_bytes=67108864`,
+  metric `l2`, quantization `auto`. Driver `benchmark.py` SHA-256
+  `a167c409e831e77a69451e5a27cb4d35fe07e2fc1339e9c0c5b59829f2a91c88`.
+- **Protocol and raw archive:** six accepted pairs per shape in alternating order
+  A/B, B/A, A/B, B/A, A/B, B/A (one additional A/B pair was run for SIFT 500k after
+  a pre-registered rejection). Calibration ran immediately before and after every side
+  (`calib.c` compiled to `/workspace/scratch/e2e-extended-20261215/calib`, SHA-256
+  `92d1e5b0fead1a7d154527d34df3eeed7d0ee27cac5bbaa0b2426c022f857887`; all 76
+  bracketing calibration walls were between 0.166239 and 0.223078 s, under the 0.25 s
+  ceiling). Raw JSON is archived under
+  `/workspace/scratch/e2e-extended-20261215/raw/<shape>/` (`meta.json`,
+  `pairXX-baseline.json`, `pairXX-head.json`, `pairXX.json`, `pairs.json`,
+  `summary.json`) with orchestration `run_ab.py` (SHA-256
+  `1da058d838974beed4f062e11d1dcd670babf359c3b4432c7a2d9c28f87f4637`) and aggregate
+  `analysis.json` (SHA-256
+  `51e437c639307210d81a636c58a5bf2e97c28bcd3897def2a2d316b20d0b1c5c`).
+  `pairs.json` SHA-256: sift-100k
+  `b30dd43709047824e4efe578384d8edce298689d9462aeed378d5fb10ef7d6f9`,
+  sift-500k `20cc4b416f481b9593586a8326558332988c4166cf2078f89984c8ba845d1d52`,
+  fashion-60k `e5ca86297192535759e933a245fa658d6ae1d7200aad5d103c7846e56dce3f93`.
+  The earlier 3-pair campaign raw archive remains preserved at
+  `/workspace/scratch/e2e-wallclock-20261215/`; its preliminary SIFT 500k +4.09% is
+  superseded by the extended six-pair result below.
 
-### 7.3 End-to-end wall-clock result (accepted pairs)
+### 7.3 Part A: SIFT 500k build-stage profiling
 
-| Shape | Baseline median wall (s) | HEAD median wall (s) | HEAD / baseline | Delta | Confirmed regression (>1.02)? |
-|---|---:|---:|---:|---:|---|
-| SIFT 100k | 24.0637 | 23.9868 | 0.9968 | -0.32% | no |
-| SIFT 500k | 172.7172 | 179.7798 | 1.0409 | +4.09% | **yes** |
-| Fashion 60k | 31.5508 | 31.6286 | 1.0025 | +0.25% | no |
+**Tool.** Linux `perf` 6.12.121 (`linux-perf` package installed for this follow-up;
+`kernel.perf_event_paranoid` lowered from 2 to 1 with `sudo sysctl -w
+kernel.perf_event_paranoid=1` to permit user-space `task-clock:u` sampling). No
+product source was changed. Two profiling modes were used:
 
-The decision uses the ratio of the per-side medians, as pre-registered. For transparency,
-the median of the per-pair HEAD/baseline ratios is 1.0047 (SIFT 100k), 1.0069 (SIFT 500k)
-and 0.9840 (Fashion 60k); SIFT 500k has pair ratios 1.0805, 1.0069 and 0.9793, so its
-ratio-of-medians (+4.09%) exceeds the pre-registered 2% noise floor and is reported as a
-confirmed regression under that rule, while its pair-ratio median (+0.69%) does not. SIFT
-100k and Fashion 60k show no confirmed regression; Fashion's +0.25% median is a positive
-slowdown within the 2% noise floor.
+- A **normal release HEAD artifact** profile at `-F 1999` flat (260,602 samples;
+  239,959 samples in the `vectorlite_index_build` window) confirmed the hot-symbol
+  distribution; build wall 121.4838 s, candidate stats insert 114.3047 s, prune
+  3.6536 s, extract 1.5693 s, total 119.6063 s.
+- **Frame-pointer diagnostic release builds** of both revisions (`RUSTFLAGS="-C
+  force-frame-pointers=yes"`, produced via Cargo into
+  `/workspace/scratch/e2e-extended-20261215/profile-{head,base}-cargo`, artifact
+  SHA-256 `f604594cc03e3d79f2474b8d2191cc530730621c06efe8898912febe86090f06` and
+  `02b160b65da70d40eaf724da0c9c1d8ece8b13d6b0f94f3342c234d3e3e2f572`) profiled with
+  `perf record -e task-clock:u -F 499 -g` (FP call graph) to attribute samples by
+  callchain. These diagnostic artifacts were used only for profiling and were **never**
+  used in the Part B A/B; Part B always used the recorded clean release artifacts.
+  Raw profiles and analysis: `/workspace/scratch/e2e-extended-20261215/logs/perf-{head,base}-diag.data`,
+  `profile-{head,base}-diag.json`, and `profile-analysis.json` (SHA-256
+  `619d10b78fcd50fce840abba52090eb6620f42346993634e8a3821affd993554`).
 
-### 7.4 Raw accepted and rejected pair data
+**Per-stage medians from the existing accepted pairs.** The previous campaign's three
+accepted SIFT 500k pairs gave:
 
-All 9 pairs (3 per shape) were accepted by the pre-registered rule; **0 pairs were
-rejected** and no pair was excluded for its wall-time ratio. Raw numbers per pair:
+| Stage / candidate statistic | Baseline (s) | HEAD (s) | HEAD / baseline |
+|---|---:|---:|---:|
+| `index_prepare` | 0.0025 | 0.0025 | 1.0000 |
+| `index_snapshot_step` | 9.4420 | 9.2245 | 0.9770 (-2.30%) |
+| `index_claim_build` | 0.0015 | 0.0015 | 1.0000 |
+| `vectorlite_index_build` | 127.1163 | 133.3216 | 1.0488 (+4.88%) |
+| `index_import_step` | 22.2635 | 23.2963 | 1.0464 (+4.64%) |
+| `index_validate_step` | 12.9198 | 13.4557 | 1.0415 (+4.15%) |
+| `index_publish` | 0.0020 | 0.0020 | 1.0000 |
+| candidate `medoid_seconds` | 0.2128 | 0.0729 | 0.3426 (-65.74%) |
+| candidate `insert_seconds` | 119.8991 | 126.3106 | 1.0535 (+5.35%) |
+| candidate `prune_seconds` | 3.6621 | 3.8404 | 1.0487 (+4.87%) |
+| candidate `extract_seconds` (inclusive) | 1.7857 | 1.3759 | 0.7705 (-22.95%) |
+| candidate `total_seconds` | 125.5707 | 131.7196 | 1.0490 (+4.90%) |
+
+In the extended six-pair campaign the same candidate statistics are: baseline vs
+HEAD `medoid_seconds` 0.2234 vs 0.0679 (-69.63%), `insert_seconds` 118.5507 vs
+116.0102 (-2.14%), `prune_seconds` 3.6448 vs 3.7334 (+2.43%), `extract_seconds`
+1.7849 vs 1.3727 (-23.09%), and `total_seconds` 124.6898 vs 121.6012 (-2.48%). The
+previous three-pair insert median (+5.35%) was therefore not reproducible.
+
+**Profile run and stage shares.** Diagnostic profile run candidate stats:
+
+| Quantity | Baseline | HEAD |
+|---|---:|---:|
+| build-call wall (s) | 126.9534 | 120.9896 |
+| compute worker span (s) | 125.1187 | 119.4500 |
+| `medoid_seconds` | 0.2650 | 0.0646 |
+| `insert_seconds` | 119.3856 | 114.2477 |
+| `prune_seconds` | 3.6578 | 3.6902 |
+| `extract_seconds` | 1.8121 | 1.4487 |
+| `total_seconds` | 125.1341 | 119.4551 |
+
+Profile samples in the build window (`perf` samples; shares of the build-window
+samples):
+
+| Attribution | Baseline | HEAD |
+|---|---:|---:|
+| pre-compute materialization/setup | 1.5400 s (740 samples; 1.19%) | 1.2421 s (720 samples; 1.20%) |
+| medoid | 0.263 s (132 samples) | 0.063 s (32 samples) |
+| insert | 119.386 s (59,112 samples; 94.74%) | 114.248 s (56,872 samples; 94.81%) |
+| final prune | 3.658 s (1,826 samples; 2.93%) | 3.690 s (1,839 samples; 3.07%) |
+| extract (inclusive) | 1.812 s (689 samples; 1.10%) | 1.449 s (626 samples; 1.04%) |
+| post-compute complete/validation | 0.295 s (147 samples) | 0.298 s (146 samples) |
+
+Extract sub-stage profile shares (diagnostic callchain classification; scaled to
+candidate `extract_seconds`):
+
+| Extract work | Baseline samples / share | Baseline scaled (s) | HEAD samples / share | HEAD scaled (s) |
+|---|---:|---:|---:|---:|
+| old neighbor-extract loop vs HEAD BFS emission | 187 / 27.14% | 0.492 | 198 / 31.63% | 0.458 |
+| relabel + gather vs HEAD permutation + remap | 116 / 16.84% | 0.305 | 1 + 15 / 2.56% | 0.002 + 0.035 |
+| quantize (`train_and_encode`) | 151 / 21.92% | 0.397 | 149 / 23.80% | 0.345 |
+| handoff / digest / validation | 235 / 34.11% | 0.618 | 263 / 42.01% | 0.609 |
+
+The HEAD permutation is small (1 sample; ~0.002 s scaled; `memmove` may be
+under-sampled by callchain unwind), and HEAD `remap_edges_in_place` was 15 samples
+(~0.035 s).
+
+**Hot-symbol self shares in the compute window** (diagnostic callgraph; normal
+release flat profile HEAD agrees closely in parentheses):
+
+| Self symbol | Baseline | HEAD diagnostic (normal release HEAD) |
+|---|---:|---:|
+| SIMD `SquaredL2` kernel | 54.84% | 53.03% (51.21%) |
+| owned `OwnedSearchAccessor::expand_beam` vs stock `FullAccessor::expand_beam` | 15.04% | 16.51% (16.34%) |
+| `SimpleNeighborProviderAsync::get_neighbors_sync` | 8.85% | 9.10% (9.53%) |
+| `robust_prune` | 7.41% | 7.77% (7.50%) |
+| `NeighborPriorityQueue::insert` | 5.13% | 5.35% (5.40%) |
+| `[unknown]` | 3.77% | 3.54% (3.99%) |
+| neighbor `quicksort` | 1.10% | 1.22% (1.18%) |
+| `compute` async closure | 1.38% | 1.19% (1.13%) |
+
+**Answers to the two Part A questions.**
+
+1. **Is the BFS emission over the live graph materially more expensive than the old
+   extract-then-relabel flow?** **No.** HEAD BFS emission is about **0.458 s** (31.63%
+   of `extract_seconds`, ~0.38% of build wall), compared with baseline's old
+   neighbor-extract loop (~0.492 s) plus relabel/gather (~0.305 s) = ~0.797 s.
+   Inclusive `extract_seconds` fell from median 1.7857 s (baseline) to 1.3759 s
+   (HEAD) in the earlier accepted pairs and from 1.7849 s to 1.3727 s (-23.09%) in
+   the extended pairs. Quantize and handoff/validation are essentially unchanged
+   (~0.35 vs 0.40 s and ~0.61 vs 0.62 s), and permutation/remap are ≤0.04 s. T3's
+   BFS emission and in-place permutation are not a measurable build-stage
+   regression at 500k.
+2. **Is the T5 owned provider hotter or colder per insert?** **Marginal/neutral: the
+   owned `expand_beam` self function is slightly hotter, but the insert stage
+   overall is not hotter.** `OwnedSearchAccessor::expand_beam` is 16.51% of compute
+   samples vs 15.04% for the stock `FullAccessor::expand_beam` (about +4.8% self
+   time per insert, ~39.4 µs vs ~37.6 µs per insert in the profile run), while the
+   SIMD distance kernel and neighbor-store symbols are slightly lower or equal.
+   Candidate `insert_seconds` medians are 118.5507 s (baseline) vs 116.0102 s
+   (HEAD, -2.14%) across the six extended pairs, and the profile run shows
+   119.3856 s vs 114.2477 s (-4.3%). Thus the owned provider has no material net
+   per-insert cost; the earlier three-pair insert median (+5.35%) was noise that
+   disappeared in the extended data.
+
+No product code was changed and no reliable build-stage cost was found; no follow-up
+product plan is flagged from Part A or Part B.
+
+### 7.4 Part B: extended end-to-end result (six accepted pairs per shape)
+
+| Shape | Accepted pairs | Baseline median wall (s) | HEAD median wall (s) | HEAD / baseline (primary) | Delta | Median of per-pair ratios | Confirmed regression (>1.02)? |
+|---|---:|---:|---:|---:|---:|---:|---|
+| SIFT 100k | 6 (0 rejected) | 23.7732 | 24.0396 | 1.0112 | +1.12% | 1.0135 | no |
+| SIFT 500k | 6 (1 rejected) | 172.5239 | 169.0190 | 0.9797 | -2.03% | 0.9702 | **no** |
+| Fashion 60k | 6 (0 rejected) | 30.7947 | 29.1732 | 0.9473 | -5.27% | 0.9398 | no |
+
+Under the unchanged pre-registered primary statistic (ratio of per-side medians
+against the 2% noise floor), **SIFT 500k is not a confirmed regression** in the
+extended campaign: the ratio is **0.9797 (-2.03%)**, below parity and well below the
+1.02 threshold, with 4 of 6 accepted pairs faster on HEAD (the earlier 3-pair +4.09%
+result was not reproduced by six clean pairs). SIFT 100k shows a +1.12% median
+slowdown, inside the 2% noise floor (reported explicitly, no confirmed regression);
+Fashion 60k is -5.27% (HEAD faster). The secondary median of per-pair ratios agrees
+in direction for all shapes (SIFT 100k 1.0135, SIFT 500k 0.9702, Fashion 60k 0.9398).
+
+### 7.5 Raw accepted and rejected pair data (extended campaign)
+
+All six accepted pairs per shape and the one rejected pair are listed below; no pair
+was excluded for its wall-time ratio. Pair 4 of SIFT 500k is the only rejected pair:
+CPU-seconds relative difference **10.52% > 10%** (pre-registered CPU agreement), so
+it was replaced by the next alternating pair (pair 7, A/B). All `pairs.json` records
+have explicit `accepted` and `rejection_reasons` fields.
 
 **SIFT 100k**
 
-| Pair | Order | Baseline wall (s) | HEAD wall (s) | HEAD/base | Baseline CPU (s) | HEAD CPU (s) | CPU diff | Calibration wall (s): base before/after; head before/after |
-|---:|---|---:|---:|---:|---:|---:|---:|---|
-| 1 | A/B | 24.0637 | 24.3251 | 1.0109 | 24.0724 | 24.3351 | 1.09% | 0.178571/0.177162; 0.176603/0.175954 |
-| 2 | B/A | 23.8752 | 23.9868 | 1.0047 | 23.8771 | 23.9952 | 0.49% | 0.184187/0.178743; 0.180304/0.183758 |
-| 3 | A/B | 25.1462 | 23.5644 | 0.9371 | 25.1502 | 23.5682 | 6.29% | 0.179996/0.191077; 0.185060/0.183585 |
+| Pair | Order | Accepted | Baseline wall (s) | HEAD wall (s) | HEAD/base | Baseline CPU (s) | HEAD CPU (s) | CPU diff | Calibration wall (s): base before/after; head before/after |
+|---:|---|---|---:|---:|---:|---:|---:|---:|---|
+| 1 | A/B | yes | 23.6740 | 24.0695 | 1.0167 | 23.6795 | 24.0744 | 1.67% | 0.178271/0.177066; 0.170410/0.215485 |
+| 2 | B/A | yes | 23.9120 | 23.1425 | 0.9678 | 23.9147 | 23.2822 | 2.64% | 0.175107/0.177125; 0.175432/0.182786 |
+| 3 | A/B | yes | 23.8723 | 24.1163 | 1.0102 | 23.8776 | 24.1131 | 0.99% | 0.174993/0.174313; 0.185537/0.176765 |
+| 4 | B/A | yes | 23.3847 | 23.8712 | 1.0208 | 23.3927 | 23.8790 | 2.08% | 0.172572/0.166239; 0.180206/0.173331 |
+| 5 | A/B | yes | 23.5414 | 24.0097 | 1.0199 | 23.5489 | 24.0176 | 1.99% | 0.166769/0.181820; 0.172988/0.187045 |
+| 6 | B/A | yes | 23.8727 | 24.1078 | 1.0098 | 23.9210 | 24.1596 | 1.00% | 0.184088/0.169530; 0.179865/0.194346 |
 
 **SIFT 500k**
 
-| Pair | Order | Baseline wall (s) | HEAD wall (s) | HEAD/base | Baseline CPU (s) | HEAD CPU (s) | CPU diff | Calibration wall (s): base before/after; head before/after |
-|---:|---|---:|---:|---:|---:|---:|---:|---|
-| 1 | A/B | 166.3799 | 179.7798 | 1.0805 | 166.4083 | 179.7013 | 7.99% | 0.173840/0.179490; 0.194574/0.190882 |
-| 2 | B/A | 185.9296 | 187.2102 | 1.0069 | 185.8877 | 187.1803 | 0.70% | 0.233449/0.193304; 0.189903/0.237114 |
-| 3 | A/B | 172.7172 | 169.1485 | 0.9793 | 172.7702 | 169.1481 | 2.10% | 0.202821/0.182466; 0.188186/0.178716 |
+| Pair | Order | Accepted | Baseline wall (s) | HEAD wall (s) | HEAD/base | Baseline CPU (s) | HEAD CPU (s) | CPU diff | Calibration wall (s): base before/after; head before/after |
+|---:|---|---|---:|---:|---:|---:|---:|---:|---|
+| 1 | A/B | yes | 156.1256 | 167.8625 | 1.0752 | 156.1352 | 167.8976 | 7.53% | 0.173371/0.183864; 0.182314/0.177194 |
+| 2 | B/A | yes | 168.3460 | 162.6830 | 0.9664 | 168.3788 | 162.7306 | 3.35% | 0.181595/0.187517; 0.195999/0.175927 |
+| 3 | A/B | yes | 168.1263 | 168.5327 | 1.0024 | 168.1888 | 168.5726 | 0.23% | 0.187643/0.198965; 0.186714/0.175445 |
+| 4 | B/A | **no (rejected)** | 215.6307 | 193.5343 | 0.8975 | 215.6659 | 192.9770 | 10.52% | 0.207049/0.193746; 0.191300/0.185716 |
+| 5 | A/B | yes | 177.5915 | 169.9288 | 0.9569 | 177.6133 | 169.9827 | 4.30% | 0.223078/0.214535; 0.201215/0.202925 |
+| 6 | B/A | yes | 176.7019 | 172.0982 | 0.9739 | 176.2221 | 171.7757 | 2.52% | 0.190573/0.190112; 0.185566/0.192089 |
+| 7 | A/B | yes | 183.0916 | 169.5053 | 0.9258 | 183.0113 | 169.5634 | 7.35% | 0.217056/0.194639; 0.186160/0.182898 |
+
+Rejected pair record: SIFT 500k pair 4, reason `CPU agreement: relative difference
+0.1052 > 0.1`; wall `215.6307 / 193.5343 s`, CPU `215.6659 / 192.9770 s`; archived in
+`/workspace/scratch/e2e-extended-20261215/raw/sift-500k/pair04.json` and
+`pairs.json`.
 
 **Fashion 60k**
 
-| Pair | Order | Baseline wall (s) | HEAD wall (s) | HEAD/base | Baseline CPU (s) | HEAD CPU (s) | CPU diff | Calibration wall (s): base before/after; head before/after |
-|---:|---|---:|---:|---:|---:|---:|---:|---|
-| 1 | A/B | 32.7891 | 31.7931 | 0.9696 | 32.8041 | 31.8117 | 3.03% | 0.191153/0.193416; 0.187771/0.175841 |
-| 2 | B/A | 31.5508 | 31.6286 | 1.0025 | 31.5633 | 31.6468 | 0.26% | 0.173466/0.170957; 0.176250/0.173997 |
-| 3 | A/B | 31.1501 | 30.6531 | 0.9840 | 31.1574 | 30.6673 | 1.57% | 0.172478/0.179542; 0.201594/0.172509 |
+| Pair | Order | Accepted | Baseline wall (s) | HEAD wall (s) | HEAD/base | Baseline CPU (s) | HEAD CPU (s) | CPU diff | Calibration wall (s): base before/after; head before/after |
+|---:|---|---|---:|---:|---:|---:|---:|---:|---|
+| 1 | A/B | yes | 30.5866 | 30.1924 | 0.9871 | 30.5988 | 30.2064 | 1.28% | 0.176599/0.177067; 0.171710/0.181749 |
+| 2 | B/A | yes | 30.1777 | 29.4038 | 0.9744 | 30.1826 | 29.4111 | 2.56% | 0.197453/0.188172; 0.177116/0.205664 |
+| 3 | A/B | yes | 31.6358 | 29.4466 | 0.9308 | 31.6121 | 29.4507 | 6.84% | 0.188595/0.175233; 0.171555/0.167112 |
+| 4 | B/A | yes | 29.8259 | 28.2148 | 0.9460 | 29.8326 | 28.2250 | 5.39% | 0.177213/0.188315; 0.167572/0.173579 |
+| 5 | A/B | yes | 31.0784 | 28.1847 | 0.9069 | 31.0854 | 28.1779 | 9.35% | 0.178707/0.173410; 0.172943/0.176583 |
+| 6 | B/A | yes | 31.0028 | 28.9426 | 0.9335 | 31.0130 | 28.9500 | 6.65% | 0.208813/0.188135; 0.174312/0.182888 |
 
-Rejected-pair archive: **none**. Every pair record in `pairs.json` has
-`accepted: true` and `rejection_reasons: []`; therefore no pair has a host-contamination
-rejection reason to report.
-
-### 7.5 Per-stage breakdown (medians of accepted pairs, seconds)
+### 7.6 Per-stage breakdown (extended accepted-pair medians, seconds)
 
 | Stage | SIFT 100k base / HEAD | SIFT 500k base / HEAD | Fashion 60k base / HEAD |
 |---|---:|---:|---:|
-| `index_prepare` | 0.0024 / 0.0024 | 0.0025 / 0.0025 | 0.0026 / 0.0023 |
-| `index_snapshot_step` | 1.8451 / 1.8464 | 9.4420 / 9.2245 | 1.3616 / 1.3335 |
-| `index_claim_build` | 0.0015 / 0.0015 | 0.0015 / 0.0015 | 0.0015 / 0.0015 |
-| `vectorlite_index_build` | 15.8710 / 15.7871 | 127.1163 / 133.3216 | 26.0109 / 26.0873 |
-| `index_import_step` | 3.9232 / 3.8342 | 22.2635 / 23.2963 | 2.5280 / 2.5690 |
-| `index_validate_step` | 2.4438 / 2.4955 | 12.9198 / 13.4557 | 1.6416 / 1.6254 |
-| `index_publish` | 0.0019 / 0.0019 | 0.0020 / 0.0020 | 0.0019 / 0.0020 |
+| `index_prepare` | 0.0025 / 0.0024 | 0.0024 / 0.0024 | 0.0024 / 0.0024 |
+| `index_snapshot_step` | 1.8791 / 1.8697 | 9.3512 / 9.5218 | 1.3582 / 1.3984 |
+| `index_claim_build` | 0.0015 / 0.0015 | 0.0016 / 0.0015 | 0.0015 / 0.0015 |
+| `vectorlite_index_build` | 15.4547 / 15.8531 | 126.1885 / 123.2058 | 25.2635 / 23.5419 |
+| `index_import_step` | 3.8487 / 3.8804 | 22.1440 / 22.6507 | 2.5667 / 2.4851 |
+| `index_validate_step` | 2.5003 / 2.4868 | 13.4130 / 13.2088 | 1.6214 / 1.5914 |
+| `index_publish` | 0.0019 / 0.0019 | 0.0020 / 0.0020 | 0.0020 / 0.0019 |
 
-Corresponding HEAD/base stage ratios:
+Per-stage HEAD/baseline ratios:
 
 | Stage | SIFT 100k | SIFT 500k | Fashion 60k |
 |---|---:|---:|---:|
-| `index_prepare` | 0.9612 (-3.88%) | 0.9673 (-3.27%) | 0.9140 (-8.60%) |
-| `index_snapshot_step` | 1.0007 (+0.07%) | 0.9770 (-2.30%) | 0.9794 (-2.06%) |
-| `index_claim_build` | 1.0148 (+1.48%) | 0.9809 (-1.91%) | 0.9964 (-0.36%) |
-| `vectorlite_index_build` | 0.9947 (-0.53%) | 1.0488 (+4.88%) | 1.0029 (+0.29%) |
-| `index_import_step` | 0.9773 (-2.27%) | 1.0464 (+4.64%) | 1.0162 (+1.62%) |
-| `index_validate_step` | 1.0211 (+2.11%) | 1.0415 (+4.15%) | 0.9901 (-0.99%) |
-| `index_publish` | 0.9971 (-0.29%) | 0.9994 (-0.06%) | 1.0149 (+1.49%) |
+| `index_prepare` | 0.9267 (-7.33%) | 0.9865 (-1.35%) | 0.9836 (-1.64%) |
+| `index_snapshot_step` | 0.9950 (-0.50%) | 1.0182 (+1.82%) | 1.0296 (+2.96%) |
+| `index_claim_build` | 1.0045 (+0.45%) | 0.9367 (-6.33%) | 1.0048 (+0.48%) |
+| `vectorlite_index_build` | 1.0258 (+2.58%) | 0.9764 (-2.36%) | 0.9319 (-6.81%) |
+| `index_import_step` | 1.0083 (+0.83%) | 1.0229 (+2.29%) | 0.9682 (-3.18%) |
+| `index_validate_step` | 0.9946 (-0.54%) | 0.9848 (-1.52%) | 0.9815 (-1.85%) |
+| `index_publish` | 1.0014 (+0.14%) | 1.0006 (+0.06%) | 0.9820 (-1.80%) |
 
-The SIFT 500k median slowdown is concentrated in `vectorlite_index_build` (+4.88%),
-`index_import_step` (+4.64%) and `index_validate_step` (+4.15%); snapshot was -2.30%.
-The 100k and Fashion stage ratios are within the per-stage noise of the campaign.
+SIFT 500k's overall -2.03% is driven by `vectorlite_index_build` -2.36%
+(candidate `insert_seconds` -2.14%, `extract_seconds` -23.09%); SIFT 100k's
+`vectorlite_index_build` is +2.58% (insert +3.59%, extract -15.18%), giving a
++1.12% overall median within the 2% noise floor; Fashion's build stage is -6.81%
+(insert -5.14%, extract -31.64%). Full per-pair stage times are in each
+`pairXX-*.json` under `/workspace/scratch/e2e-extended-20261215/raw/<shape>/`.
 
-### 7.6 Supplementary native-only T4-vs-T5 evidence (earlier campaign)
+### 7.7 Supplementary native-only T4-vs-T5 evidence (earlier campaign)
 
 This subsection preserves the earlier campaign's native-only `vectorlite_index_build`-only
 wall-clock pairs for T4 vs T5. It is supplementary evidence only: it is not the end-to-end
-`8222bc6`-vs-`6838d41` comparison above, and it does not include snapshot, import,
-validate or publish timing.
+`8222bc6`-vs-`c51a7bf` extended comparison above, and it does not include snapshot,
+import, validate or publish timing.
 
 The host used for this earlier campaign showed large, intermittent external-load bursts:
 identical binaries at the same 100k shape ranged from ~17 s to ~295 s, and 500k runs from
@@ -392,8 +558,10 @@ pre-registered rule in Section 7.1.
 | Byte identity, 100k / 500k / Fashion | pass (Section 4) |
 | 500k live build heap <= 440 MiB | pass: 420.16 MiB |
 | 500k admission estimate <= 480 MiB | pass: 429.75 MiB |
-| Wall-clock A/B, T4-vs-T5 native-only supplementary | pass: median -0.57% / +0.66% (Section 7.6) |
-| End-to-end wall-clock, 8222bc6 vs 6838d41 (Section 7.3) | SIFT 100k -0.32% and Fashion 60k +0.25%: no confirmed regression; SIFT 500k +4.09%: confirmed regression under the pre-registered >2% rule |
+| Extended campaign pre-registration before measurement | pass: `preregistration-2026-12-15-extended.md` SHA-256 `e24f63efabe0238e096f7ee3490a8847a450de376f2acae0e5f9f0bc8cb7b6ee`, committed `e4d5446` at 2026-12-15 02:28:50 UTC |
+| Part A SIFT 500k profile (perf 6.12.121) | pass: no reproducible build-stage cost; BFS emission ~0.46 s vs old extract+relabel ~0.80 s; owned provider neutral per insert (Section 7.3) |
+| Wall-clock A/B, T4-vs-T5 native-only supplementary | pass: median -0.57% / +0.66% (Section 7.7) |
+| Extended end-to-end wall-clock, 8222bc6 vs c51a7bf, 6 accepted pairs/shape (Section 7.4) | SIFT 100k +1.12% (within 2% floor, no confirmed regression); SIFT 500k -2.03% (no confirmed regression; prior +4.09% not reproduced); Fashion 60k -5.27% (no confirmed regression) |
 | memtrace absent when off | pass: `memory_trace` key absent in the default build; present only with the feature |
 
 The root build script was run with `PYTHON=/workspace/venv-build-memory-314/bin/python`
@@ -419,9 +587,10 @@ or weakened.
 
 T5 is **completed**, not abandoned. Digest parity holds on all three shapes, the memory
 target is met (420.16 MiB live, 429.75 MiB admission), and the supplementary native-only
-T4-vs-T5 A/B shows no confirmed wall-clock regression. The separate end-to-end
-`8222bc6`-vs-`6838d41` campaign in Section 7 (3 alternating pairs per shape) found no
-confirmed regression on SIFT 100k (-0.32%) or Fashion 60k (+0.25%), but a confirmed +4.09%
-median regression on SIFT 500k under the pre-registered >2% rule. The initial alignment
+T4-vs-T5 A/B shows no confirmed wall-clock regression. The extended six-pair end-to-end
+`8222bc6`-vs-`c51a7bf` campaign in Section 7 found **no confirmed regression on any
+shape**: SIFT 100k +1.12% (inside the 2% noise floor), SIFT 500k -2.03%, Fashion 60k
+-5.27%. The preliminary 3-pair SIFT 500k +4.09% result was not reproduced; Part A
+profiling found no reproducible build-stage cost (Section 7.3). The initial alignment
 experiment and the final in-place rotation are recorded above; the final implementation
 does not allocate a second corpus.
