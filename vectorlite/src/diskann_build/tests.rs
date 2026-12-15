@@ -220,6 +220,7 @@ fn descriptor_validation_precedes_native_allocation() {
 fn admission_accounts_alignment_native_extra_row_and_phase_members() {
     let cfg = config(BuildMetric::L2Squared, 17);
     let admission = admit(3000, &cfg, limits()).unwrap();
+    let row = cfg.dimension * 4;
     assert_eq!(admission.input_bytes, 3000 * 17 * 4);
     // T5's owned provider reuses the snapshot directly; no second vector store.
     assert_eq!(admission.provider_vector_bytes, 0);
@@ -245,6 +246,7 @@ fn admission_accounts_alignment_native_extra_row_and_phase_members() {
         + admission.provider_vector_bytes
         + admission.provider_graph_bytes
         + admission.medoid_reader_bytes
+        + 3 * row
         + stack
         + runtime
         + external;
@@ -252,6 +254,7 @@ fn admission_accounts_alignment_native_extra_row_and_phase_members() {
         + admission.provider_vector_bytes
         + admission.provider_graph_bytes
         + admission.insert_workspace_bytes
+        + 3 * row
         + stack
         + runtime
         + external;
@@ -260,6 +263,7 @@ fn admission_accounts_alignment_native_extra_row_and_phase_members() {
         + admission.provider_graph_bytes
         + metadata
         + admission.extract_workspace_bytes
+        + row
         + stack
         + runtime
         + external;
@@ -337,6 +341,7 @@ fn large_l_admission_retains_the_pooled_search_scratch_in_extract_and_encode() {
     let mut cfg = config(BuildMetric::L2Squared, 2);
     cfg.construction_l = 65_536;
     let population = 100usize;
+    let row = cfg.dimension * 4;
     let native = cfg.native_config().unwrap();
     let visited = visited_workspace_bytes(&native, &cfg, population + 1).unwrap();
     // Analytical split: R32/L65536 hints a 3.9M-entry pooled set (8,388,608
@@ -372,6 +377,7 @@ fn large_l_admission_retains_the_pooled_search_scratch_in_extract_and_encode() {
         + admission.provider_vector_bytes
         + admission.provider_graph_bytes
         + admission.medoid_reader_bytes
+        + 3 * row
         + stack
         + runtime
         + external;
@@ -379,6 +385,7 @@ fn large_l_admission_retains_the_pooled_search_scratch_in_extract_and_encode() {
         + admission.provider_vector_bytes
         + admission.provider_graph_bytes
         + admission.insert_workspace_bytes
+        + 3 * row
         + stack
         + runtime
         + external;
@@ -387,6 +394,7 @@ fn large_l_admission_retains_the_pooled_search_scratch_in_extract_and_encode() {
         + admission.provider_graph_bytes
         + metadata
         + admission.extract_workspace_bytes
+        + row
         + stack
         + runtime
         + external;
@@ -414,6 +422,26 @@ fn large_l_admission_retains_the_pooled_search_scratch_in_extract_and_encode() {
     assert!(admission.peak_estimate_bytes >= extract);
     assert!(admission.peak_estimate_bytes >= encode);
     assert!(extract - visited.pooled_hash_bytes > 0);
+}
+
+#[test]
+fn wide_row_medoid_phase_covers_root_centroid_and_medoid_copy() {
+    let dimension = 4_000_000usize;
+    let mut cfg = config(BuildMetric::L2Squared, dimension);
+    cfg.quantization = QuantizationMode::None;
+    let mut budget = limits();
+    budget.memory_budget_bytes = 2 * 1024 * 1024 * 1024;
+    let admission = admit(1, &cfg, budget).unwrap();
+    let row = dimension * 4;
+    // Snapshot + eagerly allocated frozen root + f32 centroid + copied medoid vector.
+    assert!(admission.peak_estimate_bytes >= admission.input_bytes + 3 * row);
+    // A 56 MiB budget used to admit this shape even though it needs more than 61 MiB.
+    let mut low = limits();
+    low.memory_budget_bytes = 56 * 1024 * 1024;
+    assert!(matches!(admit(1, &cfg, low), Err(BuildError::Limit(_))));
+    let mut exact = limits();
+    exact.memory_budget_bytes = admission.peak_estimate_bytes;
+    assert!(admit(1, &cfg, exact).is_ok());
 }
 
 #[test]
