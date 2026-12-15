@@ -70,3 +70,15 @@ def test_create_refuses_an_existing_database_without_overwrite(tmp_path: Path) -
         benchmark.create(Args())
     assert "pass --overwrite" in str(error.value)
     assert Path(Args.db).read_bytes() == b"existing database payload"
+
+
+def test_out_alias_is_refused_and_a_distinct_out_is_allowed(tmp_path: Path) -> None:
+    base = tmp_path / "base.db"
+    base.write_bytes(b"base database payload")
+    before = digest(base)
+    with pytest.raises(SystemExit):
+        benchmark.refuse_out_alias(str(base), base)
+    with pytest.raises(SystemExit):
+        benchmark.refuse_out_alias(str(base) + "-wal", base)
+    assert digest(base) == before
+    benchmark.refuse_out_alias(str(tmp_path / "out.json"), base)
