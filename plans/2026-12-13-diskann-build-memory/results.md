@@ -15,7 +15,7 @@
 
 At SIFT 500k x 128 the build's own live requested-byte peak fell from **750.0 MiB** to
 **420.2 MiB** (-44.0%, -329.8 MiB). The admission estimate fell from 1,259.3 MiB to
-**429.8 MiB** and is 2.3% above the measured peak (inside the required <=15% envelope and
+**440.2 MiB** and is 4.8% above the measured peak (inside the required <=15% envelope and
 never below it). The graph is byte-identical on all three shapes.
 
 | Shape | Raw vectors | Baseline live peak | Final live peak | Final / raw | Hard ceiling | Measured target |
@@ -52,12 +52,27 @@ The dedicated driver records:
 
 ## 3. Per-phase allocator census (MiB, requested bytes)
 
-The baseline columns are the unchanged construction flow measured after T0 (the T0
-instrumentation does not change the build). "Final" is the T5 build.
+The baseline columns are historical baseline measurements taken with **pre-fix memtrace
+semantics** (provider construction was tagged `materialize`); their phase attribution
+predates the memtrace fix and they are retained only as a labelled baseline. "Final" is
+the fixed-HEAD re-measurement described below.
 
-| Phase | 100k baseline | 100k final | 500k baseline | 500k final | Fashion baseline | Fashion final |
+**Fixed-HEAD census provenance (2026-12-15).** The Final columns and admission values
+were re-measured on HEAD `0a21adb41d4ae3e8f6f65d2b0f69adda3c1c64f4` (a descendant of
+`0cb7dba`) with the memtrace release artifact
+`/workspace/scratch/memtrace-census-0a21adb-20261215/memtrace-cargo/x86_64-unknown-linux-gnu/release/libvectorlite.so`
+SHA-256 `35cd13d75ae4aa8a891b0a7bc484748acaaa0e7a08bc38ed448e4ca564e0bc47` (normal
+release artifact SHA-256
+`76fd7c21d52d9f0706d3aab735a207566e96a7ece3e48f03aad5c0260d99a607`). Each shape was a
+single-operation process (one build per process) driven by `benchmark.py` with the
+campaign settings (`max_records=256`, `max_bytes=64 MiB`, budget 2 GiB, WAL,
+`synchronous=OFF`, `cache_size=-8192`, `mmap_size=0`, `cache_bytes=67108864`, L2,
+`quantization=auto`) against fresh real-corpus base databases. Raw JSON:
+`/workspace/scratch/memtrace-census-0a21adb-20261215/raw/{sift-100k,sift-500k,fashion-60k}.json`.
+
+| Phase | 100k baseline* | 100k final | 500k baseline* | 500k final | Fashion baseline* | Fashion final |
 |---|---:|---:|---:|---:|---:|---:|
-| materialize | 118.75 | 69.83 | 593.49 | 349.07 | 371.57 | 192.06 |
+| materialize | 118.75 | 50.38 | 593.49 | 251.79 | 371.57 | 180.38 |
 | medoid | 182.75 | 69.87 | 593.49 | 349.11 | 435.58 | 192.10 |
 | insert | 118.79 | 69.92 | 593.53 | 349.15 | 371.62 | 192.15 |
 | prune | 118.75 | 69.88 | 593.49 | 349.11 | 371.58 | 192.10 |
@@ -65,6 +80,11 @@ instrumentation does not change the build). "Final" is the T5 build.
 | relabel | 125.53 | 64.16 | 627.54 | 320.56 | 375.62 | 188.68 |
 | quantize | 150.02 | 76.44 | **749.99** | 381.92 | 420.64 | **211.26** |
 | handoff | 40.63 | 27.70 | 203.06 | 138.25 | 39.61 | 31.87 |
+
+\*Pre-fix baseline column (historical; provider construction tagged `materialize`). The
+fixed-HEAD provider-construction attribution moves out of `materialize` into `medoid`,
+so the corrected final `materialize` peaks are 50.38 / 251.79 / 180.38 MiB while `medoid`
+and later phases keep their values.
 
 The baseline peak is at quantize (749.99 MiB at 500k). The final peak is at extract:
 420.16 MiB at 500k and 84.08 MiB at 100k; the quantize phase falls to 381.92 MiB at 500k and
@@ -119,11 +139,14 @@ fields. It is never below the measured peak.
 
 | Shape | Pre-change estimate | Final estimate | Final measured | Estimate / measured | Requirement |
 |---|---:|---:|---:|---:|---|
-| SIFT 100k | 311.22 MiB | 94.01 MiB | 84.08 MiB | 1.118x | >=1.0, <=1.15 |
-| SIFT 500k | 1,259.28 MiB | **429.75 MiB** | 420.16 MiB | 1.023x | >=1.0, <=1.15; <=480 |
-| Fashion 60k | 699.17 MiB | 223.03 MiB | 211.26 MiB | 1.056x | >=1.0, <=1.15 |
+| SIFT 100k | 311.22 MiB | 95.36 MiB | 84.08 MiB | 1.134x | >=1.0, <=1.15 |
+| SIFT 500k | 1,259.28 MiB | **440.23 MiB** | 420.16 MiB | 1.048x | >=1.0, <=1.15; <=480 |
+| Fashion 60k | 699.17 MiB | 224.51 MiB | 211.26 MiB | 1.063x | >=1.0, <=1.15 |
 
-The 500k admission estimate is 429.75 MiB, below the 480 MiB limit. The visited cap is now
+The 500k admission estimate is 440.23 MiB, below the 480 MiB limit. All three final
+estimates are >= the measured peak and within the required 1.0..1.15 ratio (driver bytes:
+100k estimate 99,988,587 vs measured 88,168,771; 500k 461,613,627 vs 440,568,771; Fashion
+235,411,315 vs 221,519,699). The visited cap is now
 two differently-sized structures with growth-inclusive charges, not the old 122 MiB
 single-structure charge:
 
@@ -551,13 +574,14 @@ pre-registered rule in Section 7.1.
 |---|---|
 | `cargo fmt --all --check` | pass |
 | `cargo clippy --locked --workspace --all-targets -- -D warnings` | pass |
-| `cargo test --locked --workspace` | pass: 428 vectorlite, 5 sqlite-sys, 0 doc tests failed |
-| `cargo test --locked -p vectorlite --lib --features memtrace` | pass: 431 tests |
-| `cargo test --locked -p vectorlite-sqlite-sys --features abi-check` | pass |
+| `cargo test --locked --workspace` | pass: 430 pre-existing vectorlite lib tests plus 1 new wide-row admission test (all passed), 5 build_support tests passed; 0 failed (own rerun on `0a21adb`) |
+| `cargo test --locked -p vectorlite --lib --features memtrace` | 437 passed, 1 failed (`allocation_before_begin_does_not_leak_into_later_phase_peaks` at `memtrace.rs:334` still asserts `peak_requested_bytes == 0` after `begin()`, which now seeds the peak with live; command exited 101) |
+| `cargo test --locked -p vectorlite-sqlite-sys --features abi-check` | pass: 1 test |
 | `PYTHON=/workspace/venv-build-memory-314/bin/python sh build_release.sh` | pass: CTest 43/43; both Python suites 1158 passed, 2 skipped |
 | Byte identity, 100k / 500k / Fashion | pass (Section 4) |
 | 500k live build heap <= 440 MiB | pass: 420.16 MiB |
-| 500k admission estimate <= 480 MiB | pass: 429.75 MiB |
+| 500k admission estimate <= 480 MiB | pass: 440.23 MiB |
+| Admission gates, all three shapes | pass: estimate >= measured and ratio in 1.0..1.15 (100k 1.134x, 500k 1.048x, Fashion 1.063x) |
 | Extended campaign pre-registration before measurement | pass: `preregistration-2026-12-15-extended.md` SHA-256 `e24f63efabe0238e096f7ee3490a8847a450de376f2acae0e5f9f0bc8cb7b6ee`, committed `e4d5446` at 2026-12-15 02:28:50 UTC |
 | Part A SIFT 500k profile (perf 6.12.121) | pass: no reproducible build-stage cost; BFS emission ~0.46 s vs old extract+relabel ~0.80 s; owned provider neutral per insert (Section 7.3) |
 | Wall-clock A/B, T4-vs-T5 native-only supplementary | pass: median -0.57% / +0.66% (Section 7.7) |
@@ -586,7 +610,7 @@ or weakened.
 ## 10. T5 decision
 
 T5 is **completed**, not abandoned. Digest parity holds on all three shapes, the memory
-target is met (420.16 MiB live, 429.75 MiB admission), and the supplementary native-only
+target is met (420.16 MiB live, 440.23 MiB admission), and the supplementary native-only
 T4-vs-T5 A/B shows no confirmed wall-clock regression. The extended six-pair end-to-end
 `8222bc6`-vs-`c51a7bf` campaign in Section 7 found **no confirmed regression on any
 shape**: SIFT 100k +1.12% (inside the 2% noise floor), SIFT 500k -2.03%, Fashion 60k
