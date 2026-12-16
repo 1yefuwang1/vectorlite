@@ -19,11 +19,12 @@ use std::{
     num::NonZeroUsize,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Mutex, RwLock,
+        Arc, RwLock,
     },
     time::{Duration, Instant},
 };
 
+use diskann::neighbor::Neighbor;
 use diskann::{
     graph::{
         config::{Builder, MaxDegree, PruneKind},
@@ -32,25 +33,41 @@ use diskann::{
     },
     provider::DefaultContext,
 };
-use diskann_providers::{
-    model::graph::provider::async_::{
-        common::{FullPrecision, NoDeletes, NoStore},
-        inmem::{
-            CreateFullPrecision, DefaultProvider, DefaultProviderParameters, FullPrecisionProvider,
-            SetStartPoints,
-        },
-    },
-    utils::{
-        create_rnd_from_optional_seed, find_medoid_with_sampling, MAX_MEDOID_SAMPLE_SIZE,
-        READ_WRITE_BLOCK_SIZE,
-    },
+use diskann_providers::utils::{create_rnd_from_optional_seed, MAX_MEDOID_SAMPLE_SIZE};
+use diskann_vector::{
+    distance::{Metric, SquaredL2},
+    PureDistanceFunction,
 };
-use diskann_vector::distance::Metric;
+use rand::distr::Distribution;
+use rand_distr::StandardUniform;
 use sha2::{Digest, Sha256};
 
-#[path = "diskann_build/memory_reader.rs"]
-mod memory_reader;
-use memory_reader::MemoryStorage;
+#[cfg(feature = "memtrace")]
+#[path = "diskann_build/memtrace.rs"]
+mod memtrace;
+#[cfg(not(feature = "memtrace"))]
+mod memtrace {
+    pub(crate) const PHASE_MEDOID: usize = 1;
+    pub(crate) const PHASE_INSERT: usize = 2;
+    pub(crate) const PHASE_PRUNE: usize = 3;
+    pub(crate) const PHASE_EXTRACT: usize = 4;
+    pub(crate) const PHASE_RELABEL: usize = 5;
+    pub(crate) const PHASE_QUANTIZE: usize = 6;
+    pub(crate) const PHASE_HANDOFF: usize = 7;
+    pub(crate) fn enter(_phase: usize) {}
+}
+
+/// Start the process-wide allocator census before any build-side SQL materialization.
+/// The control frontend owns this boundary; the native coordinator must not reset a
+/// trace that already contains the materialize phase.
+#[cfg(feature = "memtrace")]
+pub(crate) fn memtrace_begin() {
+    memtrace::begin();
+}
+
+#[path = "diskann_build/owned_provider.rs"]
+mod owned_provider;
+use owned_provider::{OwnedFullPrecision, OwnedProvider};
 
 use crate::{
     diskann_quant::{
@@ -62,7 +79,7 @@ use crate::{
 pub type BuildResult<T> = Result<T, BuildError>;
 /// Requested stack for the independent native coordinator; admission includes it.
 pub const COORDINATOR_STACK_BYTES: usize = 2 * 1024 * 1024;
-type NativeProvider = FullPrecisionProvider<f32>;
+type NativeProvider = OwnedProvider;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BuildError {
@@ -70,7 +87,6 @@ pub enum BuildError {
     InvalidConfig(String),
     Limit(String),
     Allocation,
-    InputRead(String),
     Native {
         stage: &'static str,
         message: String,
@@ -88,7 +104,6 @@ impl fmt::Display for BuildError {
             Self::InvalidInput(s)
             | Self::InvalidConfig(s)
             | Self::Limit(s)
-            | Self::InputRead(s)
             | Self::InvalidTopology(s)
             | Self::Coordinator(s) => f.write_str(s),
             Self::Native { stage, message } => write!(f, "DiskANN {stage}: {message}"),
@@ -273,12 +288,105 @@ pub struct MemoryAdmission {
     pub input_bytes: usize,
     pub provider_vector_bytes: usize,
     pub provider_graph_bytes: usize,
+    /// Phase-member bound for insert-time search/prune scratch.
+    pub insert_workspace_bytes: usize,
+    /// Phase-member bound for extraction/relabel scratch (CSR setup excluded) plus
+    /// the retained pooled search scratch, which stays live until `compute` returns.
+    pub extract_workspace_bytes: usize,
+    /// Phase-member bound for quantizer encode scratch plus the retained pooled search
+    /// scratch and the BFS old-to-new remap table, both live until after encoding.
+    pub encode_workspace_bytes: usize,
+    /// Retained code-artifact upper bound, also a member of the encode phase.
+    pub artifact_upper_bytes: usize,
     pub native_workspace_bytes: usize,
     pub retained_upper_bytes: usize,
+    pub medoid_reader_bytes: usize,
     pub native_coordinator_stack_bytes: usize,
     pub runtime_and_allocator_allowance_bytes: usize,
     pub external_reservation_bytes: usize,
+    /// Maximum of the documented phase members, not the sum of all fields.
     pub peak_estimate_bytes: usize,
+}
+
+fn next_power_of_two(value: usize) -> BuildResult<usize> {
+    let mut result = 1usize;
+    while result < value {
+        result = result.checked_mul(2).ok_or_else(overflow)?;
+    }
+    Ok(result)
+}
+
+/// The pinned scalar construction allocates two differently-sized visited
+/// structures per insert. The pooled `HashSet<u32>` is hinted with
+/// `ceil(1.1 * physical_degree * 1.3 * (L + frozen))` entries; the per-insert
+/// `Vec<Neighbor<u32, f32>>` uses the pruned degree. Charging twice each covers
+/// allocate-new-before-free-old growth in both containers.
+///
+/// The two charges are reported separately because they have different lifetimes:
+/// `DiskANNIndex` owns the pooled `HashSet` through its private `SearchScratch`, while
+/// the pruned record `Vec` is a local inside the pinned insert call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct VisitedWorkspace {
+    pooled_hash_bytes: usize,
+    per_insert_record_bytes: usize,
+}
+
+impl VisitedWorkspace {
+    fn total(self) -> BuildResult<usize> {
+        add(self.pooled_hash_bytes, self.per_insert_record_bytes)
+    }
+}
+
+fn visited_workspace_bytes(
+    native: &diskann::graph::Config,
+    config: &BuildConfig,
+    nodes: usize,
+) -> BuildResult<VisitedWorkspace> {
+    const MARGIN_FACTOR: f64 = 1.1;
+    const GRAPH_SLACK_FACTOR: f64 = 1.3;
+    let l_with_frozen = add(config.construction_l, 1)?;
+    let entries = |degree: usize| -> BuildResult<usize> {
+        let estimate =
+            (MARGIN_FACTOR * degree as f64 * GRAPH_SLACK_FACTOR * l_with_frozen as f64).ceil();
+        if !estimate.is_finite() || estimate > usize::MAX as f64 {
+            return Err(overflow());
+        }
+        Ok((estimate as usize).max(nodes))
+    };
+    let hash_entries = entries(native.max_degree().get())?;
+    let bucket_entries = mul(hash_entries, 8)?;
+    let buckets = next_power_of_two(bucket_entries.div_ceil(7))?;
+    let hash_bytes = mul(buckets, 5)?;
+    let record_entries = entries(native.pruned_degree().get())?;
+    let record_bytes = mul(next_power_of_two(record_entries)?, 8)?;
+    Ok(VisitedWorkspace {
+        pooled_hash_bytes: mul(hash_bytes, 2)?,
+        per_insert_record_bytes: mul(record_bytes, 2)?,
+    })
+}
+
+fn extracted_metadata_bytes(
+    population: usize,
+    config: &BuildConfig,
+    nodes: usize,
+) -> BuildResult<usize> {
+    let vector_bytes = mul(config.dimension, 4)?;
+    let mut total = size_of::<OwnedTopology>();
+    total = add(total, mul(add(nodes, 1)?, 8)?)?;
+    total = add(total, mul(mul(nodes, config.max_degree)?, 4)?)?;
+    total = add(total, mul(population, size_of::<u32>())?)?;
+    if nodes != 0 {
+        total = add(total, vector_bytes)?;
+    }
+    Ok(total)
+}
+
+fn add_peak(parts: &[usize]) -> BuildResult<usize> {
+    let mut total = 0;
+    for &bytes in parts {
+        total = add(total, bytes)?;
+    }
+    Ok(total)
 }
 
 /// Check N, the frozen node N, and the native exclusive end N+1 before allocation.
@@ -330,86 +438,157 @@ fn admit_capacity(
         config.metric,
         population as u64,
     )?;
-    let mut retained_upper_bytes = add(
-        size_of::<OwnedTopology>(),
+    let metadata_upper_bytes = extracted_metadata_bytes(population, config, nodes)?;
+    let artifact_upper_bytes = plan.artifact_retained_upper_bytes()?;
+    let retained_upper_bytes = add(metadata_upper_bytes, artifact_upper_bytes)?;
+    // T5's provider owns the checked snapshot and serves it by direct slice, so the
+    // build no longer allocates a second population-sized vector store. The stock
+    // neighbour store's aligned rows and locks remain a real allocation.
+    let provider_vector_bytes = 0;
+    let provider_graph_bytes = if nodes == 0 {
+        0
+    } else {
+        let graph_rows = add(nodes, 1)?;
+        let physical_degree = native.max_degree().get();
         add(
-            mul(add(nodes, 1)?, 8)?,
             add(
-                mul(mul(nodes, config.max_degree)?, 4)?,
-                if nodes == 0 { 0 } else { vector_bytes },
-            )?,
-        )?,
-    )?;
-    retained_upper_bytes = add(retained_upper_bytes, mul(population, size_of::<u32>())?)?;
-    retained_upper_bytes = add(retained_upper_bytes, plan.artifact_retained_upper_bytes()?)?;
-    // 0.60.0 aligned stores pad every row to 64 bytes and add 60 bytes per allocation.
-    let (provider_vector_bytes, provider_graph_bytes, native_workspace_bytes, runtime_bytes) =
-        if nodes == 0 {
-            (0, 0, 0, 0)
-        } else {
-            let vectors = add(
-                add(mul(nodes, aligned_bytes(vector_bytes)?)?, 60)?,
-                add(mul(nodes.div_ceil(16), size_of::<Mutex<()>>())?, 1024)?,
-            )?;
-            let graph_rows = add(nodes, 1)?;
-            let physical_degree = native.max_degree().get();
-            let graph = add(
-                add(
-                    mul(
-                        graph_rows,
-                        aligned_bytes(mul(add(physical_degree, 1)?, 4)?)?,
-                    )?,
-                    60,
+                mul(
+                    graph_rows,
+                    aligned_bytes(mul(add(physical_degree, 1)?, 4)?)?,
                 )?,
-                add(mul(graph_rows, add(size_of::<RwLock<()>>(), 64)?)?, 1024)?,
-            )?;
-            // Scalar traversal can visit every node. Also admit the native initial
-            // degree*L reserves, geometric Vec/hash growth, queue/prune/validation
-            // buffers and the public medoid helper's 64 MiB dense-reader buffer.
-            // The 750 occlusion cap is NOT used as a bound on total visited nodes.
-            let initial = mul(mul(physical_degree, add(config.construction_l, 1)?)?, 2)?;
-            let visited = mul(initial.max(nodes), 256)?;
-            let mut workspace = READ_WRITE_BLOCK_SIZE;
-            for bytes in [
-                visited,
-                mul(add(config.construction_l, 2)?, 64)?,
-                mul(physical_degree, 256)?,
-                mul(native.max_occlusion_size().get(), 128)?,
-                mul(vector_bytes, 6)?,
-                mul(nodes, 8)?,
-            ] {
-                workspace = add(workspace, bytes)?;
-            }
-            // BFS scratch (the inverse permutation) and the BFS-ordered vector copy
-            // exist only during construction, next to the quantizer's own peak.
-            let bfs = add(
-                mul(population, 4)?,
-                mul(mul(population, config.dimension)?, 4)?,
-            )?;
-            workspace = add(workspace, bfs)?;
-            workspace = add(workspace, plan.encode_workspace_bytes()?)?;
-            // Explicit coordinator stack plus conservative runtime/container/allocator
-            // allowance. Native infallible allocations still are not NOMEM-safe.
-            (vectors, graph, workspace, 6 * 1024 * 1024)
-        };
+                60,
+            )?,
+            add(mul(graph_rows, size_of::<RwLock<()>>())?, 1024)?,
+        )?
+    };
     let stack_bytes = if nodes == 0 {
         0
     } else {
         COORDINATOR_STACK_BYTES
     };
-    let mut peak = 0;
-    for bytes in [
+    let runtime_bytes = if nodes == 0 { 0 } else { 6 * 1024 * 1024 };
+    let external = limits.external_reservation_bytes;
+    if nodes == 0 {
+        let peak = add_peak(&[input_bytes, retained_upper_bytes, external])?;
+        if peak > isize::MAX as usize || peak > limits.memory_budget_bytes {
+            return Err(BuildError::Limit(format!("DiskANN owned build admission requires {peak} bytes; budget is {} bytes (estimate, not RSS cap)", limits.memory_budget_bytes)));
+        }
+        return Ok(MemoryAdmission {
+            input_bytes,
+            provider_vector_bytes: 0,
+            provider_graph_bytes: 0,
+            insert_workspace_bytes: 0,
+            extract_workspace_bytes: 0,
+            encode_workspace_bytes: 0,
+            artifact_upper_bytes,
+            native_workspace_bytes: 0,
+            retained_upper_bytes,
+            medoid_reader_bytes: 0,
+            native_coordinator_stack_bytes: 0,
+            runtime_and_allocator_allowance_bytes: 0,
+            external_reservation_bytes: external,
+            peak_estimate_bytes: peak,
+        });
+    }
+    let visited = visited_workspace_bytes(native, config, nodes)?;
+    // Search queue, prune state, adjacency scratch and the bounded BFS/relabel helpers.
+    let insert_workspace = add_peak(&[
+        visited.total()?,
+        mul(add(config.construction_l, 2)?, size_of::<Neighbor<u32>>())?,
+        mul(native.max_degree().get(), 8)?,
+        mul(native.max_occlusion_size().get(), 8)?,
+    ])?;
+    // Extraction writes the final CSR/metadata (charged in retained_upper) while the
+    // native provider is alive. T3 emits that CSR directly in BFS order and permutes
+    // the snapshot in place, so relabeling keeps only one inverse permutation, the
+    // BFS queue/seen and one row of scratch. `seen` is a `Vec<bool>` (one byte per
+    // live row), not a bitset; the separate `population.div_ceil(8)` charge is the
+    // cycle-permutation bitset, and both are live at different points in the phase.
+    let relabel_bytes = add_peak(&[
+        mul(population, size_of::<u32>())?,
+        mul(population, 4)?,
+        population,
+        population.div_ceil(8),
+        vector_bytes,
+        mul(config.max_degree, 8)?,
+    ])?;
+    // The extraction only moves `index.data_provider` out of the index. The remaining
+    // fields, including the pooled `SearchScratch` (and its growth-inclusive HashSet),
+    // live until `compute` returns, so that retained charge is a member of extraction.
+    // The per-insert pruned record Vec is a local inside the pinned insert call and is
+    // already gone. Both lifetimes follow from the pinned types.
+    let extract_workspace = add_peak(&[relabel_bytes, visited.pooled_hash_bytes])?;
+    // Encode runs while the BFS old-to-new table is still live (it is dropped only
+    // after the remap that follows encoding) and while the partially moved index still
+    // owns the pooled search scratch.
+    let encode_workspace = add_peak(&[
+        plan.encode_workspace_bytes()?,
+        mul(population, size_of::<u32>())?,
+        visited.pooled_hash_bytes,
+    ])?;
+    // Row-sized buffers coexist with the snapshot in each phase: the eagerly
+    // allocated frozen root, the f32 centroid and the copied medoid vector in the
+    // medoid phase; the root, the rotated last-row side copy and the accessor's
+    // owned query buffer (`VectorRepr::query_distance` boxes the query) in
+    // insert/prune; the last-row side copy in extract, where the root row is
+    // already part of the metadata upper bound.
+    let medoid_rows = mul(vector_bytes, 3)?;
+    let insert_rows = mul(vector_bytes, 3)?;
+    let extract_rows = vector_bytes;
+    let insert_phase = add_peak(&[
         input_bytes,
         provider_vector_bytes,
         provider_graph_bytes,
-        native_workspace_bytes,
-        retained_upper_bytes,
+        insert_workspace,
+        insert_rows,
         stack_bytes,
         runtime_bytes,
-        limits.external_reservation_bytes,
-    ] {
-        peak = add(peak, bytes)?;
-    }
+        external,
+    ])?;
+    // T2 computes the sampled medoid directly over the owned snapshot; the pinned
+    // dense reader no longer exists on any shape.
+    let medoid_reader_bytes = 0;
+    let medoid_phase = add_peak(&[
+        input_bytes,
+        provider_vector_bytes,
+        provider_graph_bytes,
+        medoid_reader_bytes,
+        medoid_rows,
+        stack_bytes,
+        runtime_bytes,
+        external,
+    ])?;
+    let extract_phase = add_peak(&[
+        input_bytes,
+        provider_vector_bytes,
+        provider_graph_bytes,
+        metadata_upper_bytes,
+        extract_workspace,
+        extract_rows,
+        stack_bytes,
+        runtime_bytes,
+        external,
+    ])?;
+    let encode_phase = add_peak(&[
+        input_bytes,
+        retained_upper_bytes,
+        encode_workspace,
+        stack_bytes,
+        runtime_bytes,
+        external,
+    ])?;
+    let handoff_phase = add_peak(&[retained_upper_bytes, runtime_bytes, external])?;
+    let peak = *[
+        input_bytes,
+        medoid_phase,
+        insert_phase,
+        extract_phase,
+        encode_phase,
+        handoff_phase,
+    ]
+    .iter()
+    .max()
+    .ok_or_else(overflow)?;
     if peak > isize::MAX as usize || peak > limits.memory_budget_bytes {
         return Err(BuildError::Limit(format!("DiskANN owned build admission requires {peak} bytes; budget is {} bytes (estimate, not RSS cap)", limits.memory_budget_bytes)));
     }
@@ -417,11 +596,18 @@ fn admit_capacity(
         input_bytes,
         provider_vector_bytes,
         provider_graph_bytes,
-        native_workspace_bytes,
+        insert_workspace_bytes: insert_workspace,
+        extract_workspace_bytes: extract_workspace,
+        encode_workspace_bytes: encode_workspace,
+        artifact_upper_bytes,
+        native_workspace_bytes: insert_workspace
+            .max(extract_workspace)
+            .max(encode_workspace),
         retained_upper_bytes,
+        medoid_reader_bytes,
         native_coordinator_stack_bytes: stack_bytes,
         runtime_and_allocator_allowance_bytes: runtime_bytes,
-        external_reservation_bytes: limits.external_reservation_bytes,
+        external_reservation_bytes: external,
         peak_estimate_bytes: peak,
     })
 }
@@ -505,6 +691,110 @@ fn validate_numeric(vector: &[f32], metric: BuildMetric) -> BuildResult<()> {
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct MedoidStats {
+    read_bytes: u64,
+    full_scan_vectors: usize,
+    readers_closed: usize,
+}
+
+/// Reproduce the pinned sampled-medoid helper directly over the owned snapshot.
+///
+/// Pass 1 draws the same deterministic Bernoulli sample from the seeded `StdRng`
+/// and accumulates an **f32** centroid of the sampled rows only (no norm pass).
+/// Pass 2 evaluates `SquaredL2` between that centroid and every original row in
+/// ordinal order, keeping the first strict minimum. This is exactly the pinned
+/// two-pass contract; a sample-only scan or an f64 centroid changes the graph.
+fn find_medoid_sampled(
+    values: &[f32],
+    population: usize,
+    dimension: usize,
+    seed: u64,
+    cancellation: &Cancellation,
+) -> BuildResult<(Vec<f32>, usize, MedoidStats)> {
+    find_medoid_sampled_with(values, population, dimension, seed, || cancellation.check())
+}
+
+fn find_medoid_sampled_with<F>(
+    values: &[f32],
+    population: usize,
+    dimension: usize,
+    seed: u64,
+    mut check: F,
+) -> BuildResult<(Vec<f32>, usize, MedoidStats)>
+where
+    F: FnMut() -> BuildResult<()>,
+{
+    let length = mul(population, dimension)?;
+    if values.len() != length || population == 0 || dimension == 0 {
+        return Err(BuildError::InvalidInput(
+            "invalid native medoid snapshot shape".into(),
+        ));
+    }
+    let sampling_rate = if MAX_MEDOID_SAMPLE_SIZE >= population {
+        1.0
+    } else {
+        MAX_MEDOID_SAMPLE_SIZE as f64 / population as f64
+    };
+    let mut rng = create_rnd_from_optional_seed(Some(seed));
+    let distribution = StandardUniform;
+    let mut centroid = reserved_vec::<f32>(dimension)?;
+    centroid.resize(dimension, 0.0);
+    let mut sampled = 0usize;
+    let mut read_bytes = 0u64;
+    for ordinal in 0..population {
+        let draw: f64 = distribution.sample(&mut rng);
+        if draw < sampling_rate {
+            check()?;
+            let start = ordinal * dimension;
+            for (target, &value) in centroid.iter_mut().zip(&values[start..start + dimension]) {
+                *target += value;
+            }
+            sampled += 1;
+            read_bytes = read_bytes
+                .checked_add((dimension * 4) as u64)
+                .ok_or_else(overflow)?;
+        }
+    }
+    if sampled == 0 {
+        return Err(native_error(
+            "medoid",
+            "Trying to compute centroid on zero vectors",
+        ));
+    }
+    let divisor = sampled as f32;
+    for value in &mut centroid {
+        *value /= divisor;
+    }
+    let mut best = f32::MAX;
+    let mut best_id = None;
+    for ordinal in 0..population {
+        check()?;
+        let start = ordinal * dimension;
+        let distance = SquaredL2::evaluate(centroid.as_slice(), &values[start..start + dimension]);
+        if distance < best {
+            best = distance;
+            best_id = Some(ordinal);
+        }
+        read_bytes = read_bytes
+            .checked_add((dimension * 4) as u64)
+            .ok_or_else(overflow)?;
+    }
+    let best_id = best_id.ok_or_else(|| native_error("medoid", "medoid not found"))?;
+    let start = best_id * dimension;
+    let mut medoid = reserved_vec::<f32>(dimension)?;
+    medoid.extend_from_slice(&values[start..start + dimension]);
+    Ok((
+        medoid,
+        best_id,
+        MedoidStats {
+            read_bytes,
+            full_scan_vectors: population,
+            readers_closed: 0,
+        },
+    ))
+}
+
 /// Cooperative cancellation only; it cannot preempt an arbitrary native operation.
 #[derive(Debug, Clone, Default)]
 pub struct Cancellation(Arc<AtomicBool>);
@@ -542,6 +832,8 @@ pub struct BuildStats {
     pub medoid_read_bytes: u64,
     pub medoid_full_scan_vectors: usize,
     pub medoid_readers_closed: usize,
+    /// Diagnostic: owned snapshot base address modulo 64 bytes.
+    pub snapshot_base_alignment: usize,
     pub native_alive_tasks_at_teardown: usize,
     pub coordinator_joined: bool,
     pub retained_bytes: usize,
@@ -550,6 +842,24 @@ pub struct BuildStats {
     pub prune_time: Duration,
     pub extract_time: Duration,
     pub total_time: Duration,
+    #[cfg(feature = "memtrace")]
+    pub memory_trace: Option<memtrace::Trace>,
+}
+impl BuildStats {
+    /// Statistics JSON extension for `memtrace`; absent unless the feature was
+    /// enabled at compile time, so the normal control JSON shape is unchanged.
+    pub fn memory_trace_json(&self) -> Option<serde_json::Value> {
+        #[cfg(feature = "memtrace")]
+        {
+            self.memory_trace
+                .as_ref()
+                .map(|trace| serde_json::to_value(trace).expect("memtrace JSON serialization"))
+        }
+        #[cfg(not(feature = "memtrace"))]
+        {
+            None
+        }
+    }
 }
 
 /// Immutable CSR in native order, including frozen root N for nonempty inputs.
@@ -847,57 +1157,111 @@ fn validate_neighbors(
     }
     Ok(())
 }
-fn adjacency_slice<'a>(offsets: &[u64], neighbors: &'a [u32], id: u32) -> BuildResult<&'a [u32]> {
-    let index = id as usize;
-    let next = index
-        .checked_add(1)
-        .ok_or_else(|| BuildError::InvalidTopology("DiskANN CSR offset overflow".into()))?;
-    let start = *offsets
-        .get(index)
-        .ok_or_else(|| BuildError::InvalidTopology("invalid DiskANN CSR offsets".into()))?;
-    let end = *offsets
-        .get(next)
-        .ok_or_else(|| BuildError::InvalidTopology("invalid DiskANN CSR offsets".into()))?;
-    let start = usize::try_from(start)
-        .map_err(|_| BuildError::InvalidTopology("invalid DiskANN CSR offsets".into()))?;
-    let end = usize::try_from(end)
-        .map_err(|_| BuildError::InvalidTopology("invalid DiskANN CSR offsets".into()))?;
-    neighbors
-        .get(start..end)
-        .ok_or_else(|| BuildError::InvalidTopology("invalid DiskANN CSR adjacency".into()))
+#[allow(clippy::too_many_arguments)]
+fn emit_native_row<F, G>(
+    old_id: u32,
+    end: u32,
+    max_degree: usize,
+    offsets: &mut Vec<u64>,
+    neighbors: &mut Vec<u32>,
+    list: &mut AdjacencyList<u32>,
+    unique: &mut HashSet<u32>,
+    min_degree: &mut usize,
+    max_degree_seen: &mut usize,
+    cancellation: &Cancellation,
+    neighbors_of: &mut F,
+    check_vector: &mut G,
+) -> BuildResult<()>
+where
+    F: FnMut(u32, &mut AdjacencyList<u32>) -> BuildResult<()>,
+    G: FnMut(u32) -> BuildResult<()>,
+{
+    cancellation.check()?;
+    neighbors_of(old_id, list)?;
+    validate_neighbors(old_id, end, max_degree, list, unique)?;
+    check_vector(old_id)?;
+    neighbors.extend_from_slice(list);
+    offsets.push(u64::try_from(neighbors.len()).map_err(|_| overflow())?);
+    *min_degree = (*min_degree).min(list.len());
+    *max_degree_seen = (*max_degree_seen).max(list.len());
+    Ok(())
 }
 
-/// Deterministic breadth-first relabeling from the native medoid.
-///
-/// Returns the bijection (new local id -> original snapshot ordinal) over the live
-/// ordinals, plus the CSR remapped into the new numbering. Unreachable live nodes are
-/// appended in ascending original ordinal order and the frozen root keeps ordinal
-/// population, so the permutation is total and reproducible for identical input.
-fn bfs_relabel(
+struct BfsEmission {
+    source_ordinals: Vec<u32>,
+    old_to_new: Vec<u32>,
+    offsets: Vec<u64>,
+    neighbors: Vec<u32>,
+    min_degree: usize,
+    max_degree: usize,
+    edge_count: usize,
+}
+
+/// Emit the reference breadth-first CSR directly in BFS row order, while the
+/// neighbour lists are still served by the native provider. Rows are ordered
+/// exactly as the previous extraction-then-relabel flow: FIFO from the medoid,
+/// stored neighbour order, `index < population` traversal guard, unreachable live
+/// nodes ascending, then the frozen root as the final row. Edge ids stay native
+/// until the single in-place remap after encoding.
+fn bfs_emit_native_graph<F, G>(
     population: u32,
     medoid: u32,
-    offsets: &[u64],
-    neighbors: &[u32],
-) -> BuildResult<(Vec<u32>, Vec<u64>, Vec<u32>)> {
+    end: u32,
+    max_degree: usize,
+    cancellation: &Cancellation,
+    mut neighbors_of: F,
+    mut check_vector: G,
+) -> BuildResult<BfsEmission>
+where
+    F: FnMut(u32, &mut AdjacencyList<u32>) -> BuildResult<()>,
+    G: FnMut(u32) -> BuildResult<()>,
+{
     let live = population as usize;
     if medoid >= population {
         return Err(BuildError::InvalidTopology(
             "DiskANN medoid ordinal is outside the live population".into(),
         ));
     }
+    let nodes = add(live, 1)?;
+    let mut offsets = reserved_vec::<u64>(add(nodes, 1)?)?;
+    offsets.push(0);
+    let mut neighbors = reserved_vec::<u32>(mul(nodes, max_degree)?)?;
     let mut source_ordinals = reserved_vec::<u32>(live)?;
     let mut old_to_new = reserved_vec::<u32>(live)?;
     old_to_new.resize(live, u32::MAX);
     let mut seen = reserved_vec::<bool>(live)?;
     seen.resize(live, false);
     let mut queue = reserved_vec::<u32>(live)?;
+    let mut list = AdjacencyList::with_capacity(max_degree);
+    let mut unique = HashSet::new();
+    unique
+        .try_reserve(max_degree)
+        .map_err(|_| BuildError::Allocation)?;
+    let mut min_degree = max_degree;
+    let mut max_degree_seen = 0usize;
     if live > 0 {
         seen[medoid as usize] = true;
         queue.push(medoid);
-        let mut cursor = 0;
+        let mut cursor = 0usize;
         while cursor < queue.len() {
             let node = queue[cursor];
-            for &neighbor in adjacency_slice(offsets, neighbors, node)? {
+            emit_native_row(
+                node,
+                end,
+                max_degree,
+                &mut offsets,
+                &mut neighbors,
+                &mut list,
+                &mut unique,
+                &mut min_degree,
+                &mut max_degree_seen,
+                cancellation,
+                &mut neighbors_of,
+                &mut check_vector,
+            )?;
+            old_to_new[node as usize] = u32::try_from(cursor).map_err(|_| overflow())?;
+            source_ordinals.push(node);
+            for &neighbor in list.iter() {
                 let index = neighbor as usize;
                 if index < live && !seen[index] {
                     seen[index] = true;
@@ -906,97 +1270,148 @@ fn bfs_relabel(
             }
             cursor += 1;
         }
-        for (ordinal, visited) in seen.iter().enumerate() {
-            if !*visited {
-                queue.push(u32::try_from(ordinal).map_err(|_| overflow())?);
+        for ordinal in 0..live {
+            if !seen[ordinal] {
+                let old = u32::try_from(ordinal).map_err(|_| overflow())?;
+                emit_native_row(
+                    old,
+                    end,
+                    max_degree,
+                    &mut offsets,
+                    &mut neighbors,
+                    &mut list,
+                    &mut unique,
+                    &mut min_degree,
+                    &mut max_degree_seen,
+                    cancellation,
+                    &mut neighbors_of,
+                    &mut check_vector,
+                )?;
+                let new = source_ordinals.len();
+                old_to_new[ordinal] = u32::try_from(new).map_err(|_| overflow())?;
+                source_ordinals.push(old);
             }
         }
-        if queue.len() != live {
-            return Err(BuildError::InvalidTopology(
-                "DiskANN breadth-first order is not a live-node bijection".into(),
-            ));
+        // The frozen root keeps ordinal population and is emitted as the final row.
+        emit_native_row(
+            population,
+            end,
+            max_degree,
+            &mut offsets,
+            &mut neighbors,
+            &mut list,
+            &mut unique,
+            &mut min_degree,
+            &mut max_degree_seen,
+            cancellation,
+            &mut neighbors_of,
+            &mut check_vector,
+        )?;
+    }
+    if source_ordinals.len() != live
+        || offsets.len() != add(nodes, 1)?
+        || old_to_new.contains(&u32::MAX)
+    {
+        return Err(BuildError::InvalidTopology(
+            "DiskANN breadth-first order is not a live-node bijection".into(),
+        ));
+    }
+    Ok(BfsEmission {
+        source_ordinals,
+        old_to_new,
+        offsets,
+        edge_count: neighbors.len(),
+        neighbors,
+        min_degree,
+        max_degree: max_degree_seen,
+    })
+}
+
+/// Cycle-permute the snapshot in place so row `new` holds original ordinal
+/// `source_ordinals[new]`. The content is byte-identical to the previous gather,
+/// but no population-sized second copy is allocated.
+fn permute_rows_in_place(
+    values: &mut [f32],
+    source_ordinals: &[u32],
+    dimension: usize,
+) -> BuildResult<()> {
+    let population = source_ordinals.len();
+    if values.len() != mul(population, dimension)? {
+        return Err(BuildError::InvalidInput(
+            "DiskANN snapshot permutation length mismatch".into(),
+        ));
+    }
+    let words = population.div_ceil(64);
+    let mut done = reserved_vec::<u64>(words)?;
+    done.resize(words, 0);
+    let mut scratch = reserved_vec::<f32>(dimension)?;
+    scratch.resize(dimension, 0.0);
+    let mut visited = 0usize;
+    for start in 0..population {
+        if done[start / 64] & (1u64 << (start % 64)) != 0 {
+            continue;
         }
-        for (new, &old) in queue.iter().enumerate() {
-            let slot = &mut old_to_new[old as usize];
-            if *slot != u32::MAX {
+        let first = source_ordinals[start] as usize;
+        done[start / 64] |= 1u64 << (start % 64);
+        visited += 1;
+        if first == start {
+            continue;
+        }
+        scratch.copy_from_slice(&values[start * dimension..(start + 1) * dimension]);
+        let mut current = start;
+        loop {
+            let next = source_ordinals[current] as usize;
+            if next >= population {
+                return Err(BuildError::InvalidTopology(
+                    "DiskANN breadth-first order contains an outside ordinal".into(),
+                ));
+            }
+            if next == start {
+                values[current * dimension..(current + 1) * dimension].copy_from_slice(&scratch);
+                break;
+            }
+            if done[next / 64] & (1u64 << (next % 64)) != 0 {
                 return Err(BuildError::InvalidTopology(
                     "DiskANN breadth-first order repeats a live node".into(),
                 ));
             }
-            *slot = u32::try_from(new).map_err(|_| overflow())?;
+            done[next / 64] |= 1u64 << (next % 64);
+            visited += 1;
+            values.copy_within(
+                next * dimension..(next + 1) * dimension,
+                current * dimension,
+            );
+            current = next;
         }
-        source_ordinals.extend_from_slice(&queue);
     }
-    let nodes = add(live, 1)?;
-    let mut remapped_offsets = reserved_vec::<u64>(add(nodes, 1)?)?;
-    let mut remapped = reserved_vec::<u32>(neighbors.len())?;
-    remapped_offsets.push(0);
-    for (local, &source) in source_ordinals.iter().enumerate() {
-        let local = u32::try_from(local).map_err(|_| overflow())?;
-        remap_node(
-            local,
-            source,
-            population,
-            offsets,
-            neighbors,
-            &old_to_new,
-            &mut remapped,
-            &mut remapped_offsets,
-        )?;
-    }
-    // The frozen root keeps ordinal population and its own remapped adjacency.
-    remap_node(
-        population,
-        population,
-        population,
-        offsets,
-        neighbors,
-        &old_to_new,
-        &mut remapped,
-        &mut remapped_offsets,
-    )?;
-    if remapped_offsets.len() != add(nodes, 1)? {
+    if visited != population {
         return Err(BuildError::InvalidTopology(
-            "DiskANN relabeled CSR row count mismatch".into(),
+            "DiskANN breadth-first order is not a live-node bijection".into(),
         ));
     }
-    Ok((source_ordinals, remapped_offsets, remapped))
+    Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn remap_node(
-    local: u32,
-    source: u32,
-    population: u32,
-    offsets: &[u64],
-    neighbors: &[u32],
+/// Remap the sole CSR's native ids to BFS-local ids in one in-place pass.
+fn remap_edges_in_place(
+    neighbors: &mut [u32],
     old_to_new: &[u32],
-    remapped: &mut Vec<u32>,
-    remapped_offsets: &mut Vec<u64>,
+    population: u32,
 ) -> BuildResult<()> {
-    for &target in adjacency_slice(offsets, neighbors, source)? {
-        let value = if target == population {
-            population
-        } else {
-            let index = target as usize;
-            let mapped = *old_to_new.get(index).ok_or_else(|| {
-                BuildError::InvalidTopology("DiskANN adjacency target is outside live".into())
-            })?;
-            if mapped == u32::MAX {
-                return Err(BuildError::InvalidTopology(
-                    "DiskANN adjacency target was not relabeled".into(),
-                ));
-            }
-            mapped
-        };
-        if value == local {
+    for target in neighbors {
+        if *target == population {
+            continue;
+        }
+        let mapped = old_to_new.get(*target as usize).copied().ok_or_else(|| {
+            BuildError::InvalidTopology("DiskANN adjacency target is outside live".into())
+        })?;
+        if mapped == u32::MAX {
             return Err(BuildError::InvalidTopology(
-                "DiskANN relabeling produced a self edge".into(),
+                "DiskANN adjacency target was not relabeled".into(),
             ));
         }
-        remapped.push(value);
+        *target = mapped;
     }
-    remapped_offsets.push(u64::try_from(remapped.len()).map_err(|_| overflow())?);
     Ok(())
 }
 
@@ -1034,7 +1449,7 @@ pub fn build(
     limits: BuildLimits,
     cancellation: Cancellation,
 ) -> BuildResult<OwnedTopology> {
-    build_with_strategy(snapshot, config, limits, cancellation, FullPrecision)
+    build_with_strategy(snapshot, config, limits, cancellation, OwnedFullPrecision)
 }
 fn build_with_strategy<S>(
     snapshot: CheckedSnapshot,
@@ -1047,6 +1462,8 @@ where
     S: for<'a> InsertStrategy<'a, NativeProvider, &'a [f32]> + PruneStrategy<NativeProvider>,
 {
     let started = Instant::now();
+    // The census is started by the control frontend before SQL materialization.
+    // Resetting it here would erase the materialize phase from the trace.
     let native_config = config.native_config()?;
     if snapshot.dimension != config.dimension || snapshot.metric != config.metric {
         return Err(BuildError::InvalidInput(
@@ -1086,6 +1503,10 @@ where
         result.topology_digest = result.calculate_topology_digest();
         result.stats.retained_bytes = result.retained_bytes()?;
         result.stats.total_time = started.elapsed();
+        #[cfg(feature = "memtrace")]
+        {
+            result.stats.memory_trace = Some(memtrace::snapshot());
+        }
         result.validate()?;
         return Ok(result);
     }
@@ -1124,6 +1545,10 @@ where
     let mut result = thread.join().map_err(|_| BuildError::NativePanic)??;
     result.stats.coordinator_joined = true;
     result.stats.total_time = started.elapsed();
+    #[cfg(feature = "memtrace")]
+    {
+        result.stats.memory_trace = Some(memtrace::snapshot());
+    }
     Ok(result)
 }
 async fn compute<S>(
@@ -1137,21 +1562,22 @@ async fn compute<S>(
 where
     S: for<'a> InsertStrategy<'a, NativeProvider, &'a [f32]> + PruneStrategy<NativeProvider>,
 {
-    let (population, end) = checked_population(snapshot.population)?;
+    let population_usize = snapshot.population;
+    let snapshot_digest = snapshot.digest;
+    let (population, end) = checked_population(population_usize)?;
     cancellation.check()?;
-    let provider: NativeProvider = DefaultProvider::new_empty(
-        DefaultProviderParameters::simple(
-            snapshot.population,
-            config.dimension,
-            config.metric.native(),
-            native_config.max_degree_u32().get(),
-        ),
-        CreateFullPrecision::<f32>::new(config.dimension, None),
-        NoStore,
-        NoDeletes,
-    )
-    .map_err(|e| native_error("constructor", e))?;
-    if provider.capacity() != snapshot.population
+    // Provider construction happens before the medoid scan but belongs to the medoid
+    // phase: the frontend starts the trace in the materialize phase, and the provider
+    // is not part of SQL materialization.
+    memtrace::enter(memtrace::PHASE_MEDOID);
+    let mut provider = OwnedProvider::new(
+        snapshot.values,
+        population_usize,
+        config.dimension,
+        config.metric.native(),
+        native_config.max_degree_u32().get(),
+    )?;
+    if provider.capacity() != population_usize
         || provider.total_points() != end as usize
         || provider.num_start_points() != 1
         || provider
@@ -1163,63 +1589,55 @@ where
             "native DiskANN population/frozen endpoints mismatch".into(),
         ));
     }
-    let index = DiskANNIndex::new(native_config, provider, NonZeroUsize::new(1));
     let context = DefaultContext;
-    let input = Arc::new(snapshot.values);
-    let storage = MemoryStorage::new(
-        input.clone(),
-        population,
-        config.dimension,
-        cancellation.clone(),
-    )?;
     let medoid_start = Instant::now();
     cancellation.check()?;
-    let mut rng = create_rnd_from_optional_seed(Some(config.seed));
-    let native_medoid = find_medoid_with_sampling::<f32, _>(
-        MemoryStorage::KEY,
-        &storage,
-        MAX_MEDOID_SAMPLE_SIZE,
-        &mut rng,
-    );
-    // The public helper internally has an error-as-EOF iterator. A first-error
-    // latch and exact full-scan/closed-reader postconditions make it fail closed.
-    let io = storage.finish(native_medoid.is_ok())?;
-    let (medoid, medoid_id) = native_medoid.map_err(|e| native_error("medoid", e))?;
+    let (medoid, medoid_id, medoid_stats) = find_medoid_sampled(
+        provider.snapshot(),
+        population as usize,
+        config.dimension,
+        config.seed,
+        &cancellation,
+    )?;
     cancellation.check()?;
     if medoid_id >= population as usize || medoid.len() != config.dimension {
         return Err(BuildError::InvalidTopology(
             "native DiskANN medoid cardinality/dimension mismatch".into(),
         ));
     }
-    let source = &input[medoid_id * config.dimension..(medoid_id + 1) * config.dimension];
-    if !same_bits(&medoid, source) {
+    if !same_bits(
+        &medoid,
+        provider
+            .row(medoid_id as u32)
+            .map_err(|e| native_error("medoid", e))?,
+    ) {
         return Err(BuildError::InvalidTopology(
             "native DiskANN medoid is not the declared snapshot vector".into(),
         ));
     }
-    let mut root_vector = reserved_vec(config.dimension)?;
-    root_vector.extend_from_slice(&medoid);
-    index
-        .provider()
-        .set_start_points(std::iter::once(medoid.as_slice()))
-        .map_err(|e| native_error("set-start-point", e))?;
+    provider.align_rows()?;
+    provider.set_start_point(&medoid)?;
+    let index = DiskANNIndex::new(native_config, provider, NonZeroUsize::new(1));
     let mut stats = BuildStats {
         native_workers: 1,
         native_coordinator_threads: 1,
         medoid_time: medoid_start.elapsed(),
-        medoid_read_bytes: io.bytes_read,
-        medoid_full_scan_vectors: io.full_scan_vectors,
-        medoid_readers_closed: io.readers_closed,
+        medoid_read_bytes: medoid_stats.read_bytes,
+        medoid_full_scan_vectors: medoid_stats.full_scan_vectors,
+        medoid_readers_closed: medoid_stats.readers_closed,
+        snapshot_base_alignment: index.provider().snapshot_base_alignment(),
         ..BuildStats::default()
     };
-    drop(storage);
     drop(medoid);
 
     let insert_start = Instant::now();
+    memtrace::enter(memtrace::PHASE_INSERT);
     for id in 0..population {
         cancellation.check()?;
-        let start = id as usize * config.dimension;
-        let vector = &input[start..start + config.dimension];
+        let vector = index
+            .provider()
+            .row(id)
+            .map_err(|e| native_error("scalar-insert", e))?;
         index
             .insert(&strategy, &context, &id, vector)
             .await
@@ -1234,6 +1652,7 @@ where
     }
     cancellation.check()?;
     let prune_start = Instant::now();
+    memtrace::enter(memtrace::PHASE_PRUNE);
     index
         .prune_range(&strategy, &context, 0..end)
         .await
@@ -1243,71 +1662,61 @@ where
     cancellation.check()?;
 
     let extract_start = Instant::now();
-    let mut offsets = reserved_vec(add(end as usize, 1)?)?;
-    offsets.push(0);
-    let mut neighbors = reserved_vec(mul(end as usize, config.max_degree)?)?;
-    let mut list = AdjacencyList::with_capacity(config.max_degree);
-    let mut unique = HashSet::new();
-    unique
-        .try_reserve(config.max_degree)
-        .map_err(|_| BuildError::Allocation)?;
-    stats.min_degree = config.max_degree;
-    for id in 0..end {
-        cancellation.check()?;
-        index
-            .provider()
-            .neighbors()
-            .get_neighbors_sync(id as usize, &mut list)
-            .map_err(|e| native_error("neighbor-extraction", e))?;
-        validate_neighbors(id, end, config.max_degree, &list, &mut unique)?;
-        // SAFETY: The native provider/index is owned only by this coordinator,
-        // every scalar insert/prune is fully awaited, no task is spawned by those
-        // pinned APIs, and id is in the checked 0..N+1 range. There is no concurrent
-        // mutable access while this borrowed logical vector is inspected.
-        let stored = unsafe { index.provider().base_vectors.get_vector_sync(id as usize) };
-        let expected = if id == population {
-            root_vector.as_slice()
-        } else {
-            let start = id as usize * config.dimension;
-            &input[start..start + config.dimension]
-        };
-        if !same_bits(stored, expected) {
-            return Err(BuildError::InvalidTopology(
-                "native DiskANN vector bytes/local ordinal mismatch".into(),
-            ));
-        }
-        neighbors.extend_from_slice(&list);
-        offsets.push(u64::try_from(neighbors.len()).map_err(|_| overflow())?);
-        stats.min_degree = stats.min_degree.min(list.len());
-        stats.max_degree = stats.max_degree.max(list.len());
-        stats.extracted_nodes += 1;
-    }
-    stats.edge_count = neighbors.len();
-    drop(unique);
-    drop(list);
-    // Destroy the native graph before relabeling; only owned CSR bytes remain.
-    drop(index);
+    memtrace::enter(memtrace::PHASE_EXTRACT);
     let medoid_ordinal = u32::try_from(medoid_id).map_err(|_| overflow())?;
-    // D8: deterministic breadth-first relabeling from the native medoid, then gather
-    // the snapshot in exactly that order for quantizer training and code encoding.
-    let (source_ordinals, offsets, neighbors) =
-        bfs_relabel(population, medoid_ordinal, &offsets, &neighbors)?;
-    let mut ordered = reserved_vec(mul(population as usize, config.dimension)?)?;
-    for &source in &source_ordinals {
-        let start = source as usize * config.dimension;
-        ordered.extend_from_slice(&input[start..start + config.dimension]);
-    }
-    let quantized = train_and_encode(
-        &ordered,
-        population as usize,
-        config.dimension,
-        config.metric,
-        config.quantization,
-        config.seed,
-        &cancellation,
-    )?;
-    drop(ordered);
+    let emitted = {
+        let provider = index.provider();
+        bfs_emit_native_graph(
+            population,
+            medoid_ordinal,
+            end,
+            config.max_degree,
+            &cancellation,
+            |id, list| {
+                provider
+                    .neighbors()
+                    .get_neighbors_sync(id as usize, list)
+                    .map_err(|e| native_error("neighbor-extraction", e))
+            },
+            |_| Ok(()),
+        )?
+    };
+    stats.min_degree = emitted.min_degree;
+    stats.max_degree = emitted.max_degree;
+    stats.edge_count = emitted.edge_count;
+    stats.extracted_nodes = end;
+    // Recover the owned snapshot from the public `data_provider` field. This is only a
+    // partial move: the stock neighbour store dies with the recovered provider, while
+    // the index's remaining fields, including its private pooled `SearchScratch`, live
+    // until `compute` returns. The admission charges that retained hash pool in both
+    // the extract and encode phases for exactly this reason.
+    let recovered = index.data_provider;
+    let (mut input, root_vector) = recovered.into_snapshot_and_root();
+    let BfsEmission {
+        source_ordinals,
+        old_to_new,
+        offsets,
+        mut neighbors,
+        ..
+    } = emitted;
+    memtrace::enter(memtrace::PHASE_RELABEL);
+    permute_rows_in_place(&mut input, &source_ordinals, config.dimension)?;
+    let quantized = {
+        memtrace::enter(memtrace::PHASE_QUANTIZE);
+        train_and_encode(
+            &input,
+            population as usize,
+            config.dimension,
+            config.metric,
+            config.quantization,
+            config.seed,
+            &cancellation,
+        )?
+    };
     drop(input);
+    remap_edges_in_place(&mut neighbors, &old_to_new, population)?;
+    drop(old_to_new);
+    memtrace::enter(memtrace::PHASE_HANDOFF);
     let mut result = OwnedTopology {
         config_digest: config.digest(),
         config,
@@ -1319,7 +1728,7 @@ where
         neighbors,
         source_ordinals,
         quantized,
-        snapshot_digest: snapshot.digest,
+        snapshot_digest,
         topology_digest: [0; 32],
         admission,
         stats,

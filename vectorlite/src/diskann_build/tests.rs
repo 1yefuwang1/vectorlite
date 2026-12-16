@@ -1,10 +1,6 @@
 use super::*;
-use diskann_providers::storage::StorageReadProvider;
-use memory_reader::ReaderFault;
-use std::{
-    io::{Read, Seek, SeekFrom},
-    sync::atomic::AtomicUsize,
-};
+use diskann_providers::{storage::FileStorageProvider, utils::find_medoid_with_sampling};
+use std::{io::Write, sync::atomic::AtomicUsize};
 
 fn config(metric: BuildMetric, dimension: usize) -> BuildConfig {
     BuildConfig {
@@ -46,7 +42,7 @@ fn initial_native_toy_api_smoke() {
     assert_eq!(output.stats().inserted_vectors, 3);
     assert_eq!(output.stats().pruned_nodes, 4);
     assert_eq!(output.stats().medoid_full_scan_vectors, 3);
-    assert_eq!(output.stats().medoid_readers_closed, 3);
+    assert_eq!(output.stats().medoid_readers_closed, 0);
     assert_eq!(output.stats().native_alive_tasks_at_teardown, 0);
     assert!(output.stats().coordinator_joined);
     println!("native toy: {output:?}");
@@ -101,7 +97,7 @@ fn singleton_native_medoid_root_and_signed_zero_bytes() {
             assert_eq!(output.stats().inserted_vectors, 1);
             assert_eq!(output.stats().pruned_nodes, 2);
             assert_eq!(output.stats().medoid_full_scan_vectors, 1);
-            assert_eq!(output.stats().medoid_readers_closed, 3);
+            assert_eq!(output.stats().medoid_readers_closed, 0);
             assert!(output.stats().coordinator_joined);
             println!(
                 "singleton {metric:?}: offsets={:?}, edges={:?}",
@@ -221,32 +217,78 @@ fn descriptor_validation_precedes_native_allocation() {
 }
 
 #[test]
-fn admission_accounts_alignment_native_extra_row_and_dense_medoid_overlap() {
+fn admission_accounts_alignment_native_extra_row_and_phase_members() {
     let cfg = config(BuildMetric::L2Squared, 17);
     let admission = admit(3000, &cfg, limits()).unwrap();
+    let row = cfg.dimension * 4;
     assert_eq!(admission.input_bytes, 3000 * 17 * 4);
-    assert_eq!(
-        admission.provider_vector_bytes,
-        3001 * 128 + 60 + 3001_usize.div_ceil(16) * size_of::<Mutex<()>>() + 1024
-    );
+    // T5's owned provider reuses the snapshot directly; no second vector store.
+    assert_eq!(admission.provider_vector_bytes, 0);
     // Native R32 default slack gives physical41, graph rows have 42 u32s,
     // padded192 bytes. DefaultProvider passes N+1 then neighbors adds another1.
     assert_eq!(
         admission.provider_graph_bytes,
-        3002 * 192 + 60 + 3002 * (size_of::<RwLock<()>>() + 64) + 1024
+        3002 * 192 + 60 + 3002 * size_of::<RwLock<()>>() + 1024
     );
-    assert!(admission.native_workspace_bytes >= 64 * 1024 * 1024);
+    assert_eq!(admission.medoid_reader_bytes, 0);
+    assert_eq!(
+        admission.native_workspace_bytes,
+        admission
+            .insert_workspace_bytes
+            .max(admission.extract_workspace_bytes)
+            .max(admission.encode_workspace_bytes)
+    );
+    let metadata = admission.retained_upper_bytes - admission.artifact_upper_bytes;
+    let stack = admission.native_coordinator_stack_bytes;
+    let runtime = admission.runtime_and_allocator_allowance_bytes;
+    let external = admission.external_reservation_bytes;
+    let medoid = admission.input_bytes
+        + admission.provider_vector_bytes
+        + admission.provider_graph_bytes
+        + admission.medoid_reader_bytes
+        + 3 * row
+        + stack
+        + runtime
+        + external;
+    let insert = admission.input_bytes
+        + admission.provider_vector_bytes
+        + admission.provider_graph_bytes
+        + admission.insert_workspace_bytes
+        + 3 * row
+        + stack
+        + runtime
+        + external;
+    let extract = admission.input_bytes
+        + admission.provider_vector_bytes
+        + admission.provider_graph_bytes
+        + metadata
+        + admission.extract_workspace_bytes
+        + row
+        + stack
+        + runtime
+        + external;
+    let encode = admission.input_bytes
+        + admission.retained_upper_bytes
+        + admission.encode_workspace_bytes
+        + stack
+        + runtime
+        + external;
+    let handoff = admission.retained_upper_bytes + runtime + external;
     assert_eq!(
         admission.peak_estimate_bytes,
-        admission.input_bytes
-            + admission.provider_vector_bytes
-            + admission.provider_graph_bytes
-            + admission.native_workspace_bytes
-            + admission.retained_upper_bytes
-            + admission.native_coordinator_stack_bytes
-            + admission.runtime_and_allocator_allowance_bytes
-            + admission.external_reservation_bytes
+        [
+            admission.input_bytes,
+            medoid,
+            insert,
+            extract,
+            encode,
+            handoff
+        ]
+        .into_iter()
+        .max()
+        .unwrap()
     );
+    assert!(admission.peak_estimate_bytes > admission.retained_upper_bytes);
     let mut low = limits();
     low.memory_budget_bytes = admission.peak_estimate_bytes - 1;
     assert!(matches!(admit(3000, &cfg, low), Err(BuildError::Limit(_))));
@@ -258,6 +300,179 @@ fn admission_accounts_alignment_native_extra_row_and_dense_medoid_overlap() {
     assert!(admit(0, &cfg, low).is_err());
     assert!(admit(usize::MAX, &cfg, limits()).is_err());
     println!("memory admission17D/3k: {admission:?}");
+}
+
+#[test]
+fn visited_workspace_uses_both_pinned_structures_and_evaluates_to_known_constants() {
+    let cfg = config(BuildMetric::L2Squared, 2);
+    let native = cfg.native_config().unwrap();
+    for population in [100, 3000] {
+        let nodes = population + 1;
+        assert_eq!(
+            visited_workspace_bytes(&native, &cfg, nodes)
+                .unwrap()
+                .total()
+                .unwrap(),
+            212_992,
+            "N={population}"
+        );
+    }
+    let mut high_l = cfg.clone();
+    high_l.construction_l = 1000;
+    assert_eq!(
+        visited_workspace_bytes(&native, &high_l, 101)
+            .unwrap()
+            .total()
+            .unwrap(),
+        2_359_296
+    );
+    assert_eq!(
+        visited_workspace_bytes(&native, &cfg, 500_001)
+            .unwrap()
+            .total()
+            .unwrap(),
+        18_874_368
+    );
+    assert_eq!(size_of::<Neighbor<u32>>(), 8);
+}
+
+#[test]
+fn large_l_admission_retains_the_pooled_search_scratch_in_extract_and_encode() {
+    let mut cfg = config(BuildMetric::L2Squared, 2);
+    cfg.construction_l = 65_536;
+    let population = 100usize;
+    let row = cfg.dimension * 4;
+    let native = cfg.native_config().unwrap();
+    let visited = visited_workspace_bytes(&native, &cfg, population + 1).unwrap();
+    // Analytical split: R32/L65536 hints a 3.9M-entry pooled set (8,388,608
+    // buckets at 5 bytes) and a 4.2M-entry record, each charged twice for growth.
+    assert_eq!(visited.pooled_hash_bytes, 83_886_080);
+    assert_eq!(visited.per_insert_record_bytes, 67_108_864);
+    let mut budget = limits();
+    budget.memory_budget_bytes = 2 * 1024 * 1024 * 1024;
+    let admission = admit(population, &cfg, budget).unwrap();
+    // The relabel scratch excludes the retained pool, which both phases must add.
+    let relabel =
+        4 * population + 4 * population + population + population.div_ceil(8) + 8 + 32 * 8;
+    assert_eq!(
+        admission.extract_workspace_bytes,
+        relabel + visited.pooled_hash_bytes
+    );
+    let plan = resolve_quantizer_plan(
+        cfg.quantization,
+        cfg.dimension,
+        cfg.metric,
+        population as u64,
+    )
+    .unwrap();
+    assert_eq!(
+        admission.encode_workspace_bytes,
+        plan.encode_workspace_bytes().unwrap() + 4 * population + visited.pooled_hash_bytes
+    );
+    let metadata = admission.retained_upper_bytes - admission.artifact_upper_bytes;
+    let stack = admission.native_coordinator_stack_bytes;
+    let runtime = admission.runtime_and_allocator_allowance_bytes;
+    let external = admission.external_reservation_bytes;
+    let medoid = admission.input_bytes
+        + admission.provider_vector_bytes
+        + admission.provider_graph_bytes
+        + admission.medoid_reader_bytes
+        + 3 * row
+        + stack
+        + runtime
+        + external;
+    let insert = admission.input_bytes
+        + admission.provider_vector_bytes
+        + admission.provider_graph_bytes
+        + admission.insert_workspace_bytes
+        + 3 * row
+        + stack
+        + runtime
+        + external;
+    let extract = admission.input_bytes
+        + admission.provider_vector_bytes
+        + admission.provider_graph_bytes
+        + metadata
+        + admission.extract_workspace_bytes
+        + row
+        + stack
+        + runtime
+        + external;
+    let encode = admission.input_bytes
+        + admission.retained_upper_bytes
+        + admission.encode_workspace_bytes
+        + stack
+        + runtime
+        + external;
+    let handoff = admission.retained_upper_bytes + runtime + external;
+    assert_eq!(
+        admission.peak_estimate_bytes,
+        [
+            admission.input_bytes,
+            medoid,
+            insert,
+            extract,
+            encode,
+            handoff
+        ]
+        .into_iter()
+        .max()
+        .unwrap()
+    );
+    assert!(admission.peak_estimate_bytes >= extract);
+    assert!(admission.peak_estimate_bytes >= encode);
+    assert!(extract - visited.pooled_hash_bytes > 0);
+}
+
+#[test]
+fn wide_row_medoid_phase_covers_root_centroid_and_medoid_copy() {
+    let dimension = 4_000_000usize;
+    let mut cfg = config(BuildMetric::L2Squared, dimension);
+    cfg.quantization = QuantizationMode::None;
+    let mut budget = limits();
+    budget.memory_budget_bytes = 2 * 1024 * 1024 * 1024;
+    let admission = admit(1, &cfg, budget).unwrap();
+    let row = dimension * 4;
+    // Snapshot + eagerly allocated frozen root + f32 centroid + copied medoid vector.
+    assert!(admission.peak_estimate_bytes >= admission.input_bytes + 3 * row);
+    // A 56 MiB budget used to admit this shape even though it needs more than 61 MiB.
+    let mut low = limits();
+    low.memory_budget_bytes = 56 * 1024 * 1024;
+    assert!(matches!(admit(1, &cfg, low), Err(BuildError::Limit(_))));
+    let mut exact = limits();
+    exact.memory_budget_bytes = admission.peak_estimate_bytes;
+    assert!(admit(1, &cfg, exact).is_ok());
+}
+
+#[test]
+fn admission_boundary_shapes_never_estimate_below_their_phase_members() {
+    for (population, dimension, construction_l) in [
+        (1usize, 1usize, 100usize),
+        (100, 2, 100),
+        (3000, 17, 100),
+        (100, 2, 1000),
+        (100_000, 128, 100),
+        (500_000, 128, 100),
+        (60_000, 784, 100),
+    ] {
+        let mut cfg = config(BuildMetric::L2Squared, dimension);
+        cfg.construction_l = construction_l;
+        let mut budget = limits();
+        budget.memory_budget_bytes = 2 * 1024 * 1024 * 1024;
+        let admission = admit(population, &cfg, budget).unwrap();
+        assert!(admission.peak_estimate_bytes >= admission.input_bytes);
+        assert!(admission.peak_estimate_bytes >= admission.retained_upper_bytes);
+        assert_eq!(admission.medoid_reader_bytes, 0);
+        if population <= 100_000 {
+            assert!(
+                admission.peak_estimate_bytes
+                    >= admission.input_bytes
+                        + admission.provider_vector_bytes
+                        + admission.provider_graph_bytes
+                        + admission.medoid_reader_bytes
+            );
+        }
+    }
 }
 
 #[test]
@@ -368,9 +583,9 @@ impl Drop for FaultStrategy {
 }
 impl<'a> InsertStrategy<'a, NativeProvider, &'a [f32]> for FaultStrategy {
     type SearchAccessor =
-        <FullPrecision as InsertStrategy<'a, NativeProvider, &'a [f32]>>::SearchAccessor;
+        <OwnedFullPrecision as InsertStrategy<'a, NativeProvider, &'a [f32]>>::SearchAccessor;
     type SearchAccessorError = diskann::ANNError;
-    type PruneStrategy = FullPrecision;
+    type PruneStrategy = OwnedFullPrecision;
     fn insert_search_accessor(
         &'a self,
         provider: &'a NativeProvider,
@@ -390,8 +605,8 @@ impl<'a> InsertStrategy<'a, NativeProvider, &'a [f32]> for FaultStrategy {
             }
             _ => {}
         }
-        <FullPrecision as InsertStrategy<'a, NativeProvider, &'a [f32]>>::insert_search_accessor(
-            &FullPrecision,
+        <OwnedFullPrecision as InsertStrategy<'a, NativeProvider, &'a [f32]>>::insert_search_accessor(
+            &OwnedFullPrecision,
             provider,
             context,
             vector,
@@ -399,11 +614,12 @@ impl<'a> InsertStrategy<'a, NativeProvider, &'a [f32]> for FaultStrategy {
         .map_err(|error| diskann::ANNError::message(error.to_string()))
     }
     fn prune_strategy(&self) -> Self::PruneStrategy {
-        FullPrecision
+        OwnedFullPrecision
     }
 }
 impl PruneStrategy<NativeProvider> for FaultStrategy {
-    type PruneAccessor<'a> = <FullPrecision as PruneStrategy<NativeProvider>>::PruneAccessor<'a>;
+    type PruneAccessor<'a> =
+        <OwnedFullPrecision as PruneStrategy<NativeProvider>>::PruneAccessor<'a>;
     type PruneAccessorError = diskann::ANNError;
     fn prune_accessor<'a>(
         &'a self,
@@ -416,8 +632,8 @@ impl PruneStrategy<NativeProvider> for FaultStrategy {
                 "injected public native final prune accessor error",
             ));
         }
-        <FullPrecision as PruneStrategy<NativeProvider>>::prune_accessor(
-            &FullPrecision,
+        <OwnedFullPrecision as PruneStrategy<NativeProvider>>::prune_accessor(
+            &OwnedFullPrecision,
             provider,
             context,
             capacity,
@@ -504,225 +720,218 @@ fn ambient_current_thread_and_multithread_tokio_remain_safe_and_joined() {
     }
 }
 
-fn memory_storage() -> MemoryStorage {
-    MemoryStorage::new(
-        Arc::new(vec![0.0, 0.0, 1.0, 0.0, 0.0, 1.0]),
-        3,
-        2,
-        Cancellation::default(),
+fn medoid_fixture(population: usize, dimension: usize) -> Vec<f32> {
+    (0..population * dimension)
+        .map(|index| {
+            let mixed = (index as u64)
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((mixed >> 40) as f32) / 4096.0 - 4.0
+        })
+        .collect()
+}
+
+fn write_medoid_binary(
+    path: &std::path::Path,
+    values: &[f32],
+    population: usize,
+    dimension: usize,
+) {
+    let mut bytes = Vec::with_capacity(8 + values.len() * 4);
+    bytes.extend_from_slice(&(population as u32).to_le_bytes());
+    bytes.extend_from_slice(&(dimension as u32).to_le_bytes());
+    for value in values {
+        bytes.extend_from_slice(&value.to_le_bytes());
+    }
+    let mut file = std::fs::File::create(path).unwrap();
+    file.write_all(&bytes).unwrap();
+    file.sync_all().unwrap();
+}
+
+fn pinned_medoid(
+    values: &[f32],
+    population: usize,
+    dimension: usize,
+    seed: u64,
+) -> (Vec<f32>, usize) {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("vectors.bin");
+    write_medoid_binary(&path, values, population, dimension);
+    find_medoid_with_sampling::<f32, _>(
+        path.to_str().unwrap(),
+        &FileStorageProvider,
+        MAX_MEDOID_SAMPLE_SIZE,
+        &mut create_rnd_from_optional_seed(Some(seed)),
     )
     .unwrap()
 }
-fn native_medoid_with_audit(storage: &MemoryStorage) -> BuildResult<(Vec<f32>, usize)> {
-    let native = find_medoid_with_sampling::<f32, _>(
-        MemoryStorage::KEY,
-        storage,
-        MAX_MEDOID_SAMPLE_SIZE,
-        &mut create_rnd_from_optional_seed(Some(42)),
-    );
-    storage.finish(native.is_ok())?;
-    native.map_err(|error| native_error("medoid", error))
-}
 
 #[test]
-fn checked_memory_read_seek_preserves_exact_le_bytes_and_rejects_outside_seeks() {
-    let storage = memory_storage();
-    assert!(storage.exists(MemoryStorage::KEY));
-    assert!(!storage.exists("arbitrary-file-path"));
-    assert_eq!(storage.get_length(MemoryStorage::KEY).unwrap(), 32);
-    let mut reader = storage.open_reader(MemoryStorage::KEY).unwrap();
-    let mut bytes = Vec::new();
-    for width in [1, 3, 5, 23] {
-        let mut chunk = vec![0; width];
-        reader.read_exact(&mut chunk).unwrap();
-        bytes.extend(chunk);
-    }
-    let mut expected = Vec::new();
-    expected.extend_from_slice(&3_u32.to_le_bytes());
-    expected.extend_from_slice(&2_u32.to_le_bytes());
-    for value in [0_f32, 0.0, 1.0, 0.0, 0.0, 1.0] {
-        expected.extend_from_slice(&value.to_le_bytes());
-    }
-    assert_eq!(bytes, expected);
-    reader.seek(SeekFrom::Start(17)).unwrap();
-    let mut mid = [0; 3];
-    reader.read_exact(&mut mid).unwrap();
-    assert_eq!(mid, expected[17..20]);
-    assert!(reader.seek(SeekFrom::Start(u64::MAX)).is_err());
-    assert!(reader.seek(SeekFrom::End(1)).is_err());
-    assert!(reader.seek(SeekFrom::Current(i64::MIN)).is_err());
-    drop(reader);
-    assert!(
-        matches!(storage.finish(false), Err(BuildError::InputRead(message)) if message.contains("seek outside"))
-    );
-}
-
-#[test]
-fn public_medoid_memory_bridge_requires_all_readers_closed_and_exact_scan() {
-    let storage = memory_storage();
-    let mut reader = storage.open_reader(MemoryStorage::KEY).unwrap();
-    let mut header = [0; 8];
-    reader.read_exact(&mut header).unwrap();
-    assert!(
-        matches!(storage.finish(false), Err(BuildError::InputRead(message)) if message.contains("escaped"))
-    );
-    drop(reader);
-    assert!(
-        matches!(storage.finish(true), Err(BuildError::InputRead(message)) if message.contains("cardinality"))
-    );
-    let complete = memory_storage();
-    let (root, ordinal) = native_medoid_with_audit(&complete).unwrap();
-    assert_eq!(ordinal, 0);
-    assert_eq!(root, [0.0, 0.0]);
-    let stats = complete.finish(true).unwrap();
-    assert_eq!(stats.full_scan_vectors, 3);
-    assert_eq!(stats.readers_closed, 3);
-    assert_eq!(stats.bytes_read, 72);
-}
-
-#[test]
-fn public_medoid_read_open_and_length_errors_fail_closed() {
-    for fault in [
-        ReaderFault::Open(0),
-        ReaderFault::Open(1),
-        ReaderFault::Open(2),
-        ReaderFault::Length,
-        ReaderFault::Read {
-            reader: 0,
-            at: 0,
-            eof: false,
-        },
-        ReaderFault::Read {
-            reader: 1,
-            at: 8,
-            eof: false,
-        },
-        ReaderFault::Read {
-            reader: 2,
-            at: 8,
-            eof: false,
-        },
-    ] {
-        let mut storage = memory_storage();
-        storage.set_fault(fault);
-        assert!(
-            native_medoid_with_audit(&storage).is_err(),
-            "fault={fault:?}"
-        );
+fn direct_sampled_medoid_matches_the_pinned_helper_and_scans_every_row() {
+    for (population, dimension) in [(3usize, 2usize), (100, 3), (50_001, 3), (100_001, 2)] {
+        let values = medoid_fixture(population, dimension);
+        let (root, ordinal, stats) =
+            find_medoid_sampled(&values, population, dimension, 42, &Cancellation::default())
+                .unwrap();
+        let (pinned_root, pinned_ordinal) = pinned_medoid(&values, population, dimension, 42);
+        assert_eq!(ordinal, pinned_ordinal, "N={population} D={dimension}");
+        assert_eq!(root, pinned_root, "N={population} D={dimension}");
+        assert_eq!(stats.full_scan_vectors, population);
+        assert_eq!(stats.readers_closed, 0);
+        assert!(stats.read_bytes >= (population * dimension * 4) as u64);
+        assert!(stats.read_bytes <= 2 * (population * dimension * 4) as u64);
+        // Pass 2 really visits every row, not only the sampled rows.
+        let mut checks = 0;
+        find_medoid_sampled_with(&values, population, dimension, 42, || {
+            checks += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert!(checks >= population, "N={population} checks={checks}");
     }
 }
 
 #[test]
-fn swallowed_native_iterator_read_errors_and_eof_are_recovered_by_latch() {
-    for at in [16, 24, 28] {
-        for eof in [false, true] {
-            let mut storage = memory_storage();
-            storage.set_fault(ReaderFault::Read { reader: 2, at, eof });
-            // The unmodified public helper actually succeeds using a truncated
-            // nearest-vector scan. It is not sufficient to trust its Result.
-            let native = find_medoid_with_sampling::<f32, _>(
-                MemoryStorage::KEY,
-                &storage,
-                MAX_MEDOID_SAMPLE_SIZE,
-                &mut create_rnd_from_optional_seed(Some(42)),
-            );
-            assert!(
-                native.is_ok(),
-                "qualify the upstream swallowed-error hazard"
-            );
-            assert!(
-                matches!(storage.finish(true), Err(BuildError::InputRead(message)) if message.contains("injected medoid read failure"))
-            );
+fn f32_centroid_contract_selects_the_same_row_as_the_pinned_helper() {
+    let values = [16777216.0_f32, 1.0, 1.0, 1.0, -16777216.0, 0.0];
+    let (root, ordinal, _) =
+        find_medoid_sampled(&values, 6, 1, 42, &Cancellation::default()).unwrap();
+    assert_eq!(ordinal, 5);
+    assert_eq!(root, [0.0]);
+    let (pinned_root, pinned_ordinal) = pinned_medoid(&values, 6, 1, 42);
+    assert_eq!(ordinal, pinned_ordinal);
+    assert_eq!(root, pinned_root);
+}
+
+#[test]
+fn unsampled_true_nearest_row_is_still_selected() {
+    const POPULATION: usize = 50_001;
+    // Mirror the pinned Bernoulli draw only to identify an unsampled ordinal.
+    let sampling_rate = MAX_MEDOID_SAMPLE_SIZE as f64 / POPULATION as f64;
+    let distribution = StandardUniform;
+    let (seed, sampled, target) = (1..1024)
+        .find_map(|seed| {
+            let mut rng = create_rnd_from_optional_seed(Some(seed));
+            let mut sampled = vec![false; POPULATION];
+            for slot in &mut sampled {
+                let draw: f64 = distribution.sample(&mut rng);
+                *slot = draw < sampling_rate;
+            }
+            sampled
+                .iter()
+                .position(|flag| !flag)
+                .map(|target| (seed, sampled, target))
+        })
+        .expect("a deterministic seed must leave at least one row unsampled");
+    // Every sampled row is 0 or 4, so the f32 centroid is 2. Every unsampled row
+    // sits exactly at 2; a sample-only implementation can only find sampled rows.
+    let mut values = vec![2.0_f32; POPULATION];
+    let mut sampled_index = 0usize;
+    for (ordinal, is_sampled) in sampled.iter().enumerate() {
+        if *is_sampled {
+            values[ordinal] = if sampled_index.is_multiple_of(2) {
+                0.0
+            } else {
+                4.0
+            };
+            sampled_index += 1;
         }
     }
+    let (root, ordinal, _) =
+        find_medoid_sampled(&values, POPULATION, 1, seed, &Cancellation::default()).unwrap();
+    assert_eq!(ordinal, target);
+    assert_eq!(root, [2.0]);
 }
 
 #[test]
-fn medoid_sparse_sampling_seek_errors_and_exact_full_scan_are_qualified() {
-    let population = 100_001;
-    let values: Vec<f32> = (0..population).map(|id| id as f32).collect();
-    let good = MemoryStorage::new(
-        Arc::new(values.clone()),
-        population,
-        1,
-        Cancellation::default(),
-    )
-    .unwrap();
-    let (root, ordinal) = native_medoid_with_audit(&good).unwrap();
-    assert_eq!(root[0], ordinal as f32);
-    assert_eq!(
-        good.finish(true).unwrap().full_scan_vectors,
-        population as usize
-    );
-    let mut bad =
-        MemoryStorage::new(Arc::new(values), population, 1, Cancellation::default()).unwrap();
-    bad.set_fault(ReaderFault::Seek(1));
-    assert!(
-        matches!(native_medoid_with_audit(&bad), Err(BuildError::InputRead(message)) if message.contains("seek failure"))
-    );
+fn exact_ties_keep_the_first_ordinal_and_mid_scan_cancellation_is_terminal() {
+    let values = [0.0_f32, 0.0, 0.0];
+    let (root, ordinal, _) =
+        find_medoid_sampled(&values, 3, 1, 42, &Cancellation::default()).unwrap();
+    assert_eq!(ordinal, 0);
+    assert_eq!(root, [0.0]);
+    let cancelled = Cancellation::default();
+    cancelled.cancel();
+    assert!(matches!(
+        find_medoid_sampled(&values, 3, 1, 42, &cancelled),
+        Err(BuildError::Cancelled)
+    ));
+    let mut checks = 0;
+    let error = find_medoid_sampled_with(&values, 3, 1, 42, || {
+        checks += 1;
+        if checks == 2 {
+            Err(BuildError::Cancelled)
+        } else {
+            Ok(())
+        }
+    })
+    .unwrap_err();
+    assert!(matches!(error, BuildError::Cancelled));
+    assert_eq!(checks, 2);
 }
 
 #[test]
-fn medoid_first_error_latch_keeps_original_error_over_cancellation() {
-    let cancel = Cancellation::default();
-    let storage = MemoryStorage::new(Arc::new(vec![1.0]), 1, 1, cancel.clone()).unwrap();
-    assert!(storage.open_reader("not-the-owned-object").is_err());
-    cancel.cancel();
-    let mut reader = storage.open_reader(MemoryStorage::KEY).unwrap();
-    assert!(reader.read(&mut [0; 1]).is_err());
-    drop(reader);
-    assert!(
-        matches!(storage.finish(false), Err(BuildError::InputRead(message)) if message.contains("unknown native medoid"))
-    );
+fn medoid_rejects_empty_and_malformed_snapshots_before_scanning() {
+    assert!(matches!(
+        find_medoid_sampled(&[], 0, 1, 42, &Cancellation::default()),
+        Err(BuildError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        find_medoid_sampled(&[1.0], 1, 2, 42, &Cancellation::default()),
+        Err(BuildError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        find_medoid_sampled(&[1.0], 1, 0, 42, &Cancellation::default()),
+        Err(BuildError::InvalidInput(_))
+    ));
 }
 
 #[test]
-fn native_full_precision_dimension_error_is_propagated_without_partial_success() {
+fn owned_provider_set_element_validates_without_aliasing_and_insert_prune_complete() {
     let cfg = config(BuildMetric::L2Squared, 2);
     let native_cfg = cfg.native_config().unwrap();
-    let provider: NativeProvider = DefaultProvider::new_empty(
-        DefaultProviderParameters::simple(1, 2, Metric::L2, native_cfg.max_degree_u32().get()),
-        CreateFullPrecision::<f32>::new(2, None),
-        NoStore,
-        NoDeletes,
+    let mut provider = OwnedProvider::new(
+        vec![0.0_f32, 0.0],
+        1,
+        2,
+        Metric::L2,
+        native_cfg.max_degree_u32().get(),
     )
     .unwrap();
-    provider
-        .set_start_points(std::iter::once(&[0.0_f32, 0.0][..]))
-        .unwrap();
+    provider.set_start_point(&[0.0_f32, 0.0]).unwrap();
     let index = DiskANNIndex::new(native_cfg, provider, NonZeroUsize::new(1));
     let rt = tokio::runtime::Builder::new_current_thread()
         .build()
         .unwrap();
     rt.block_on(async {
         let error = index
-            .insert(&FullPrecision, &DefaultContext, &0, &[1.0_f32][..])
+            .insert(&OwnedFullPrecision, &DefaultContext, &0, &[1.0_f32][..])
             .await
             .unwrap_err();
-        assert!(error.to_string().to_ascii_lowercase().contains("dimension"));
+        assert!(error.to_string().contains("checked snapshot"), "{error}");
+        let error = index
+            .insert(
+                &OwnedFullPrecision,
+                &DefaultContext,
+                &0,
+                &[1.0_f32, 0.0][..],
+            )
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("checked snapshot"), "{error}");
+        let row = index.provider().row(0).unwrap();
         index
-            .insert(&FullPrecision, &DefaultContext, &0, &[1.0_f32, 0.0][..])
+            .insert(&OwnedFullPrecision, &DefaultContext, &0, row)
             .await
             .unwrap();
         index
-            .prune_range(&FullPrecision, &DefaultContext, 0..2)
+            .prune_range(&OwnedFullPrecision, &DefaultContext, 0..2)
             .await
             .unwrap();
     });
     assert_eq!(rt.metrics().num_alive_tasks(), 0);
     drop(index);
     drop(rt);
-}
-
-#[test]
-fn cancelled_medoid_reads_fail_terminally_instead_of_retrying_interrupted() {
-    let cancel = Cancellation::default();
-    let storage = MemoryStorage::new(Arc::new(vec![1.0, 0.0]), 1, 2, cancel.clone()).unwrap();
-    cancel.cancel();
-    assert!(matches!(
-        native_medoid_with_audit(&storage),
-        Err(BuildError::Cancelled)
-    ));
 }
 
 #[test]
@@ -830,4 +1039,234 @@ fn breadth_first_relabeling_is_a_total_bijection_from_the_medoid() {
             assert!(output.stats().retained_bytes <= output.admission().retained_upper_bytes);
         }
     }
+}
+
+fn test_adjacency_slice<'a>(offsets: &[u64], neighbors: &'a [u32], id: u32) -> &'a [u32] {
+    let start = offsets[id as usize] as usize;
+    let end = offsets[id as usize + 1] as usize;
+    &neighbors[start..end]
+}
+
+/// The pre-T3 extraction-then-relabel reference contract, retained only as a test
+/// oracle. Production emits the CSR directly in this same order.
+fn reference_bfs_relabel(
+    population: u32,
+    medoid: u32,
+    offsets: &[u64],
+    neighbors: &[u32],
+) -> (Vec<u32>, Vec<u64>, Vec<u32>) {
+    let live = population as usize;
+    let mut source_ordinals = Vec::new();
+    let mut old_to_new = vec![u32::MAX; live];
+    let mut seen = vec![false; live];
+    let mut queue = Vec::new();
+    if live > 0 {
+        seen[medoid as usize] = true;
+        queue.push(medoid);
+        let mut cursor = 0;
+        while cursor < queue.len() {
+            let node = queue[cursor];
+            for &neighbor in test_adjacency_slice(offsets, neighbors, node) {
+                let index = neighbor as usize;
+                if index < live && !seen[index] {
+                    seen[index] = true;
+                    queue.push(neighbor);
+                }
+            }
+            cursor += 1;
+        }
+        for (ordinal, visited) in seen.iter().enumerate() {
+            if !*visited {
+                queue.push(ordinal as u32);
+            }
+        }
+        for (new, &old) in queue.iter().enumerate() {
+            old_to_new[old as usize] = new as u32;
+        }
+        source_ordinals.extend_from_slice(&queue);
+    }
+    let nodes = live + 1;
+    let mut remapped_offsets = Vec::with_capacity(nodes + 1);
+    remapped_offsets.push(0);
+    let mut remapped = Vec::with_capacity(neighbors.len());
+    let mut remap = |source: u32, local: u32, remapped: &mut Vec<u32>| {
+        for &target in test_adjacency_slice(offsets, neighbors, source) {
+            let value = if target == population {
+                population
+            } else {
+                old_to_new[target as usize]
+            };
+            assert_ne!(value, local);
+            remapped.push(value);
+        }
+        remapped_offsets.push(remapped.len() as u64);
+    };
+    for (local, &source) in source_ordinals.iter().enumerate() {
+        remap(source, local as u32, &mut remapped);
+    }
+    remap(population, population, &mut remapped);
+    (source_ordinals, remapped_offsets, remapped)
+}
+
+fn bfs_fixture(
+    population: u32,
+    medoid: u32,
+    edges: &[Vec<u32>],
+    max_degree: usize,
+) -> (Vec<u32>, Vec<u64>, Vec<u32>, BfsEmission) {
+    let end = population + 1;
+    let mut offsets = vec![0u64];
+    let mut flat = Vec::new();
+    for list in edges {
+        flat.extend_from_slice(list);
+        offsets.push(flat.len() as u64);
+    }
+    let reference = reference_bfs_relabel(population, medoid, &offsets, &flat);
+    let emitted = bfs_emit_native_graph(
+        population,
+        medoid,
+        end,
+        max_degree,
+        &Cancellation::default(),
+        |id, list| {
+            list.overwrite_trusted(&edges[id as usize]);
+            Ok(())
+        },
+        |_| Ok(()),
+    )
+    .unwrap();
+    (reference.0, reference.1, reference.2, emitted)
+}
+
+#[test]
+fn bfs_emission_matches_the_reference_order_and_remap_for_odd_graphs() {
+    // Disconnected graph with an unreachable live node, a frozen-root edge, and
+    // stored-order neighbours. Node 5 is unreachable and must be appended after
+    // the reachable component; the root is the final row.
+    let edges = vec![
+        vec![1, 2, 6],
+        vec![0, 6],
+        vec![0, 3],
+        vec![2, 4],
+        vec![3],
+        vec![6],
+        vec![0],
+    ];
+    let (source, offsets, remapped, emitted) = bfs_fixture(6, 0, &edges, 3);
+    assert_eq!(emitted.source_ordinals, source);
+    assert_eq!(emitted.offsets, offsets);
+    let mut neighbors = emitted.neighbors.clone();
+    remap_edges_in_place(&mut neighbors, &emitted.old_to_new, 6).unwrap();
+    assert_eq!(neighbors, remapped);
+    assert_eq!(emitted.source_ordinals, [0, 1, 2, 3, 4, 5]);
+
+    // A self-loop-free graph whose BFS order is not numeric order.
+    let edges = vec![
+        vec![4, 6],
+        vec![3],
+        vec![6],
+        vec![1, 5],
+        vec![0],
+        vec![3],
+        vec![0],
+    ];
+    let (source, offsets, remapped, emitted) = bfs_fixture(6, 2, &edges, 2);
+    assert_eq!(emitted.source_ordinals, source);
+    assert_eq!(emitted.offsets, offsets);
+    let mut neighbors = emitted.neighbors.clone();
+    remap_edges_in_place(&mut neighbors, &emitted.old_to_new, 6).unwrap();
+    assert_eq!(neighbors, remapped);
+    assert_eq!(emitted.source_ordinals[0], 2);
+}
+
+#[test]
+fn in_place_permutation_is_byte_identical_to_the_reference_gather() {
+    let dimension = 3;
+    for (population, permutation) in [
+        (0usize, vec![]),
+        (1, vec![0]),
+        (4, vec![0, 1, 2, 3]),
+        (5, vec![4, 3, 2, 1, 0]),
+        (6, vec![1, 2, 3, 4, 5, 0]),
+        (7, vec![3, 0, 5, 1, 6, 2, 4]),
+        (8, vec![7, 0, 1, 2, 3, 4, 5, 6]),
+    ] {
+        let values: Vec<f32> = (0..population * dimension)
+            .map(|index| ((index * 17 + 5) as f32) * 0.25 - 9.0)
+            .collect();
+        let mut expected = Vec::new();
+        for &source in &permutation {
+            let start = source as usize * dimension;
+            expected.extend_from_slice(&values[start..start + dimension]);
+        }
+        let mut actual = values.clone();
+        permute_rows_in_place(&mut actual, &permutation, dimension).unwrap();
+        assert!(same_bits(&actual, &expected), "N={population}");
+    }
+    let mut values = vec![1.0_f32, 2.0];
+    assert!(matches!(
+        permute_rows_in_place(&mut values, &[1], 2),
+        Err(BuildError::InvalidTopology(_))
+    ));
+    assert!(matches!(
+        permute_rows_in_place(&mut [1.0_f32], &[0], 2),
+        Err(BuildError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        permute_rows_in_place(&mut [1.0, 2.0], &[0, 2], 1),
+        Err(BuildError::InvalidTopology(_))
+    ));
+}
+
+#[test]
+fn in_place_edge_remap_preserves_the_frozen_root_and_rejects_missing_maps() {
+    let mut edges = [0, 5, 4, 2];
+    remap_edges_in_place(&mut edges, &[4, 2, 3, 0, 1], 5).unwrap();
+    assert_eq!(edges, [4, 5, 1, 3]);
+    let mut invalid = [0];
+    assert!(matches!(
+        remap_edges_in_place(&mut invalid, &[u32::MAX], 1),
+        Err(BuildError::InvalidTopology(_))
+    ));
+    assert!(matches!(
+        remap_edges_in_place(&mut invalid, &[], 1),
+        Err(BuildError::InvalidTopology(_))
+    ));
+}
+
+#[test]
+fn owned_provider_alignment_rotation_preserves_every_logical_row() {
+    let population = 12usize;
+    let dimension = 16usize;
+    let values: Vec<f32> = (0..population * dimension)
+        .map(|index| (index as f32) * 0.5 - 7.0)
+        .collect();
+    let mut provider =
+        OwnedProvider::new(values.clone(), population, dimension, Metric::L2, 4).unwrap();
+    provider.set_start_point(&values[..dimension]).unwrap();
+    // A safe `Vec` always starts at its own allocation, so a literal sub-slice base
+    // cannot be constructed without aliasing it. A sub-slice of a larger allocation
+    // would present a nonzero base offset within a cache line, so feed that offset
+    // directly; dimension 16 means any such offset must rotate.
+    provider.align_rows_from_offset(12).unwrap();
+    assert_ne!(
+        provider.row_shift(),
+        0,
+        "a misaligned base with dimension >= 16 and a 12-byte offset must rotate"
+    );
+    assert_eq!(provider.row_shift(), 3);
+    for id in 0..population {
+        assert_eq!(
+            provider.row(id as u32).unwrap(),
+            &values[id * dimension..(id + 1) * dimension],
+            "id={id}"
+        );
+    }
+    assert_eq!(
+        provider.row(population as u32).unwrap(),
+        &values[..dimension]
+    );
+    let (snapshot, root) = provider.into_snapshot_and_root();
+    assert!(same_bits(&snapshot, &values));
+    assert!(same_bits(&root, &values[..dimension]));
 }

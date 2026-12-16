@@ -551,6 +551,10 @@ fn build(
     let config = jobs::build_config_for(&table, &j.build);
     native::admit(n, &config, limits).map_err(native_error)?;
     let sessions = registration.sessions(Some(budget as u64))?;
+    // Start the allocator census before SQL materialization so the materialize phase
+    // owns those allocations; the native coordinator deliberately does not reset it.
+    #[cfg(feature = "memtrace")]
+    native::memtrace_begin();
     let materialized = guard.materialize(|readers| {
         jobs::materialize_snapshot(&table, &b, readers, budget.saturating_sub(external))
     })?;
@@ -601,15 +605,20 @@ fn build(
         }
     };
     let stats = topology.stats();
-    let statistics=json!({"native_workers":stats.native_workers,"native_coordinator_threads":stats.native_coordinator_threads,
+    let mut statistics = json!({"native_workers":stats.native_workers,"native_coordinator_threads":stats.native_coordinator_threads,
         "inserted_vectors":stats.inserted_vectors,"pruned_nodes":stats.pruned_nodes,"extracted_nodes":stats.extracted_nodes,
         "reachable_nodes":stats.reachable_nodes,"edge_count":stats.edge_count,
         "medoid_read_bytes":stats.medoid_read_bytes,"medoid_full_scan_vectors":stats.medoid_full_scan_vectors,
         "medoid_readers_closed":stats.medoid_readers_closed,"native_alive_tasks_at_teardown":stats.native_alive_tasks_at_teardown,
+        "snapshot_base_alignment":stats.snapshot_base_alignment,
         "coordinator_joined":stats.coordinator_joined,"medoid_seconds":stats.medoid_time.as_secs_f64(),
         "insert_seconds":stats.insert_time.as_secs_f64(),"prune_seconds":stats.prune_time.as_secs_f64(),
         "extract_seconds":stats.extract_time.as_secs_f64(),"total_seconds":stats.total_time.as_secs_f64(),
-        "peak_estimate_bytes":topology.admission().peak_estimate_bytes,"external_reservation_bytes":external}).to_string();
+        "peak_estimate_bytes":topology.admission().peak_estimate_bytes,"external_reservation_bytes":external});
+    if let Some(trace) = stats.memory_trace_json() {
+        statistics["memory_trace"] = trace;
+    }
+    let statistics = statistics.to_string();
     let handle = sessions
         .complete(ticket, topology, meta)
         .map_err(worker_error)?;
