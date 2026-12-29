@@ -118,6 +118,10 @@ if(NOT CMAKE_CONFIGURATION_TYPES AND NOT CMAKE_BUILD_TYPE)
 endif()
 
 find_program(CARGO_EXECUTABLE NAMES cargo REQUIRED)
+# vcpkg materializes the native installs that Cargo later consumes. These
+# find_package calls are what actually build/install Highway and hnswlib into
+# vcpkg_installed/<triplet>; the Rust cdylib links those archives through
+# build.rs rather than through a CMake extension target.
 find_package(hwy CONFIG REQUIRED)
 find_package(hnswlib CONFIG REQUIRED)
 

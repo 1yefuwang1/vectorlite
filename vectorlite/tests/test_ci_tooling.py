@@ -6,6 +6,8 @@ import os
 from pathlib import Path
 import re
 import stat
+import subprocess
+import sys
 import tomllib
 import zipfile
 
@@ -83,6 +85,16 @@ def test_ci_caching_and_linux_wheel_vcpkg_prerequisites():
     assert "cargo-wheel-" in workflow
     assert "-n auto" in workflow
     assert "scripts/run_wheel_tests.py -n auto" in workflow
+    assert 'CIBUILDWHEEL_VERSION: "3.3.1"' in workflow
+    assert 'cibuildwheel==${CIBUILDWHEEL_VERSION}' in workflow
+    assert "cibw${CIBUILDWHEEL_VERSION}" in workflow
+    assert "cibuildwheel==3.3.1" not in workflow
+    assert "python scripts/check_runtime_inventory.py" in workflow
+    assert "python scripts/check_staged_npm_binaries.py" in workflow
+    assert "Twine upload requires at least one .whl artifact" in workflow
+    assert "tags:" in workflow
+    assert "cargo fmt --all --check" in workflow
+    assert "cargo clippy --locked --workspace --all-targets -- -D warnings" in workflow
 
 
 @pytest.fixture
@@ -163,6 +175,32 @@ def test_ninja_rejects_unsupported_linux_architecture_before_downloading(ninja_s
     with pytest.raises(RuntimeError, match="Unsupported Ninja Linux architecture"):
         module.install_ninja("linux", "ppc64le")
     assert github_path.read_text(encoding="utf-8") == "existing-path\n"
+
+
+def test_bootstrap_vcpkg_fails_fast_when_submodule_is_missing(tmp_path):
+    script = tmp_path / "bootstrap_vcpkg.py"
+    script.write_text((ROOT / "bootstrap_vcpkg.py").read_text(encoding="utf-8"), encoding="utf-8")
+    result = subprocess.run(
+        [sys.executable, str(script)],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode != 0
+    assert "git submodule update --init --recursive" in result.stderr
+
+
+def test_runtime_inventory_lockfile_hash_matches_cargo_lock():
+    result = subprocess.run(
+        [sys.executable, str(ROOT / "scripts/check_runtime_inventory.py")],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "matches Cargo.lock" in result.stdout
 
 
 def test_ninja_rejects_wrong_version_before_exporting_path(ninja_setup, monkeypatch):

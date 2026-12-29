@@ -80,6 +80,11 @@ and publishing it. Initial support is float32 squared L2/cosine; HNSW options,
 types, files, and nontransactional behavior remain unchanged. See the
 [SQL/operational guide](<../doc/diskann.md>).
 
+DiskANN `memory_budget_bytes`, query `cache_bytes`, and related admission
+limits are planner estimates used to accept or reject work. They are not
+process RSS caps and do not bound SQLite pager cache, allocator overhead, or
+the host interpreter.
+
 Relevant modules: [diskann_store.rs](<src/diskann_store.rs>) and
 [diskann_deferred/](<src/diskann_deferred/>) for the Format 5 schema, canonical
 versions, fenced job helpers and published-generation query adapter;
@@ -140,7 +145,9 @@ vcpkg toolchain is unavailable, CMake fetches and bootstraps the exact revision 
 ### Prerequisites
 
 - The **latest stable Rust release**; [rust-toolchain.toml](<../rust-toolchain.toml>)
-  selects stable and includes rustfmt and Clippy.
+  selects the floating `stable` channel and includes rustfmt and Clippy. The
+  channel is intentionally unpinned so contributor and CI builds track current
+  stable rather than an older frozen toolchain.
 - C and C++17 compilers (MSVC with the dynamic CRT on Windows).
 - CMake >= 3.22, Ninja, Git and the vcpkg submodule.
 - Python 3.11 or newer with loadable SQLite extensions enabled, pytest and NumPy
@@ -220,8 +227,10 @@ cargo build --locked --release
 Supported triplet names follow vcpkg's architecture/platform names, optionally
 ending in `-release`. Windows MSVC uses static libraries with the dynamic CRT
 (`x64-windows-static-md` or `x64-windows-static-md-release`); Linux musl and GNU
-libc installations are kept distinct. Cross builds also need a compatible
-native compiler/linker and an installed Rust target; configure CMake/Cargo for
+libc installations are kept distinct. MinGW and musl mappings exist for
+contributor builds; official CI and release artifacts remain Linux GNU, Windows
+MSVC, and macOS arm64. Cross builds also need a compatible native
+compiler/linker and an installed Rust target; configure CMake/Cargo for
 the same architecture and runtime.
 
 The C++ shim enables standard exception unwinding on MSVC (`/EHsc`). Native
