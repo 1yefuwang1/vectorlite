@@ -394,7 +394,11 @@ this interface is for native C/Rust clients, not a raw-address Python workaround
 
 ## Maintenance on a worker connection
 
-Build steps are ordinary SQL, issued by your application. This worker helper runs
+Build steps are ordinary SQL, issued by your application. The Python package
+exports `status`, `control` and `publish`; the Node package exports the same
+helpers plus `packVector`. Those drivers wrap the fenced protocol below,
+including `index_cleanup_step`. Recover a lost candidate with `index_cancel` or
+`index_restart`. This worker helper runs
 the whole lifecycle for a **quiescent bulk load** - the application has finished
 writing before maintenance starts - and elects a no-op if the table is empty.
 Writes that land on another connection after the captured cutoff are valid and

@@ -5,6 +5,7 @@ import tempfile
 
 import numpy as np
 import vectorlite_py
+from vectorlite_py import pack_vector, publish, status
 
 """
 Quick start of vectorlite's experimental SQLite-backed DiskANN backend.
@@ -19,54 +20,10 @@ connection.
 DIM = 8
 NUM_ELEMENTS = 128
 TABLE = 'embeddings'
-BUILD_BUDGET = 128 * 1024 * 1024
 
 
 def vector(values):
-    return np.float32(values).tobytes()
-
-
-def status(conn):
-    value = conn.execute(
-        'select vectorlite_index_status(?, ?)', ('main', TABLE)).fetchone()[0]
-    return json.loads(value)
-
-
-def control(conn, operation, options=None):
-    conn.execute(
-        f'insert into {TABLE}(operation, path) values (?, ?)',
-        (operation, json.dumps({} if options is None else options)),
-    ).fetchall()
-
-
-def publish(conn, prepare=None):
-    # One autocommit statement per step. Never wrap this campaign in BEGIN.
-    control(conn, 'index_prepare', prepare)
-    job = status(conn)['current_job']
-    while job['phase'] == 0:
-        control(conn, 'index_snapshot_step', {
-            'job_id': job['job_id'], 'fence': job['fence'], 'max_records': 256,
-        })
-        job = status(conn)['current_job']
-    ids = {'job_id': job['job_id'], 'fence': job['fence']}
-    control(conn, 'index_claim_build', ids)
-    candidate = json.loads(conn.execute(
-        'select vectorlite_index_build(?, ?, ?)',
-        ('main', TABLE, json.dumps({
-            **ids, 'memory_budget_bytes': BUILD_BUDGET, 'workers': 1,
-        })),
-    ).fetchone()[0])
-    options = {**ids, 'candidate_token': candidate['candidate_token'],
-               'max_records': 256}
-    for phase, operation in [(2, 'index_import_step'),
-                             (3, 'index_validate_step')]:
-        while status(conn)['current_job']['phase'] == phase:
-            control(conn, operation, options)
-    control(conn, 'index_publish', {
-        **ids, 'candidate_token': candidate['candidate_token'],
-    })
-    control(conn, 'index_cleanup_step')
-    return candidate
+    return pack_vector(values)
 
 
 vectorlite_path = os.environ.get("VECTORLITE_PATH", vectorlite_py.vectorlite_path())
@@ -92,15 +49,15 @@ with tempfile.TemporaryDirectory() as directory:
             f'insert into {TABLE}(rowid, embedding) values (?, ?)',
             [(i, vector(data[i])) for i in range(NUM_ELEMENTS)])
 
-        print('Before publication:', status(conn))
+        print('Before publication:', status(conn, TABLE))
         print('Search before publication:', cursor.execute(
             f'select rowid from {TABLE} '
             f'where knn_search(embedding, knn_param(?, 5))',
             (vector(np.ones(DIM)),)).fetchall())
 
-        candidate = publish(conn)
+        candidate = publish(conn, TABLE)
         print(f'Published {candidate["population"]} vectors '
-              f'in generation {status(conn)["published_generation"]}')
+              f'in generation {status(conn, TABLE)["published_generation"]}')
         print('Nearest 5:', cursor.execute(
             f'select rowid, distance from {TABLE} '
             f'where knn_search(embedding, knn_param(?, 5))',
@@ -127,9 +84,9 @@ with tempfile.TemporaryDirectory() as directory:
         updated = vector(np.full(DIM, 0.25))
         cursor.execute(
             f'update {TABLE} set embedding = ? where rowid = 0', (updated,))
-        print('Pending rows after update:', status(conn)['pending_count'])
-        publish(conn, prepare={'quantization': 'none'})
-        print('Published configuration:', status(conn)['published_config'])
+        print('Pending rows after update:', status(conn, TABLE)['pending_count'])
+        publish(conn, TABLE, prepare={'quantization': 'none'})
+        print('Published configuration:', status(conn, TABLE)['published_config'])
         print('Nearest row after update:', cursor.execute(
             f'select rowid, distance from {TABLE} '
             f'where knn_search(embedding, knn_param(?, 1))',

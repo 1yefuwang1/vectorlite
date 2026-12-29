@@ -5,6 +5,7 @@ import tempfile
 
 import numpy as np
 import vectorlite_py
+from vectorlite_py import pack_vector, publish, status
 
 """
 Explicit DiskANN maintenance for a file-backed SQLite database.
@@ -19,61 +20,20 @@ DIM = 8
 NUM_ELEMENTS = 64
 TABLE = 'vectors'
 SCHEMA = 'main'
-BUILD_BUDGET = 128 * 1024 * 1024
 
 
 def vector(values):
-    return np.float32(values).tobytes()
-
-
-def status(conn):
-    return json.loads(conn.execute(
-        'select vectorlite_index_status(?, ?)', (SCHEMA, TABLE)).fetchone()[0])
-
-
-def control(conn, operation, options=None):
-    conn.execute(
-        f'insert into {TABLE}(operation, path) values (?, ?)',
-        (operation, json.dumps({} if options is None else options)),
-    ).fetchall()
+    return pack_vector(values)
 
 
 def maintain(conn, prepare=None):
     print('publish: index_prepare', prepare or {})
-    control(conn, 'index_prepare', prepare)
-    job = status(conn)['current_job']
-    while job['phase'] == 0:
-        control(conn, 'index_snapshot_step', {
-            'job_id': job['job_id'], 'fence': job['fence'], 'max_records': 64,
-        })
-        job = status(conn)['current_job']
-        print('  snapshot phase:', job['phase'])
-
-    ids = {'job_id': job['job_id'], 'fence': job['fence']}
-    control(conn, 'index_claim_build', ids)
-    candidate = json.loads(conn.execute(
-        'select vectorlite_index_build(?, ?, ?)',
-        (SCHEMA, TABLE, json.dumps({
-            **ids, 'memory_budget_bytes': BUILD_BUDGET, 'workers': 1,
-        })),
-    ).fetchone()[0])
+    candidate = publish(
+        conn, TABLE, SCHEMA, prepare=prepare, max_records=64)
     print('  built candidate:',
           {key: candidate[key] for key in
            ('population', 'node_count', 'code_row_count', 'total_units')})
-
-    options = {**ids, 'candidate_token': candidate['candidate_token'],
-               'max_records': 64}
-    for phase, operation in [(2, 'index_import_step'),
-                             (3, 'index_validate_step')]:
-        while status(conn)['current_job']['phase'] == phase:
-            control(conn, operation, options)
-        print(f'  {operation} complete')
-
-    control(conn, 'index_publish', {
-        **ids, 'candidate_token': candidate['candidate_token'],
-    })
-    print('  published generation:', status(conn)['published_generation'])
-    control(conn, 'index_cleanup_step')
+    print('  published generation:', status(conn, TABLE, SCHEMA)['published_generation'])
     return candidate
 
 
@@ -99,10 +59,10 @@ with tempfile.TemporaryDirectory() as directory:
         cursor.executemany(
             f'insert into {TABLE}(rowid, embedding) values (?, ?)',
             [(i, vector(data[i])) for i in range(NUM_ELEMENTS)])
-        print('Pending rows:', status(conn)['pending_count'])
+        print('Pending rows:', status(conn, TABLE, SCHEMA)['pending_count'])
 
         maintain(conn)
-        print('Published configuration:', status(conn)['published_config'])
+        print('Published configuration:', status(conn, TABLE, SCHEMA)['published_config'])
         print('Nearest 3:', cursor.execute(
             f'select rowid, distance from {TABLE} '
             f'where knn_search(embedding, knn_param(?, 3, ?))',
@@ -112,7 +72,9 @@ with tempfile.TemporaryDirectory() as directory:
         # default, and this job does not re-ingest any canonical vectors.
         maintain(conn, prepare={'degree': 16, 'build_list_size': 32,
                                 'quantization': 'none'})
-        print('Tuned configuration:', status(conn)['published_config'])
-        print('Status:', status(conn))
+        print('Tuned configuration:', status(conn, TABLE, SCHEMA)['published_config'])
+        print('Status:', status(conn, TABLE, SCHEMA))
+        # A lost candidate is recovered with index_cancel or index_restart
+        # through the same control() helper, then a fresh publish().
     finally:
         conn.close()

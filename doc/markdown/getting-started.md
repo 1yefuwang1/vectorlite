@@ -58,6 +58,7 @@ print(f'vector at rowid 1234: {result[0]}')
 # Find 10 approximate nearest neighbors of data[0] and there distances from data[0].
 # knn_search() is used to tell vectorlite to do a vector search.
 # knn_param(V, K, ef) is used to pass the query vector V, the number of nearest neighbors K to find and an optional ef parameter to tune the performance of the search.
+# The optional third argument is INTEGER ef for HNSW and TEXT JSON for DiskANN; dispatch is by SQLite type.
 # If ef is not specified, it defaults to 10. An explicit ef applies only to that query.
 # For more info on ef, see https://github.com/nmslib/hnswlib/blob/v0.8.0/ALGO_PARAMS.md
 result = cursor.execute('select rowid, distance from my_table where knn_search(my_embedding, knn_param(?, 10))', [data[0].tobytes()]).fetchall()
@@ -72,7 +73,7 @@ conn.close()
 
 ```
 
-More examples can be found in the [examples](https://github.com/1yefuwang1/vectorlite/tree/main/examples) folder. For persistence, issue explicit `INSERT INTO <table>(operation, path) VALUES('save'|'load', ...)` commands from application SQL. New saves have a versioned schema descriptor; raw legacy files use the receiving table's declared schema. See the [API reference](<api.md>) for details.
+More examples can be found in the [examples](https://github.com/1yefuwang1/vectorlite/tree/main/examples) folder. For persistence, issue explicit `INSERT INTO <table>(operation, path) VALUES('save'|'load', ...)` commands from application SQL in autocommit mode. HNSW mutations are nontransactional: `ROLLBACK` does not restore the in-memory graph. New saves have a versioned schema descriptor; raw legacy files use the receiving table's declared schema. Hidden `operation` and `path` columns read as NULL. See the [API reference](<api.md>) for details.
 
 **Breaking change for existing users:** the third file-path argument to `CREATE VIRTUAL TABLE` has been removed, along with automatic loading and saving. Remove that argument and explicitly `load` an existing index after creating the table. **Save changes before closing the connection**; otherwise, the in-memory changes are lost. See the [persistence migration guide](<api.md#breaking-change-explicit-index-persistence>) for before/after SQL and existing-database considerations.
 
@@ -89,6 +90,7 @@ import json
 import sqlite3
 import numpy as np
 import vectorlite_py
+from vectorlite_py import pack_vector, publish
 
 conn = sqlite3.connect('vectors.db', isolation_level=None)
 conn.enable_load_extension(True)
@@ -100,37 +102,18 @@ cur.execute(
 data = np.float32(np.random.default_rng(1).random((64, 8)))
 cur.executemany(
     'insert into embeddings(rowid, embedding) values (?, ?)',
-    [(i, data[i].tobytes()) for i in range(64)])
+    [(i, pack_vector(data[i])) for i in range(64)])
 
 # Ingest is canonical; publish a graph generation before querying.
-control = lambda operation, options={}: cur.execute(
-    'insert into embeddings(operation,path) values (?,?)',
-    (operation, json.dumps(options))).fetchall()
-status = lambda: json.loads(cur.execute(
-    "select vectorlite_index_status('main','embeddings')").fetchone()[0])
-
-control('index_prepare')
-job = status()['current_job']
-while job['phase'] == 0:
-    control('index_snapshot_step', {
-        'job_id': job['job_id'], 'fence': job['fence'], 'max_records': 256})
-    job = status()['current_job']
-ids = {'job_id': job['job_id'], 'fence': job['fence']}
-control('index_claim_build', ids)
-candidate = json.loads(cur.execute(
-    "select vectorlite_index_build('main','embeddings',?)",
-    (json.dumps({**ids, 'memory_budget_bytes': 134217728}),)).fetchone()[0])
-step = {**ids, 'candidate_token': candidate['candidate_token'], 'max_records': 256}
-for phase, operation in ((2, 'index_import_step'), (3, 'index_validate_step')):
-    while status()['current_job']['phase'] == phase:
-        control(operation, step)
-control('index_publish', {**ids,
-                          'candidate_token': candidate['candidate_token']})
+# publish() runs index_prepare, snapshot, build, import, validate, publish
+# and index_cleanup_step. Recover a lost candidate with index_cancel or
+# index_restart. Run maintenance in autocommit; do not wrap it in BEGIN.
+publish(conn, table='embeddings')
 
 print(cur.execute(
     'select rowid, distance from embeddings '
     'where knn_search(embedding, knn_param(?, 5, ?))',
-    (data[0].tobytes(), json.dumps({'search_list_size': 100}))).fetchall())
+    (pack_vector(data[0]), json.dumps({'search_list_size': 100}))).fetchall())
 ```
 
 See [examples/diskann.py](https://github.com/1yefuwang1/vectorlite/blob/main/examples/diskann.py)

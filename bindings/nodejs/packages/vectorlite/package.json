@@ -8,7 +8,8 @@
     "LICENSE"
   ],
   "scripts": {
-    "test": "npm run test:platforms && node --test test/notices.test.js && npm run test:node-sqlite",
+    "test": "npm run test:helpers && npm run test:platforms && node --test test/notices.test.js && npm run test:node-sqlite",
+    "test:helpers": "node --test test/helpers.test.js",
     "test:platforms": "node --test test/platforms.test.js",
     "test:node-sqlite": "node --test test/node_sqlite.test.js test/diskann.test.js"
   },
