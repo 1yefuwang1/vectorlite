@@ -22,6 +22,7 @@ STAMP_PATHS = [
     Path("Cargo.lock"),
     Path("bindings/nodejs/packages/vectorlite/package.json"),
     Path("bindings/nodejs/packages/vectorlite-darwin-arm64/package.json"),
+    Path("bindings/nodejs/packages/vectorlite-linux-arm64/package.json"),
     Path("bindings/nodejs/packages/vectorlite-linux-x64/package.json"),
     Path("bindings/nodejs/packages/vectorlite-win32-x64/package.json"),
 ]
@@ -89,6 +90,11 @@ def test_stamp_keeps_cmake_version_numeric_and_check_version_accepts_nightlies(t
     main_pkg = json.loads((tmp_path / "bindings/nodejs/packages/vectorlite/package.json").read_text())
     assert main_pkg["version"] == "0.3.0-nightly.20261229"
     assert set(main_pkg["optionalDependencies"].values()) == {"0.3.0-nightly.20261229"}
+    assert "@1yefuwang1/vectorlite-linux-arm64" in main_pkg["optionalDependencies"]
+    linux_arm64 = json.loads(
+        (tmp_path / "bindings/nodejs/packages/vectorlite-linux-arm64/package.json").read_text()
+    )
+    assert linux_arm64["version"] == "0.3.0-nightly.20261229"
     result = subprocess.run(
         [sys.executable, str(ROOT / "scripts/check_version.py"), "--root", str(tmp_path)],
         capture_output=True,
@@ -167,5 +173,8 @@ def test_nightly_workflow_never_publishes_from_prs_or_latest():
     assert "--prerelease" in workflow
     assert "github.repository == '1yefuwang1/vectorlite'" in workflow
     assert "refs/heads/main" in workflow
+    assert "ubuntu-24.04-arm" in workflow
+    assert "aarch64-unknown-linux-gnu" in workflow
+    assert "vectorlite-linux-arm64" in workflow
     ci = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
     assert "nightly" not in ci

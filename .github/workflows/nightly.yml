@@ -82,6 +82,11 @@ jobs:
             vcpkg_triplet: x64-linux-release
             wheel_arch: x86_64
             node_package: vectorlite-linux-x64
+          - os: ubuntu-24.04-arm
+            rust_target: aarch64-unknown-linux-gnu
+            vcpkg_triplet: arm64-linux-release
+            wheel_arch: aarch64
+            node_package: vectorlite-linux-arm64
           - os: windows-latest
             rust_target: x86_64-pc-windows-msvc
             vcpkg_triplet: x64-windows-static-md-release
@@ -196,9 +201,9 @@ jobs:
             ${{ env.WHEEL_CARGO_CACHE }}/registry/cache
             ${{ env.WHEEL_CARGO_CACHE }}/git/db
             ${{ env.WHEEL_CARGO_CACHE }}/target
-          key: cargo-wheel-linux-manylinux_2_28-${{ steps.wheel_rust_abi.outputs.id }}-${{ hashFiles('Cargo.lock') }}
+          key: cargo-wheel-linux-manylinux_2_28-${{ matrix.wheel_arch }}-${{ steps.wheel_rust_abi.outputs.id }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
-            cargo-wheel-linux-manylinux_2_28-${{ steps.wheel_rust_abi.outputs.id }}-
+            cargo-wheel-linux-manylinux_2_28-${{ matrix.wheel_arch }}-${{ steps.wheel_rust_abi.outputs.id }}-
 
       - name: Cache Cargo registry and target directory (macOS/Windows wheel)
         if: runner.os != 'Linux'
@@ -239,12 +244,12 @@ jobs:
         with:
           cache-suffix: hnswlib-no-native-v1
 
-      - name: Set up Python 3.14 test environment
+      - name: Set up Python 3.11 test environment
         shell: bash
         run: |
           ws="$(pwd)"
-          uv python install 3.14
-          uv venv --python 3.14 "${ws}/.venv-test"
+          uv python install 3.11
+          uv venv --python 3.11 "${ws}/.venv-test"
           if [ -f "${ws}/.venv-test/bin/python" ]; then
             echo "TEST_PYTHON=${ws}/.venv-test/bin/python" >> "$GITHUB_ENV"
           else
@@ -343,6 +348,7 @@ jobs:
             echo "Error: no nightly wheels were downloaded"
             exit 1
           fi
+          found_linux_aarch64=0
           for wheel in "${wheels[@]}"; do
             echo "Found $wheel"
             case "$(basename "$wheel")" in
@@ -352,7 +358,14 @@ jobs:
                 exit 1
                 ;;
             esac
+            case "$(basename "$wheel")" in
+              *manylinux*aarch64.whl) found_linux_aarch64=1 ;;
+            esac
           done
+          if [ "$found_linux_aarch64" -ne 1 ]; then
+            echo "Error: missing Linux aarch64 nightly wheel"
+            exit 1
+          fi
 
       - name: Upload wheels to PyPI as a .dev prerelease
         env:
