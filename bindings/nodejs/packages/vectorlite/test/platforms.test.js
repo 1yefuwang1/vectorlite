@@ -11,6 +11,7 @@ const resolverPath = path.join(__dirname, '../src/index.js');
 const resolverSource = fs.readFileSync(resolverPath, 'utf8');
 const supportedPlatforms = [
     { platform: 'linux', arch: 'x64', packageName: 'vectorlite-linux-x64' },
+    { platform: 'linux', arch: 'arm64', packageName: 'vectorlite-linux-arm64' },
     { platform: 'win32', arch: 'x64', packageName: 'vectorlite-win32-x64' },
     { platform: 'darwin', arch: 'arm64', packageName: 'vectorlite-darwin-arm64' },
 ];
@@ -50,7 +51,6 @@ for (const { platform, arch, packageName } of supportedPlatforms) {
 
 for (const [platform, arch] of [
     ['darwin', 'x64'],
-    ['linux', 'arm64'],
     ['win32', 'arm64'],
 ]) {
     test(`rejects ${platform}-${arch} before requiring a platform package`, () => {

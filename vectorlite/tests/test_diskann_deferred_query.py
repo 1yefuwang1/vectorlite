@@ -9646,7 +9646,7 @@ def test_warm_filtered_unquantized_query_never_loads_or_pins_rowid_map():
             k=10,
             l=40,
             project=True,
-            filter_sql=f"AND rowid IN ({",".join(str(i) for i in ids)})",
+            filter_sql="AND rowid IN ({})".format(",".join(str(i) for i in ids)),
         )
         after_cold = _debug_counters(*counters)
         warm_before = _debug_counters(*counters)
@@ -9656,7 +9656,7 @@ def test_warm_filtered_unquantized_query_never_loads_or_pins_rowid_map():
             k=10,
             l=40,
             project=True,
-            filter_sql=f"AND rowid IN ({",".join(str(i) for i in ids)})",
+            filter_sql="AND rowid IN ({})".format(",".join(str(i) for i in ids)),
         )
         warm_after = _debug_counters(*counters)
         assert _rows_signature(cold, True) == _rows_signature(warm, True)
@@ -9679,7 +9679,7 @@ def test_warm_filtered_unquantized_query_never_loads_or_pins_rowid_map():
             k=10,
             l=40,
             project=True,
-            filter_sql=f"AND rowid IN ({",".join(str(i) for i in ids)})",
+            filter_sql="AND rowid IN ({})".format(",".join(str(i) for i in ids)),
         )
         assert _rows_signature(uncached, True) == _rows_signature(cold, True)
     finally:

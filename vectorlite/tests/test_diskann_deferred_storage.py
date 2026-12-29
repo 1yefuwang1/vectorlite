@@ -311,7 +311,13 @@ def test_transaction_savepoint_and_outer_rollback(db, action):
 def test_late_nested_failure_rolls_whole_carrier_back(db, action, raise_kind):
     insert(db, 7)
     before = snapshot(db)
-    db.execute(f"CREATE TRIGGER late BEFORE UPDATE ON v_diskann_meta BEGIN SELECT RAISE({raise_kind}{'' if raise_kind == 'IGNORE' else ", 'original late SQL error'"}); END")
+    raise_args = "" if raise_kind == "IGNORE" else ", 'original late SQL error'"
+    db.execute(
+        "CREATE TRIGGER late BEFORE UPDATE ON v_diskann_meta BEGIN SELECT RAISE("
+        + raise_kind
+        + raise_args
+        + "); END"
+    )
     with pytest.raises(sqlite3.DatabaseError) as error:
         if action == "insert":
             insert(db, 8)

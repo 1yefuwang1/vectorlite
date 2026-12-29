@@ -2,7 +2,7 @@
 ![PyPI - Version](https://img.shields.io/pypi/v/vectorlite-py)
 
 # Overview
-Vectorlite is a [Runtime-loadable extension](https://www.sqlite.org/loadext.html) for SQLite that enables fast vector search based on [hnswlib](https://github.com/nmslib/hnswlib) and works on Linux x64, Windows x64 and macOS Apple Silicon (arm64). It provides fast vector search capabilities with a SQL interface and runs on every language with a SQLite driver.
+Vectorlite is a [Runtime-loadable extension](https://www.sqlite.org/loadext.html) for SQLite that enables fast vector search based on [hnswlib](https://github.com/nmslib/hnswlib) and works on Linux x64, Linux aarch64, Windows x64 and macOS Apple Silicon (arm64). It provides fast vector search capabilities with a SQL interface and runs on every language with a SQLite driver.
 
 **Rust is the main and only extension implementation.** The Cargo crate owns the SQLite virtual table, scalar functions, parsers, registry and index policy. Native C++ is retained only for hnswlib, Google Highway SIMD operations, and their thin C ABI shim; the ops tests and benchmarks remain native. CMake and scikit-build-core invoke Cargo for normal source and wheel builds. Public package names and `vectorlite.so` / `vectorlite.dylib` / `vectorlite.dll` filenames are unchanged. The Cargo workspace uses root [Cargo.toml](<Cargo.toml>) and [Cargo.lock](<Cargo.lock>); Rust sources and retained native ops live under `vectorlite/`. See the [architecture and contributor guide](<vectorlite/README.md>).
 
@@ -32,7 +32,7 @@ select rowid, distance from my_table where knn_search(my_embedding, knn_param(ve
 
 ```
 
-Official releases and CI support Linux x64, Windows x64 and macOS Apple Silicon (arm64) only. Python wheels and npm packages are provided for these platforms; the macOS arm64 wheel requires macOS 11.0 or newer. Intel macOS is not supported. Install with:
+Official releases and CI support Linux x64, Linux aarch64, Windows x64 and macOS Apple Silicon (arm64). Python wheels and npm packages are provided for these platforms; the macOS arm64 wheel requires macOS 11.0 or newer. Intel macOS is not supported. Install with:
 ```shell
 # For python
 pip install vectorlite-py
@@ -44,7 +44,7 @@ For other languages, `vectorlite.[so|dll|dylib]` can be extracted from the wheel
 Vectorlite is currently in beta. There could be breaking changes.
 ## Highlights
 1. Fast ANN(approximate nearest neighbors) search backed by [hnswlib](https://github.com/nmslib/hnswlib). Vector query is significantly faster than similar projects like [sqlite-vec](https://github.com/asg017/sqlite-vec) and [sqlite-vss](https://github.com/asg017/sqlite-vss). Please see benchmark [below](https://github.com/1yefuwang1/vectorlite?tab=readme-ov-file#benchmark).
-2. Works on Linux x64, Windows x64 and macOS Apple Silicon (arm64).
+2. Works on Linux x64, Linux aarch64, Windows x64 and macOS Apple Silicon (arm64).
 3. A fast and portable SIMD accelerated vector distance implementation using Google's [highway](https://github.com/google/highway) library. On my PC(i5-12600KF with AVX2 support), vectorlite's implementation is 1.5x-3x faster than hnswlib's when dealing vectors with dimension >= 256.
 4. Supports all vector distance types provided by hnswlib: l2(squared l2), cosine, ip(inner product. I do not recomend you to use it though). For more info please check [hnswlib's doc](https://github.com/nmslib/hnswlib/tree/v0.8.0?tab=readme-ov-file#supported-distances).
 3. Full control over [HNSW parameters](https://github.com/nmslib/hnswlib/blob/v0.8.0/ALGO_PARAMS.md) for performance tuning. Please check [this example](https://github.com/1yefuwang1/vectorlite/blob/main/examples/hnsw_param.py).
@@ -489,7 +489,7 @@ The quickest way to get started is to install vectorlite using python.
 # Note: vectorlite-py not vectorlite. vectorlite is another project.
 pip install vectorlite-py numpy
 ```
-Use a Python build with loadable SQLite extensions enabled. Vectorlite requires SQLite >= 3.20; rowid lookups and metadata filtering require SQLite >= 3.38. Python 3.14 with a recent bundled SQLite is recommended. On SQLite >= 3.31, access vectorlite tables directly from application SQL, not through views or triggers.
+Use a Python build with loadable SQLite extensions enabled. Vectorlite requires Python >= 3.11 and SQLite >= 3.20; rowid lookups and metadata filtering require SQLite >= 3.38. Python 3.11 or newer with a recent bundled SQLite is recommended. On SQLite >= 3.31, access vectorlite tables directly from application SQL, not through views or triggers.
 Below is a minimal example of using vectorlite. It can also be found in the examples folder.
 
 ```python
@@ -561,7 +561,7 @@ The source build uses **CMake -> Cargo** for the extension library and retains C
 2. CMake >= 3.22 and Ninja.
 3. C and C++ compilers in PATH with C++17 support (MSVC on Windows).
 4. Git and the initialized vcpkg submodule. CMake configuration installs hnswlib and Highway; `BUILD_TESTING=ON` selects the vcpkg `tests` feature for Google Test and SQLite headers/ABI checks. Wheel builds do not require those test dependencies.
-5. Python 3.14 or newer with loadable SQLite extensions enabled, plus pytest and NumPy, to run integration tests.
+5. Python 3.11 or newer with loadable SQLite extensions enabled, plus pytest and NumPy, to run integration tests.
 
 ## Build
 ### Build and test the SQLite extension
@@ -631,7 +631,7 @@ select rowid, distance from my_table where knn_search(my_embedding, knn_param(ve
 3. ~~SIMD is only enabled on x86 platforms. Because the default implementation in hnswlib doesn't support SIMD on ARM. Vectorlite is 3x-4x slower on MacOS-ARM than MacOS-x64. I plan to improve it in the future.~~
 4. rowid in sqlite3 is of type int64_t and can be negative. However, rowid in a vectorlite table should be in this range `[0, min(max value of size_t, max value of int64_t)]`. The reason is rowid is used as `labeltype` in hnsw index, which has type `size_t`(usually 32-bit or 64-bit depending on the platform).
 5. HNSW mutations do not support transactions. DiskANN vectors/graph support SQLite transactions and savepoints; see the [DiskANN guide](<doc/diskann.md#transactions-and-persistence>).
-6. Metadata filter(rowid filter) requires sqlite3 >= 3.38. Python 3.14's built-in `sqlite3` module bundles SQLite 3.50.4 (>= 3.38) to use it. knn_search() without rowid fitler still works for old sqlite3.
+6. Metadata filter(rowid filter) requires sqlite3 >= 3.38. Python 3.11's built-in `sqlite3` module typically bundles SQLite 3.39 or newer (>= 3.38); confirm the interpreter's SQLite version before relying on the filter. knn_search() without rowid fitler still works for old sqlite3.
 7. HNSW is held in memory; the SQLite-backed DiskANN alternative fetches records lazily from disk in a file-backed database.
 8. In HNSW, deleting a row only marks the vector as deleted and doesn't free the memory. The vector will not be included in later queries. However, if another vector is inserted with the same rowid, the memory will be reused.
 9. A vectorlite table can only have one vector column.

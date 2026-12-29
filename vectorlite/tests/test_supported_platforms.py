@@ -1,4 +1,4 @@
-"""Keep release targets limited to Linux x64, Windows x64, and macOS arm64."""
+"""Keep release targets limited to Linux x64/aarch64, Windows x64, and macOS arm64."""
 
 from collections import Counter
 from fnmatch import fnmatchcase
@@ -17,6 +17,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[2]
 PLATFORMS = {
     "linux-x64": ("manylinux_2_28_x86_64", "vectorlite-linux-x64", "vectorlite.so"),
+    "linux-arm64": ("manylinux_2_28_aarch64", "vectorlite-linux-arm64", "vectorlite.so"),
     "win32-x64": ("win_amd64", "vectorlite-win32-x64", "vectorlite.dll"),
     "darwin-arm64": ("macosx_11_0_arm64", "vectorlite-darwin-arm64", "vectorlite.dylib"),
 }
@@ -26,9 +27,15 @@ def test_ci_native_and_wheel_matrices_cover_only_supported_targets():
     workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
     runners = re.findall(r"^\s+- os:\s+(\S+)\s*$", workflow, re.MULTILINE)
     targets = re.findall(r"^\s+rust_target:\s+(\S+)\s*$", workflow, re.MULTILINE)
-    assert Counter(runners) == {"ubuntu-latest": 2, "windows-latest": 2, "macos-15": 2}
+    assert Counter(runners) == {
+        "ubuntu-latest": 2,
+        "ubuntu-24.04-arm": 2,
+        "windows-latest": 2,
+        "macos-15": 2,
+    }
     assert Counter(targets) == {
         "x86_64-unknown-linux-gnu": 2,
+        "aarch64-unknown-linux-gnu": 2,
         "x86_64-pc-windows-msvc": 2,
         "aarch64-apple-darwin": 2,
     }
@@ -41,9 +48,12 @@ def test_cibuildwheel_excludes_intel_and_universal_macos_wheels():
     wheels = configuration["tool"]["cibuildwheel"]
     assert wheels["macos"]["archs"] == ["arm64"]
     assert wheels["macos"]["environment"]["MACOSX_DEPLOYMENT_TARGET"] == "11.0"
+    assert wheels["linux"]["archs"] == ["auto"]
+    assert wheels["linux"]["manylinux-aarch64-image"] == "manylinux_2_28"
     for identifier in ["cp314-macosx_x86_64", "cp314-macosx_universal2"]:
         assert any(fnmatchcase(identifier, pattern) for pattern in wheels["skip"])
     assert not any(fnmatchcase("cp314-macosx_arm64", pattern) for pattern in wheels["skip"])
+    assert configuration["project"]["requires-python"] == ">=3.11"
 
 
 def platform_payload(platform):
@@ -109,7 +119,7 @@ def extract_wheels(root):
     )
 
 
-def test_extract_wheels_requires_only_the_three_supported_platforms(release_staging):
+def test_extract_wheels_requires_only_the_supported_platforms(release_staging):
     root, destinations = release_staging()
     result = extract_wheels(root)
     assert result.returncode == 0, result.stdout + result.stderr

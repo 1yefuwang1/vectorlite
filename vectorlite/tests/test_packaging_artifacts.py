@@ -210,7 +210,7 @@ def test_upstream_provenance_and_own_npm_license_remain_distinct():
         if package["name"] == "diskann":
             assert package["checksum"] == provenance["upstream_core_archive_sha256"]
     assert not (ROOT / "third_party/diskann-0.60.0/vendor").exists()
-    for package in ("vectorlite", "vectorlite-linux-x64", "vectorlite-win32-x64", "vectorlite-darwin-arm64"):
+    for package in ("vectorlite", "vectorlite-linux-x64", "vectorlite-linux-arm64", "vectorlite-win32-x64", "vectorlite-darwin-arm64"):
         directory = ROOT / "bindings/nodejs/packages" / package
         manifest = json.loads((directory / "package.json").read_text())
         assert manifest["license"] == "Apache-2.0"
@@ -236,7 +236,8 @@ def test_runtime_inventory_is_registry_only_and_retains_every_exact_notice():
     assert manifest["cargo_lock_sha256"] == hashlib.sha256((ROOT / "Cargo.lock").read_bytes()).hexdigest()
     assert manifest["unresolved_notice_gaps"] == []
     assert set(manifest["target_triples"]) == {
-        "x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc", "aarch64-apple-darwin",
+        "x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu",
+        "x86_64-pc-windows-msvc", "aarch64-apple-darwin",
     }
     packages = {package["name"]: package for package in manifest["packages"]}
     assert len(packages) == 65
@@ -274,7 +275,9 @@ def test_runtime_inventory_is_registry_only_and_retains_every_exact_notice():
     assert packages["rustix"]["declared_spdx"] == "Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT"
     assert packages["memchr"]["declared_spdx"] == "Unlicense OR MIT"
     assert packages["windows-sys"]["targets"] == ["x86_64-pc-windows-msvc"]
-    assert packages["linux-raw-sys"]["targets"] == ["x86_64-unknown-linux-gnu"]
+    assert packages["linux-raw-sys"]["targets"] == [
+        "aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu",
+    ]
     assert packages["libm"]["declared_spdx"] == "MIT"
     libm_notice = (bundle / "crates/libm-0.2.16/SOURCE_NOTICES.txt").read_text()
     assert "Sun Microsystems" in libm_notice

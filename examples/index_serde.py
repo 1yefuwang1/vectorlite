@@ -93,7 +93,7 @@ print(f'time taken for calculating recall rate with ef=32: {time_taken} seconds'
 
 
 # Optionally, rowid can be filtered using 'rowid in (...)'. The rowid filter is pushed down to HNSW index and is efficient.
-# Note: 'rowid in (...)' requires sqlite3 version >= 3.38.0, which Python 3.14's built-in sqlite3 module satisfies.
+# Note: 'rowid in (...)' requires sqlite3 version >= 3.38.0, which Python 3.11+'s built-in sqlite3 module typically satisfies.
 cur.execute(f'select rowid, distance from x where knn_search(my_embedding, knn_param(?, ?)) and rowid in (0, 1)', (data[0].tobytes(), 10))
 print(cur.fetchall())
 

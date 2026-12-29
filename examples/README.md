@@ -1,5 +1,5 @@
 # Instructions
-1. Run `pip3 install -r requirements.txt`. Vectorlite's metadata(rowid) filter feature requires sqlite3 version >= 3.38. Python 3.14's built-in `sqlite3` module bundles SQLite 3.50.4 (>= 3.38), so no extra driver is needed.
+1. Run `pip3 install -r requirements.txt`. Vectorlite's metadata(rowid) filter feature requires sqlite3 version >= 3.38. Python 3.11 or newer with a recent built-in `sqlite3` module typically satisfies that floor; confirm `sqlite3.sqlite_version` if the interpreter is unusual.
 2. Install vectorlite with `pip3 install vectorlite-py` (or build it from this repository).
 3. Run any example from the repository root, for example `python3 examples/diskann.py`.
 

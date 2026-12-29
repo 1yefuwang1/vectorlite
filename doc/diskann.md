@@ -1612,7 +1612,7 @@ for the complete list of behaviours reachable only by bypassing the API.
 
 ## Platforms and validation
 
-The release targets remain Linux x64, Windows x64, and macOS arm64 ≥11. Native
+The release targets remain Linux x64, Linux aarch64, Windows x64, and macOS arm64 ≥11. Native
 macOS dependencies must be built with the pinned deployment floor, not merely
 relinked into a dylib tagged 11.0. CI/package checks inspect the resulting native
 artifacts and notices. Tests on a current macOS host are not evidence of execution

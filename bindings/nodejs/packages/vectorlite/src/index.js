@@ -3,6 +3,7 @@ const os = require('os');
 const supportedPlatformsAndArchs = {
     'darwin-arm64': '@1yefuwang1/vectorlite-darwin-arm64',
     'linux-x64': '@1yefuwang1/vectorlite-linux-x64',
+    'linux-arm64': '@1yefuwang1/vectorlite-linux-arm64',
     'win32-x64': '@1yefuwang1/vectorlite-win32-x64',
 };
 

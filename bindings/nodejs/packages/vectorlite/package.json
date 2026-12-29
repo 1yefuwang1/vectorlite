@@ -25,6 +25,7 @@
   },
   "optionalDependencies": {
     "@1yefuwang1/vectorlite-darwin-arm64": "0.3.0",
+    "@1yefuwang1/vectorlite-linux-arm64": "0.3.0",
     "@1yefuwang1/vectorlite-linux-x64": "0.3.0",
     "@1yefuwang1/vectorlite-win32-x64": "0.3.0"
   }
