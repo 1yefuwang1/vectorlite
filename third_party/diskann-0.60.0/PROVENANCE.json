@@ -22,5 +22,5 @@
   },
   "distribution": "Unmodified exact-version official crates.io dependencies; Cargo.lock records registry checksums. No algorithm/provider source vendoring, dependency patch, fork or private-helper copy.",
   "upstream_core_archive_sha256": "ec463e5bfd1c0e6c850c607b7013ca13710103e92a0dcd4ca29419eaa176941e",
-  "notes": "Only upstream license/notice/provenance text is retained here. Native OneShot uses public full-precision provider/scalar-insert/prune APIs. This component record is not a complete transitive dependency audit; refresh rust-runtime inventory for the final resolved tree. Extension Apache-2.0 license unchanged."
+  "notes": "Only upstream license/notice/provenance text is retained here. Native OneShot uses public full-precision provider/scalar-insert/prune APIs. This component record is not a complete transitive dependency audit; refresh rust-runtime inventory for the final resolved tree. Extension license is MIT OR Apache-2.0."
 }

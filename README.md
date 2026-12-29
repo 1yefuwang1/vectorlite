@@ -689,3 +689,6 @@ This project is greatly inspired by following projects
 - [sqlite-vss](https://github.com/asg017/sqlite-vss)
 - [hnsqlite](https://github.com/jiggy-ai/hnsqlite)
 - [ChromaDB](https://github.com/chroma-core/chroma)
+
+# License
+Vectorlite is dual-licensed under the MIT license and the Apache License, Version 2.0, at your option (`MIT OR Apache-2.0`). See [LICENSE](<LICENSE>), [LICENSE-MIT](<LICENSE-MIT>), and [LICENSE-APACHE](<LICENSE-APACHE>).

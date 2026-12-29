@@ -27,6 +27,8 @@ UPSTREAM_BLOBS = {
 }
 REQUIRED_NOTICES = {
     "LICENSE.txt",
+    "LICENSE-MIT.txt",
+    "LICENSE-APACHE.txt",
     "diskann-0.60.0/LICENSE.txt",
     "diskann-0.60.0/NOTICE.txt",
     "diskann-0.60.0/PROVENANCE.json",
@@ -34,6 +36,11 @@ REQUIRED_NOTICES = {
     "highway/LICENSE.txt",
     "rust-runtime/MANIFEST.json",
     "rust-runtime/README.md",
+}
+PROJECT_LICENSE_FILES = {
+    "LICENSE.txt": "LICENSE",
+    "LICENSE-MIT.txt": "LICENSE-MIT",
+    "LICENSE-APACHE.txt": "LICENSE-APACHE",
 }
 
 
@@ -159,8 +166,9 @@ def notice_payloads(archive):
         raise ValueError(f"Missing bundled notice files: {', '.join(sorted(missing))}")
     if any(not notices[name].strip() for name in REQUIRED_NOTICES):
         raise ValueError("Bundled notice file is empty")
-    if notices["LICENSE.txt"] != (ROOT / "LICENSE").read_bytes():
-        raise ValueError("Bundled project license differs from the unchanged Apache license")
+    for bundled, source in PROJECT_LICENSE_FILES.items():
+        if notices[bundled] != (ROOT / source).read_bytes():
+            raise ValueError(f"Bundled project license differs from {source}")
     for name in ("LICENSE.txt", "NOTICE.txt", "PROVENANCE.json"):
         key = f"diskann-{DISKANN_VERSION}/{name}"
         if notices[key] != (ROOT / "third_party" / f"diskann-{DISKANN_VERSION}" / name).read_bytes():

@@ -5,10 +5,12 @@
   "main": "src/index.js",
   "files": [
     "src",
-    "LICENSE"
+    "LICENSE",
+    "LICENSE-MIT",
+    "LICENSE-APACHE"
   ],
   "author": "1yefuwang1@gmail.com",
-  "license": "Apache-2.0",
+  "license": "(MIT OR Apache-2.0)",
   "description": "A fast and tunable vector search extension for SQLite",
   "keywords": [
     "sqlite3",

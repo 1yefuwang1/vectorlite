@@ -3,7 +3,7 @@ name = "vectorlite-sqlite-sys"
 version = "0.3.0"
 edition = "2021"
 description = "Pre-generated raw FFI bindings for the SQLite loadable-extension API (sqlite3ext.h)"
-license = "Apache-2.0"
+license = "MIT OR Apache-2.0"
 
 [lib]
 name = "vectorlite_sqlite_sys"

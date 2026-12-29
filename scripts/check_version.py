@@ -149,6 +149,54 @@ def check_nightly_versions(base: str, python_version: str, errors: list) -> None
         errors.append(f"  derived npm version '{npm_version}' is not a nightly SemVer")
 
 
+def check_license_metadata(errors: list) -> None:
+    cargo_license = "MIT OR Apache-2.0"
+    npm_license = "(MIT OR Apache-2.0)"
+    license_files = ("LICENSE", "LICENSE-MIT", "LICENSE-APACHE")
+
+    for manifest in [
+        ROOT / "Cargo.toml",
+        ROOT / "vectorlite" / "vectorlite-sqlite-sys" / "Cargo.toml",
+    ]:
+        check_file_regex(manifest, r'^license = "(.+)"', cargo_license, errors)
+
+    check_file_regex(
+        ROOT / "pyproject.toml",
+        r'^license = "(.+)"',
+        cargo_license,
+        errors,
+    )
+    check_file_regex(
+        ROOT / "vcpkg.json",
+        r'"license": "(.+)"',
+        cargo_license,
+        errors,
+    )
+
+    nodejs_dir = ROOT / "bindings" / "nodejs" / "packages"
+    for pkg_name in NODEJS_PACKAGES:
+        package_dir = nodejs_dir / pkg_name
+        manifest = json.loads((package_dir / "package.json").read_text())
+        actual = manifest.get("license", "")
+        if actual != npm_license:
+            errors.append(
+                f"  {package_dir / 'package.json'}: license '{actual}', expected '{npm_license}'"
+            )
+        files = set(manifest.get("files", []))
+        missing = [name for name in license_files if name not in files]
+        if missing:
+            errors.append(
+                f"  {package_dir / 'package.json'}: files omitted {', '.join(missing)}"
+            )
+        for name in license_files:
+            packaged = package_dir / name
+            source = ROOT / name
+            if not packaged.is_file():
+                errors.append(f"  {packaged}: missing")
+            elif packaged.read_bytes() != source.read_bytes():
+                errors.append(f"  {packaged}: differs from repository root {name}")
+
+
 def main() -> None:
     global ROOT
     if len(sys.argv) == 3 and sys.argv[1] == "--root":
@@ -172,13 +220,16 @@ def main() -> None:
             print(f"Nightly Python version: {pyproject_version}")
             check_nightly_versions(expected, pyproject_version, errors)
 
+    check_license_metadata(errors)
+
     if errors:
-        print("Version mismatches found:")
+        print("Version or license mismatches found:")
         for e in errors:
             print(e)
         sys.exit(1)
     else:
         print("All versions match.")
+        print("License metadata is MIT OR Apache-2.0.")
 
 
 if __name__ == "__main__":

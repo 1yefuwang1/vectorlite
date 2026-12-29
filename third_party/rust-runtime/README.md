@@ -4,7 +4,8 @@
 normal dependencies selected for Linux x64, Linux aarch64, Windows x64/MSVC, and macOS arm64
 by the locked default extension build. Build/development-only edges, proc-macro
 subtrees, and unused optional branches are excluded. The project/workspace
-Apache license and native Highway/hnswlib notices are packaged separately.
+MIT OR Apache-2.0 license files and native Highway/hnswlib notices are packaged
+separately.
 
 Every selected crate is an **unmodified exact-version official crates.io
 dependency**. Cargo.lock records the registry archive checksums; there is no

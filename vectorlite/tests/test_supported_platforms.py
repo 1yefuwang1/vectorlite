@@ -71,6 +71,8 @@ def write_wheel(root, tag, filename, payload):
     with zipfile.ZipFile(wheel, "w") as archive:
         archive.writestr(f"vectorlite_py/{filename}", payload)
         archive.writestr("vectorlite_py/licenses/LICENSE.txt", (ROOT / "LICENSE").read_bytes())
+        archive.writestr("vectorlite_py/licenses/LICENSE-MIT.txt", (ROOT / "LICENSE-MIT").read_bytes())
+        archive.writestr("vectorlite_py/licenses/LICENSE-APACHE.txt", (ROOT / "LICENSE-APACHE").read_bytes())
         for component in ("hnswlib", "highway"):
             archive.writestr(f"vectorlite_py/licenses/{component}/LICENSE.txt", (ROOT / "LICENSE").read_bytes())
         for notice in ("LICENSE.txt", "NOTICE.txt", "PROVENANCE.json"):
@@ -87,6 +89,8 @@ def release_staging(tmp_path):
         (tmp_path / "scripts").mkdir()
         shutil.copy2(ROOT / "scripts/check_macos_artifact.py", tmp_path / "scripts")
         shutil.copy2(ROOT / "LICENSE", tmp_path / "LICENSE")
+        shutil.copy2(ROOT / "LICENSE-MIT", tmp_path / "LICENSE-MIT")
+        shutil.copy2(ROOT / "LICENSE-APACHE", tmp_path / "LICENSE-APACHE")
         shutil.copytree(ROOT / "third_party/diskann-0.60.0", tmp_path / "third_party/diskann-0.60.0")
         shutil.copytree(ROOT / "third_party/rust-runtime", tmp_path / "third_party/rust-runtime")
         shutil.copy2(ROOT / "Cargo.lock", tmp_path / "Cargo.lock")
@@ -128,7 +132,8 @@ def test_extract_wheels_requires_only_the_supported_platforms(release_staging):
         notices = destination.parent / "licenses/diskann-0.60.0"
         for notice in ("LICENSE.txt", "NOTICE.txt", "PROVENANCE.json"):
             assert (notices / notice).read_bytes() == (ROOT / "third_party/diskann-0.60.0" / notice).read_bytes()
-        assert (destination.parent.parent / "LICENSE").read_bytes() == (ROOT / "LICENSE").read_bytes()
+        for name in ("LICENSE", "LICENSE-MIT", "LICENSE-APACHE"):
+            assert (destination.parent.parent / name).read_bytes() == (ROOT / name).read_bytes()
         runtime = ROOT / "third_party/rust-runtime"
         for path in runtime.rglob("*"):
             if path.is_file():

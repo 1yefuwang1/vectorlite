@@ -146,3 +146,7 @@ Notes for Node.js callers:
   constraints, `k`, and integer HNSW `ef` as `BigInt` when they are parameters
   (for example, `db.prepare('... WHERE rowid=?').run(1n)`). DiskANN's third
   `knn_param` argument is a JSON string.
+
+# License
+This package is dual-licensed under `MIT OR Apache-2.0`. See `LICENSE`,
+`LICENSE-MIT`, and `LICENSE-APACHE`.

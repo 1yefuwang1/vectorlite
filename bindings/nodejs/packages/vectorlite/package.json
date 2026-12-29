@@ -5,7 +5,9 @@
   "main": "src/index.js",
   "files": [
     "src",
-    "LICENSE"
+    "LICENSE",
+    "LICENSE-MIT",
+    "LICENSE-APACHE"
   ],
   "scripts": {
     "test": "npm run test:helpers && npm run test:platforms && node --test test/notices.test.js && npm run test:node-sqlite",
@@ -14,7 +16,7 @@
     "test:node-sqlite": "node --test test/node_sqlite.test.js test/diskann.test.js"
   },
   "author": "1yefuwang1@gmail.com",
-  "license": "Apache-2.0",
+  "license": "(MIT OR Apache-2.0)",
   "description": "A fast and tunable vector search extension for SQLite",
   "keywords": [
     "sqlite3",

@@ -2,7 +2,7 @@
   "name": "vectorlite",
   "version-string": "0.3.0",
   "description": "Rust SQLite extension with native HNSW and SIMD kernels",
-  "license": "Apache-2.0",
+  "license": "MIT OR Apache-2.0",
   "builtin-baseline": "0e54c56a29db185d784a3afeb864b8ca822c1866",
   "dependencies": [
     {

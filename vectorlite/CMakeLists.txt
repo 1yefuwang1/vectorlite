@@ -130,6 +130,10 @@ install(FILES "${PROJECT_SOURCE_DIR}/vectorlite/include/vectorlite_batch.h"
 # Use native copyrights from this exact selected triplet installation.
 install(FILES "${PROJECT_SOURCE_DIR}/LICENSE"
         DESTINATION vectorlite_py/licenses RENAME LICENSE.txt)
+install(FILES "${PROJECT_SOURCE_DIR}/LICENSE-MIT"
+        DESTINATION vectorlite_py/licenses RENAME LICENSE-MIT.txt)
+install(FILES "${PROJECT_SOURCE_DIR}/LICENSE-APACHE"
+        DESTINATION vectorlite_py/licenses RENAME LICENSE-APACHE.txt)
 set(_diskann_notices "${PROJECT_SOURCE_DIR}/third_party/diskann-0.60.0")
 install(FILES "${_diskann_notices}/LICENSE.txt"
               "${_diskann_notices}/NOTICE.txt"
