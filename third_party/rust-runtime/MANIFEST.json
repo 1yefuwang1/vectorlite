@@ -103,6 +103,9 @@
         "aarch64-apple-darwin": [
           "alloc"
         ],
+        "aarch64-unknown-linux-gnu": [
+          "alloc"
+        ],
         "x86_64-pc-windows-msvc": [
           "alloc"
         ],
@@ -112,6 +115,7 @@
       },
       "targets": [
         "aarch64-apple-darwin",
+        "aarch64-unknown-linux-gnu",
         "x86_64-pc-windows-msvc",
         "x86_64-unknown-linux-gnu"
       ],
@@ -154,6 +158,10 @@
           "default",
           "std"
         ],
+        "aarch64-unknown-linux-gnu": [
+          "default",
+          "std"
+        ],
         "x86_64-pc-windows-msvc": [
           "default",
           "std"
@@ -165,6 +173,7 @@
       },
       "targets": [
         "aarch64-apple-darwin",
+        "aarch64-unknown-linux-gnu",
         "x86_64-pc-windows-msvc",
         "x86_64-unknown-linux-gnu"
       ],
@@ -204,11 +213,13 @@
       "repository": "https://github.com/vorner/arc-swap",
       "resolved_features": {
         "aarch64-apple-darwin": [],
+        "aarch64-unknown-linux-gnu": [],
         "x86_64-pc-windows-msvc": [],
         "x86_64-unknown-linux-gnu": []
       },
       "targets": [
         "aarch64-apple-darwin",
+        "aarch64-unknown-linux-gnu",
         "x86_64-pc-windows-msvc",
         "x86_64-unknown-linux-gnu"
       ],
@@ -255,11 +266,13 @@
       "repository": "https://github.com/servo/bincode",
       "resolved_features": {
         "aarch64-apple-darwin": [],
+        "aarch64-unknown-linux-gnu": [],
         "x86_64-pc-windows-msvc": [],
         "x86_64-unknown-linux-gnu": []
       },
       "targets": [
         "aarch64-apple-darwin",
+        "aarch64-unknown-linux-gnu",
         "x86_64-pc-windows-msvc",
         "x86_64-unknown-linux-gnu"
       ],
@@ -313,12 +326,16 @@
         "aarch64-apple-darwin": [
           "std"
         ],
+        "aarch64-unknown-linux-gnu": [
+          "std"
+        ],
         "x86_64-unknown-linux-gnu": [
           "std"
         ]
       },
       "targets": [
         "aarch64-apple-darwin",
+        "aarch64-unknown-linux-gnu",
         "x86_64-unknown-linux-gnu"
       ],
       "vcs": {
@@ -357,11 +374,13 @@
       "repository": "https://github.com/RustCrypto/utils",
       "resolved_features": {
         "aarch64-apple-darwin": [],
+        "aarch64-unknown-linux-gnu": [],
         "x86_64-pc-windows-msvc": [],
         "x86_64-unknown-linux-gnu": []
       },
       "targets": [
         "aarch64-apple-darwin",
+        "aarch64-unknown-linux-gnu",
         "x86_64-pc-windows-msvc",
         "x86_64-unknown-linux-gnu"
       ],
@@ -411,6 +430,11 @@
           "derive",
           "must_cast"
         ],
+        "aarch64-unknown-linux-gnu": [
+          "bytemuck_derive",
+          "derive",
+          "must_cast"
+        ],
         "x86_64-pc-windows-msvc": [
           "bytemuck_derive",
           "derive",
@@ -424,6 +448,7 @@
       },
       "targets": [
         "aarch64-apple-darwin",
+        "aarch64-unknown-linux-gnu",
         "x86_64-pc-windows-msvc",
         "x86_64-unknown-linux-gnu"
       ],
@@ -472,6 +497,10 @@
           "default",
           "std"
         ],
+        "aarch64-unknown-linux-gnu": [
+          "default",
+          "std"
+        ],
         "x86_64-pc-windows-msvc": [
           "default",
           "std"
@@ -483,6 +512,7 @@
       },
       "targets": [
         "aarch64-apple-darwin",
+        "aarch64-unknown-linux-gnu",
         "x86_64-pc-windows-msvc",
         "x86_64-unknown-linux-gnu"
       ],
@@ -516,11 +546,13 @@
       "repository": "https://github.com/tokio-rs/bytes",
       "resolved_features": {
         "aarch64-apple-darwin": [],
+        "aarch64-unknown-linux-gnu": [],
         "x86_64-pc-windows-msvc": [],
         "x86_64-unknown-linux-gnu": []
       },
       "targets": [
         "aarch64-apple-darwin",
+        "aarch64-unknown-linux-gnu",
         "x86_64-pc-windows-msvc",
         "x86_64-unknown-linux-gnu"
       ],
@@ -560,11 +592,13 @@
       "repository": "https://github.com/rust-lang/cfg-if",
       "resolved_features": {
         "aarch64-apple-darwin": [],
+        "aarch64-unknown-linux-gnu": [],
         "x86_64-pc-windows-msvc": [],
         "x86_64-unknown-linux-gnu": []
       },
       "targets": [
         "aarch64-apple-darwin",
+        "aarch64-unknown-linux-gnu",
         "x86_64-pc-windows-msvc",
         "x86_64-unknown-linux-gnu"
       ],
@@ -604,11 +638,13 @@
       "repository": "https://github.com/RustCrypto/utils",
       "resolved_features": {
         "aarch64-apple-darwin": [],
+        "aarch64-unknown-linux-gnu": [],
         "x86_64-pc-windows-msvc": [],
         "x86_64-unknown-linux-gnu": []
       },
       "targets": [
         "aarch64-apple-darwin",
+        "aarch64-unknown-linux-gnu",
         "x86_64-pc-windows-msvc",
         "x86_64-unknown-linux-gnu"
       ],
@@ -651,6 +687,10 @@
           "default",
           "std"
         ],
+        "aarch64-unknown-linux-gnu": [
+          "default",
+          "std"
+        ],
         "x86_64-pc-windows-msvc": [
           "default",
           "std"
@@ -662,6 +702,7 @@
       },
       "targets": [
         "aarch64-apple-darwin",
+        "aarch64-unknown-linux-gnu",
         "x86_64-pc-windows-msvc",
         "x86_64-unknown-linux-gnu"
       ],
@@ -704,6 +745,10 @@
           "alloc",
           "std"
         ],
+        "aarch64-unknown-linux-gnu": [
+          "alloc",
+          "std"
+        ],
         "x86_64-pc-windows-msvc": [
           "alloc",
           "std"
@@ -715,6 +760,7 @@
       },
       "targets": [
         "aarch64-apple-darwin",
+        "aarch64-unknown-linux-gnu",
         "x86_64-pc-windows-msvc",
         "x86_64-unknown-linux-gnu"
       ],
@@ -757,6 +803,10 @@
           "default",
           "std"
         ],
+        "aarch64-unknown-linux-gnu": [
+          "default",
+          "std"
+        ],
         "x86_64-pc-windows-msvc": [
           "default",
           "std"
@@ -768,6 +818,7 @@
       },
       "targets": [
         "aarch64-apple-darwin",
+        "aarch64-unknown-linux-gnu",
         "x86_64-pc-windows-msvc",
         "x86_64-unknown-linux-gnu"
       ],
@@ -807,11 +858,13 @@
       "repository": "https://github.com/RustCrypto/traits",
       "resolved_features": {
         "aarch64-apple-darwin": [],
+        "aarch64-unknown-linux-gnu": [],
         "x86_64-pc-windows-msvc": [],
         "x86_64-unknown-linux-gnu": []
       },
       "targets": [
         "aarch64-apple-darwin",
+        "aarch64-unknown-linux-gnu",
         "x86_64-pc-windows-msvc",
         "x86_64-unknown-linux-gnu"
       ],
@@ -854,6 +907,10 @@
           "block-api",
           "default"
         ],
+        "aarch64-unknown-linux-gnu": [
+          "block-api",
+          "default"
+        ],
         "x86_64-pc-windows-msvc": [
           "block-api",
           "default"
@@ -865,6 +922,7 @@
       },
       "targets": [
         "aarch64-apple-darwin",
+        "aarch64-unknown-linux-gnu",
         "x86_64-pc-windows-msvc",
         "x86_64-unknown-linux-gnu"
       ],
@@ -1402,6 +1460,10 @@
           "default",
           "tracing"
         ],
+        "aarch64-unknown-linux-gnu": [
+          "default",
+          "tracing"
+        ],
         "x86_64-pc-windows-msvc": [
           "default",
           "tracing"
@@ -1413,6 +1475,7 @@
       },
       "targets": [
         "aarch64-apple-darwin",
+        "aarch64-unknown-linux-gnu",
         "x86_64-pc-windows-msvc",
         "x86_64-unknown-linux-gnu"
       ],
@@ -1923,11 +1986,13 @@
       "repository": "https://github.com/microsoft/DiskANN",
       "resolved_features": {
         "aarch64-apple-darwin": [],
+        "aarch64-unknown-linux-gnu": [],
         "x86_64-pc-windows-msvc": [],
         "x86_64-unknown-linux-gnu": []
       },
       "targets": [
         "aarch64-apple-darwin",
+        "aarch64-unknown-linux-gnu",
         "x86_64-pc-windows-msvc",
         "x86_64-unknown-linux-gnu"
       ],
@@ -2602,6 +2667,9 @@
         "aarch64-apple-darwin": [
           "rayon"
         ],
+        "aarch64-unknown-linux-gnu": [
+          "rayon"
+        ],
         "x86_64-pc-windows-msvc": [
           "rayon"
         ],
@@ -2611,6 +2679,7 @@
       },
       "targets": [
         "aarch64-apple-darwin",
+        "aarch64-unknown-linux-gnu",
         "x86_64-pc-windows-msvc",
         "x86_64-unknown-linux-gnu"
       ],
@@ -2763,6 +2832,9 @@
         "aarch64-apple-darwin": [
           "rayon"
         ],
+        "aarch64-unknown-linux-gnu": [
+          "rayon"
+        ],
         "x86_64-pc-windows-msvc": [
           "rayon"
         ],
@@ -2772,6 +2844,7 @@
       },
       "targets": [
         "aarch64-apple-darwin",
+        "aarch64-unknown-linux-gnu",
         "x86_64-pc-windows-msvc",
         "x86_64-unknown-linux-gnu"
       ],
@@ -2952,11 +3025,13 @@
       "repository": "https://github.com/microsoft/DiskANN",
       "resolved_features": {
         "aarch64-apple-darwin": [],
+        "aarch64-unknown-linux-gnu": [],
         "x86_64-pc-windows-msvc": [],
         "x86_64-unknown-linux-gnu": []
       },
       "targets": [
         "aarch64-apple-darwin",
+        "aarch64-unknown-linux-gnu",
         "x86_64-pc-windows-msvc",
         "x86_64-unknown-linux-gnu"
       ],
@@ -3611,11 +3686,13 @@
       "repository": "https://github.com/microsoft/DiskANN",
       "resolved_features": {
         "aarch64-apple-darwin": [],
+        "aarch64-unknown-linux-gnu": [],
         "x86_64-pc-windows-msvc": [],
         "x86_64-unknown-linux-gnu": []
       },
       "targets": [
         "aarch64-apple-darwin",
+        "aarch64-unknown-linux-gnu",
         "x86_64-pc-windows-msvc",
         "x86_64-unknown-linux-gnu"
       ],
@@ -3658,6 +3735,10 @@
           "std",
           "use_std"
         ],
+        "aarch64-unknown-linux-gnu": [
+          "std",
+          "use_std"
+        ],
         "x86_64-pc-windows-msvc": [
           "std",
           "use_std"
@@ -3669,6 +3750,7 @@
       },
       "targets": [
         "aarch64-apple-darwin",
+        "aarch64-unknown-linux-gnu",
         "x86_64-pc-windows-msvc",
         "x86_64-unknown-linux-gnu"
       ],
@@ -3708,11 +3790,13 @@
       "repository": "https://github.com/indexmap-rs/equivalent",
       "resolved_features": {
         "aarch64-apple-darwin": [],
+        "aarch64-unknown-linux-gnu": [],
         "x86_64-pc-windows-msvc": [],
         "x86_64-unknown-linux-gnu": []
       },
       "targets": [
         "aarch64-apple-darwin",
+        "aarch64-unknown-linux-gnu",
         "x86_64-pc-windows-msvc",
         "x86_64-unknown-linux-gnu"
       ],
@@ -3785,12 +3869,16 @@
         "aarch64-apple-darwin": [
           "std"
         ],
+        "aarch64-unknown-linux-gnu": [
+          "std"
+        ],
         "x86_64-unknown-linux-gnu": [
           "std"
         ]
       },
       "targets": [
         "aarch64-apple-darwin",
+        "aarch64-unknown-linux-gnu",
         "x86_64-unknown-linux-gnu"
       ],
       "vcs": {
@@ -3833,6 +3921,11 @@
           "default",
           "std"
         ],
+        "aarch64-unknown-linux-gnu": [
+          "alloc",
+          "default",
+          "std"
+        ],
         "x86_64-pc-windows-msvc": [
           "alloc",
           "default",
@@ -3846,6 +3939,7 @@
       },
       "targets": [
         "aarch64-apple-darwin",
+        "aarch64-unknown-linux-gnu",
         "x86_64-pc-windows-msvc",
         "x86_64-unknown-linux-gnu"
       ],
@@ -3879,11 +3973,13 @@
       "repository": "https://github.com/orlp/foldhash",
       "resolved_features": {
         "aarch64-apple-darwin": [],
+        "aarch64-unknown-linux-gnu": [],
         "x86_64-pc-windows-msvc": [],
         "x86_64-unknown-linux-gnu": []
       },
       "targets": [
         "aarch64-apple-darwin",
+        "aarch64-unknown-linux-gnu",
         "x86_64-pc-windows-msvc",
         "x86_64-unknown-linux-gnu"
       ],
@@ -3923,11 +4019,13 @@
       "repository": "https://github.com/rust-lang/futures-rs",
       "resolved_features": {
         "aarch64-apple-darwin": [],
+        "aarch64-unknown-linux-gnu": [],
         "x86_64-pc-windows-msvc": [],
         "x86_64-unknown-linux-gnu": []
       },
       "targets": [
         "aarch64-apple-darwin",
+        "aarch64-unknown-linux-gnu",
         "x86_64-pc-windows-msvc",
         "x86_64-unknown-linux-gnu"
       ],
@@ -3967,11 +4065,13 @@
       "repository": "https://github.com/rust-lang/futures-rs",
       "resolved_features": {
         "aarch64-apple-darwin": [],
+        "aarch64-unknown-linux-gnu": [],
         "x86_64-pc-windows-msvc": [],
         "x86_64-unknown-linux-gnu": []
       },
       "targets": [
         "aarch64-apple-darwin",
+        "aarch64-unknown-linux-gnu",
         "x86_64-pc-windows-msvc",
         "x86_64-unknown-linux-gnu"
       ],
@@ -4013,6 +4113,9 @@
         "aarch64-apple-darwin": [
           "async-await"
         ],
+        "aarch64-unknown-linux-gnu": [
+          "async-await"
+        ],
         "x86_64-pc-windows-msvc": [
           "async-await"
         ],
@@ -4022,6 +4125,7 @@
       },
       "targets": [
         "aarch64-apple-darwin",
+        "aarch64-unknown-linux-gnu",
         "x86_64-pc-windows-msvc",
         "x86_64-unknown-linux-gnu"
       ],
@@ -4063,6 +4167,9 @@
         "aarch64-apple-darwin": [
           "std"
         ],
+        "aarch64-unknown-linux-gnu": [
+          "std"
+        ],
         "x86_64-pc-windows-msvc": [
           "std"
         ],
@@ -4072,6 +4179,7 @@
       },
       "targets": [
         "aarch64-apple-darwin",
+        "aarch64-unknown-linux-gnu",
         "x86_64-pc-windows-msvc",
         "x86_64-unknown-linux-gnu"
       ],
@@ -4118,6 +4226,14 @@
           "rand_distr",
           "std"
         ],
+        "aarch64-unknown-linux-gnu": [
+          "alloc",
+          "bytemuck",
+          "default",
+          "num-traits",
+          "rand_distr",
+          "std"
+        ],
         "x86_64-pc-windows-msvc": [
           "alloc",
           "bytemuck",
@@ -4137,6 +4253,7 @@
       },
       "targets": [
         "aarch64-apple-darwin",
+        "aarch64-unknown-linux-gnu",
         "x86_64-pc-windows-msvc",
         "x86_64-unknown-linux-gnu"
       ],
@@ -4183,6 +4300,14 @@
           "inline-more",
           "raw-entry"
         ],
+        "aarch64-unknown-linux-gnu": [
+          "allocator-api2",
+          "default",
+          "default-hasher",
+          "equivalent",
+          "inline-more",
+          "raw-entry"
+        ],
         "x86_64-pc-windows-msvc": [
           "allocator-api2",
           "default",
@@ -4202,6 +4327,7 @@
       },
       "targets": [
         "aarch64-apple-darwin",
+        "aarch64-unknown-linux-gnu",
         "x86_64-pc-windows-msvc",
         "x86_64-unknown-linux-gnu"
       ],
@@ -4241,11 +4367,13 @@
       "repository": "https://github.com/RustCrypto/hybrid-array",
       "resolved_features": {
         "aarch64-apple-darwin": [],
+        "aarch64-unknown-linux-gnu": [],
         "x86_64-pc-windows-msvc": [],
         "x86_64-unknown-linux-gnu": []
       },
       "targets": [
         "aarch64-apple-darwin",
+        "aarch64-unknown-linux-gnu",
         "x86_64-pc-windows-msvc",
         "x86_64-unknown-linux-gnu"
       ],
@@ -4285,11 +4413,13 @@
       "repository": "https://github.com/dtolnay/itoa",
       "resolved_features": {
         "aarch64-apple-darwin": [],
+        "aarch64-unknown-linux-gnu": [],
         "x86_64-pc-windows-msvc": [],
         "x86_64-unknown-linux-gnu": []
       },
       "targets": [
         "aarch64-apple-darwin",
+        "aarch64-unknown-linux-gnu",
         "x86_64-pc-windows-msvc",
         "x86_64-unknown-linux-gnu"
       ],
@@ -4331,12 +4461,16 @@
         "aarch64-apple-darwin": [
           "std"
         ],
+        "aarch64-unknown-linux-gnu": [
+          "std"
+        ],
         "x86_64-unknown-linux-gnu": [
           "std"
         ]
       },
       "targets": [
         "aarch64-apple-darwin",
+        "aarch64-unknown-linux-gnu",
         "x86_64-unknown-linux-gnu"
       ],
       "vcs": {
@@ -4781,6 +4915,10 @@
           "arch",
           "default"
         ],
+        "aarch64-unknown-linux-gnu": [
+          "arch",
+          "default"
+        ],
         "x86_64-pc-windows-msvc": [
           "arch",
           "default"
@@ -4792,6 +4930,7 @@
       },
       "targets": [
         "aarch64-apple-darwin",
+        "aarch64-unknown-linux-gnu",
         "x86_64-pc-windows-msvc",
         "x86_64-unknown-linux-gnu"
       ],
@@ -4842,6 +4981,14 @@
       "registry_source": "registry+https://github.com/rust-lang/crates.io-index",
       "repository": "https://github.com/sunfishcode/linux-raw-sys",
       "resolved_features": {
+        "aarch64-unknown-linux-gnu": [
+          "auxvec",
+          "elf",
+          "errno",
+          "general",
+          "ioctl",
+          "no_std"
+        ],
         "x86_64-unknown-linux-gnu": [
           "auxvec",
           "elf",
@@ -4852,6 +4999,7 @@
         ]
       },
       "targets": [
+        "aarch64-unknown-linux-gnu",
         "x86_64-unknown-linux-gnu"
       ],
       "vcs": {
@@ -4899,6 +5047,10 @@
           "alloc",
           "std"
         ],
+        "aarch64-unknown-linux-gnu": [
+          "alloc",
+          "std"
+        ],
         "x86_64-pc-windows-msvc": [
           "alloc",
           "std"
@@ -4910,6 +5062,7 @@
       },
       "targets": [
         "aarch64-apple-darwin",
+        "aarch64-unknown-linux-gnu",
         "x86_64-pc-windows-msvc",
         "x86_64-unknown-linux-gnu"
       ],
@@ -4966,6 +5119,11 @@
           "libm",
           "std"
         ],
+        "aarch64-unknown-linux-gnu": [
+          "default",
+          "libm",
+          "std"
+        ],
         "x86_64-pc-windows-msvc": [
           "default",
           "libm",
@@ -4979,6 +5137,7 @@
       },
       "targets": [
         "aarch64-apple-darwin",
+        "aarch64-unknown-linux-gnu",
         "x86_64-pc-windows-msvc",
         "x86_64-unknown-linux-gnu"
       ],
@@ -5023,6 +5182,12 @@
           "race",
           "std"
         ],
+        "aarch64-unknown-linux-gnu": [
+          "alloc",
+          "default",
+          "race",
+          "std"
+        ],
         "x86_64-pc-windows-msvc": [
           "alloc",
           "default",
@@ -5038,6 +5203,7 @@
       },
       "targets": [
         "aarch64-apple-darwin",
+        "aarch64-unknown-linux-gnu",
         "x86_64-pc-windows-msvc",
         "x86_64-unknown-linux-gnu"
       ],
@@ -5090,11 +5256,13 @@
       "repository": "https://github.com/taiki-e/pin-project-lite",
       "resolved_features": {
         "aarch64-apple-darwin": [],
+        "aarch64-unknown-linux-gnu": [],
         "x86_64-pc-windows-msvc": [],
         "x86_64-unknown-linux-gnu": []
       },
       "targets": [
         "aarch64-apple-darwin",
+        "aarch64-unknown-linux-gnu",
         "x86_64-pc-windows-msvc",
         "x86_64-unknown-linux-gnu"
       ],
@@ -5137,6 +5305,10 @@
           "simd",
           "std"
         ],
+        "aarch64-unknown-linux-gnu": [
+          "simd",
+          "std"
+        ],
         "x86_64-pc-windows-msvc": [
           "simd",
           "std"
@@ -5148,6 +5320,7 @@
       },
       "targets": [
         "aarch64-apple-darwin",
+        "aarch64-unknown-linux-gnu",
         "x86_64-pc-windows-msvc",
         "x86_64-unknown-linux-gnu"
       ],
@@ -5185,6 +5358,11 @@
           "derive",
           "std"
         ],
+        "aarch64-unknown-linux-gnu": [
+          "default",
+          "derive",
+          "std"
+        ],
         "x86_64-pc-windows-msvc": [
           "default",
           "derive",
@@ -5198,6 +5376,7 @@
       },
       "targets": [
         "aarch64-apple-darwin",
+        "aarch64-unknown-linux-gnu",
         "x86_64-pc-windows-msvc",
         "x86_64-unknown-linux-gnu"
       ],
@@ -5444,6 +5623,15 @@
           "std_rng",
           "thread_rng"
         ],
+        "aarch64-unknown-linux-gnu": [
+          "alloc",
+          "default",
+          "os_rng",
+          "small_rng",
+          "std",
+          "std_rng",
+          "thread_rng"
+        ],
         "x86_64-pc-windows-msvc": [
           "alloc",
           "default",
@@ -5465,6 +5653,7 @@
       },
       "targets": [
         "aarch64-apple-darwin",
+        "aarch64-unknown-linux-gnu",
         "x86_64-pc-windows-msvc",
         "x86_64-unknown-linux-gnu"
       ],
@@ -5537,6 +5726,9 @@
         "aarch64-apple-darwin": [
           "std"
         ],
+        "aarch64-unknown-linux-gnu": [
+          "std"
+        ],
         "x86_64-pc-windows-msvc": [
           "std"
         ],
@@ -5546,6 +5738,7 @@
       },
       "targets": [
         "aarch64-apple-darwin",
+        "aarch64-unknown-linux-gnu",
         "x86_64-pc-windows-msvc",
         "x86_64-unknown-linux-gnu"
       ],
@@ -5631,6 +5824,10 @@
           "os_rng",
           "std"
         ],
+        "aarch64-unknown-linux-gnu": [
+          "os_rng",
+          "std"
+        ],
         "x86_64-pc-windows-msvc": [
           "os_rng",
           "std"
@@ -5642,6 +5839,7 @@
       },
       "targets": [
         "aarch64-apple-darwin",
+        "aarch64-unknown-linux-gnu",
         "x86_64-pc-windows-msvc",
         "x86_64-unknown-linux-gnu"
       ],
@@ -5878,6 +6076,11 @@
           "default",
           "std"
         ],
+        "aarch64-unknown-linux-gnu": [
+          "alloc",
+          "default",
+          "std"
+        ],
         "x86_64-pc-windows-msvc": [
           "alloc",
           "default",
@@ -5891,6 +6094,7 @@
       },
       "targets": [
         "aarch64-apple-darwin",
+        "aarch64-unknown-linux-gnu",
         "x86_64-pc-windows-msvc",
         "x86_64-unknown-linux-gnu"
       ],
@@ -5930,11 +6134,13 @@
       "repository": "https://github.com/rayon-rs/rayon",
       "resolved_features": {
         "aarch64-apple-darwin": [],
+        "aarch64-unknown-linux-gnu": [],
         "x86_64-pc-windows-msvc": [],
         "x86_64-unknown-linux-gnu": []
       },
       "targets": [
         "aarch64-apple-darwin",
+        "aarch64-unknown-linux-gnu",
         "x86_64-pc-windows-msvc",
         "x86_64-unknown-linux-gnu"
       ],
@@ -5974,11 +6180,13 @@
       "repository": "https://github.com/rayon-rs/rayon",
       "resolved_features": {
         "aarch64-apple-darwin": [],
+        "aarch64-unknown-linux-gnu": [],
         "x86_64-pc-windows-msvc": [],
         "x86_64-unknown-linux-gnu": []
       },
       "targets": [
         "aarch64-apple-darwin",
+        "aarch64-unknown-linux-gnu",
         "x86_64-pc-windows-msvc",
         "x86_64-unknown-linux-gnu"
       ],
@@ -6035,6 +6243,12 @@
           "fs",
           "std"
         ],
+        "aarch64-unknown-linux-gnu": [
+          "alloc",
+          "default",
+          "fs",
+          "std"
+        ],
         "x86_64-unknown-linux-gnu": [
           "alloc",
           "default",
@@ -6044,6 +6258,7 @@
       },
       "targets": [
         "aarch64-apple-darwin",
+        "aarch64-unknown-linux-gnu",
         "x86_64-unknown-linux-gnu"
       ],
       "vcs": {
@@ -6087,6 +6302,12 @@
           "serde_derive",
           "std"
         ],
+        "aarch64-unknown-linux-gnu": [
+          "default",
+          "derive",
+          "serde_derive",
+          "std"
+        ],
         "x86_64-pc-windows-msvc": [
           "default",
           "derive",
@@ -6102,6 +6323,7 @@
       },
       "targets": [
         "aarch64-apple-darwin",
+        "aarch64-unknown-linux-gnu",
         "x86_64-pc-windows-msvc",
         "x86_64-unknown-linux-gnu"
       ],
@@ -6144,6 +6366,10 @@
           "result",
           "std"
         ],
+        "aarch64-unknown-linux-gnu": [
+          "result",
+          "std"
+        ],
         "x86_64-pc-windows-msvc": [
           "result",
           "std"
@@ -6155,6 +6381,7 @@
       },
       "targets": [
         "aarch64-apple-darwin",
+        "aarch64-unknown-linux-gnu",
         "x86_64-pc-windows-msvc",
         "x86_64-unknown-linux-gnu"
       ],
@@ -6210,6 +6437,10 @@
           "default",
           "std"
         ],
+        "aarch64-unknown-linux-gnu": [
+          "default",
+          "std"
+        ],
         "x86_64-pc-windows-msvc": [
           "default",
           "std"
@@ -6221,6 +6452,7 @@
       },
       "targets": [
         "aarch64-apple-darwin",
+        "aarch64-unknown-linux-gnu",
         "x86_64-pc-windows-msvc",
         "x86_64-unknown-linux-gnu"
       ],
@@ -6260,11 +6492,13 @@
       "repository": "https://github.com/RustCrypto/hashes",
       "resolved_features": {
         "aarch64-apple-darwin": [],
+        "aarch64-unknown-linux-gnu": [],
         "x86_64-pc-windows-msvc": [],
         "x86_64-unknown-linux-gnu": []
       },
       "targets": [
         "aarch64-apple-darwin",
+        "aarch64-unknown-linux-gnu",
         "x86_64-pc-windows-msvc",
         "x86_64-unknown-linux-gnu"
       ],
@@ -6317,11 +6551,13 @@
       "repository": "https://github.com/Stebalien/tempfile",
       "resolved_features": {
         "aarch64-apple-darwin": [],
+        "aarch64-unknown-linux-gnu": [],
         "x86_64-pc-windows-msvc": [],
         "x86_64-unknown-linux-gnu": []
       },
       "targets": [
         "aarch64-apple-darwin",
+        "aarch64-unknown-linux-gnu",
         "x86_64-pc-windows-msvc",
         "x86_64-unknown-linux-gnu"
       ],
@@ -6364,6 +6600,10 @@
           "default",
           "std"
         ],
+        "aarch64-unknown-linux-gnu": [
+          "default",
+          "std"
+        ],
         "x86_64-pc-windows-msvc": [
           "default",
           "std"
@@ -6375,6 +6615,7 @@
       },
       "targets": [
         "aarch64-apple-darwin",
+        "aarch64-unknown-linux-gnu",
         "x86_64-pc-windows-msvc",
         "x86_64-unknown-linux-gnu"
       ],
@@ -6412,6 +6653,11 @@
           "rt",
           "rt-multi-thread"
         ],
+        "aarch64-unknown-linux-gnu": [
+          "default",
+          "rt",
+          "rt-multi-thread"
+        ],
         "x86_64-pc-windows-msvc": [
           "default",
           "rt",
@@ -6425,6 +6671,7 @@
       },
       "targets": [
         "aarch64-apple-darwin",
+        "aarch64-unknown-linux-gnu",
         "x86_64-pc-windows-msvc",
         "x86_64-unknown-linux-gnu"
       ],
@@ -6463,6 +6710,12 @@
           "std",
           "tracing-attributes"
         ],
+        "aarch64-unknown-linux-gnu": [
+          "attributes",
+          "default",
+          "std",
+          "tracing-attributes"
+        ],
         "x86_64-pc-windows-msvc": [
           "attributes",
           "default",
@@ -6478,6 +6731,7 @@
       },
       "targets": [
         "aarch64-apple-darwin",
+        "aarch64-unknown-linux-gnu",
         "x86_64-pc-windows-msvc",
         "x86_64-unknown-linux-gnu"
       ],
@@ -6520,6 +6774,10 @@
           "once_cell",
           "std"
         ],
+        "aarch64-unknown-linux-gnu": [
+          "once_cell",
+          "std"
+        ],
         "x86_64-pc-windows-msvc": [
           "once_cell",
           "std"
@@ -6531,6 +6789,7 @@
       },
       "targets": [
         "aarch64-apple-darwin",
+        "aarch64-unknown-linux-gnu",
         "x86_64-pc-windows-msvc",
         "x86_64-unknown-linux-gnu"
       ],
@@ -6578,6 +6837,9 @@
         "aarch64-apple-darwin": [
           "const-generics"
         ],
+        "aarch64-unknown-linux-gnu": [
+          "const-generics"
+        ],
         "x86_64-pc-windows-msvc": [
           "const-generics"
         ],
@@ -6587,6 +6849,7 @@
       },
       "targets": [
         "aarch64-apple-darwin",
+        "aarch64-unknown-linux-gnu",
         "x86_64-pc-windows-msvc",
         "x86_64-unknown-linux-gnu"
       ],
@@ -6854,6 +7117,11 @@
           "simd",
           "zerocopy-derive"
         ],
+        "aarch64-unknown-linux-gnu": [
+          "derive",
+          "simd",
+          "zerocopy-derive"
+        ],
         "x86_64-pc-windows-msvc": [
           "derive",
           "simd",
@@ -6867,6 +7135,7 @@
       },
       "targets": [
         "aarch64-apple-darwin",
+        "aarch64-unknown-linux-gnu",
         "x86_64-pc-windows-msvc",
         "x86_64-unknown-linux-gnu"
       ],
@@ -6900,11 +7169,13 @@
       "repository": "https://github.com/dtolnay/zmij",
       "resolved_features": {
         "aarch64-apple-darwin": [],
+        "aarch64-unknown-linux-gnu": [],
         "x86_64-pc-windows-msvc": [],
         "x86_64-unknown-linux-gnu": []
       },
       "targets": [
         "aarch64-apple-darwin",
+        "aarch64-unknown-linux-gnu",
         "x86_64-pc-windows-msvc",
         "x86_64-unknown-linux-gnu"
       ],
@@ -6920,6 +7191,7 @@
   "scope": "Conservative union of selected external normal runtime dependencies for official target triples; build/dev/proc-macro dependencies and unused optional dependency branches excluded. Project/workspace MIT OR Apache-2.0 license files and native HNSW/Highway notices are packaged separately. Rust standard-library/toolchain licensing is outside this crate inventory. This manifest is provenance, not legal review or a redistribution-compliance certification.",
   "target_triples": [
     "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
     "x86_64-pc-windows-msvc",
     "aarch64-apple-darwin"
   ],

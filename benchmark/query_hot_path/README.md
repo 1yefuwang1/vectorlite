@@ -4,7 +4,7 @@ Paired measurement of DiskANN `knn_search` latency between two built extension
 artifacts. Stdlib only (no numpy); deterministic fixture and query data.
 
 Requires a Python whose `sqlite3` module supports `enable_load_extension`
-(the repository's CI uses CPython 3.14); the script exits with a clear message
+(the repository's CI uses CPython 3.11); the script exits with a clear message
 instead of failing obscurely if it does not.
 
 ```bash

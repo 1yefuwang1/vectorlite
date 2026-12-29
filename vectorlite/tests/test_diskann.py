@@ -1212,15 +1212,19 @@ def test_diskann_carrier_damage_during_graph_action_rolls_back(conn):
 
 def test_diskann_atomic_write_does_not_require_enabled_triggers(conn):
     # The carrier is a genuine multirow UPDATE, not a trigger-dependent wrapper.
+    # sqlite3.Connection.setconfig is available starting with Python 3.12.
+    setconfig = getattr(conn, "setconfig", None)
+    if setconfig is None:
+        pytest.skip("sqlite3.Connection.setconfig requires Python 3.12+")
     _seed(conn)
-    conn.setconfig(sqlite3.SQLITE_DBCONFIG_ENABLE_TRIGGER, False)
+    setconfig(sqlite3.SQLITE_DBCONFIG_ENABLE_TRIGGER, False)
     conn.execute("BEGIN")
     before = _snapshot(conn)
     _insert(conn, 100, [2, 1])
     assert _get(conn, 100) == (2.0, 1.0)
     conn.execute("ROLLBACK")
     assert _snapshot(conn) == before
-    conn.setconfig(sqlite3.SQLITE_DBCONFIG_ENABLE_TRIGGER, True)
+    setconfig(sqlite3.SQLITE_DBCONFIG_ENABLE_TRIGGER, True)
 
 
 def test_diskann_count_changes_rows_do_not_break_atomic_writes(conn):

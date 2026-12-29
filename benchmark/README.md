@@ -336,7 +336,7 @@ python -B -m unittest discover -s benchmark -p 'test_diskann_benchmark_utils.py'
 
 ## Requirements
 
-- **Python >= 3.14** to install the current `vectorlite_py` package and the
+- **Python >= 3.11** to install the current `vectorlite_py` package and the
   benchmark dependencies. The harness's older Python >= 3.10 guard in
   [conftest.py](<conftest.py>) does not override package/dependency requirements.
 - A Python interpreter built with `--enable-loadable-sqlite-extensions`
@@ -374,7 +374,7 @@ Empirically, here is what common Python distributions ship:
 | Official `python:3.X` Docker image  | tracks the Debian base; recent tags are fine | usually yes |
 
 These distribution examples describe SQLite availability, not the current
-package's Python support floor. Use Python 3.14 or newer for the current
+package's Python support floor. Use Python 3.11 or newer for the current
 `vectorlite_py` package, verify extension loading is enabled, and check the
 actual SQLite version instead of relying on a distribution name.
 
@@ -385,7 +385,7 @@ python -c "import sqlite3; print(sqlite3.sqlite_version)"
 ```
 
 If SQLite is too old or extension loading is disabled, use another Python
-3.14-or-newer build with a recent SQLite and loadable-extension support.
+3.11-or-newer build with a recent SQLite and loadable-extension support.
 
 ## Quick start
 

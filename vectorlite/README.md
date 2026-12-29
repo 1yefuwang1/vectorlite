@@ -125,8 +125,8 @@ not just checked after copying a BLOB into Rust.
 
 ## Building
 
-Official release and CI platforms are Linux x64, Windows x64 and macOS Apple
-Silicon (arm64) only. The macOS arm64 wheel requires macOS 11.0 or newer;
+Official release and CI platforms are Linux x64, Linux aarch64, Windows x64 and
+macOS Apple Silicon (arm64). The macOS arm64 wheel requires macOS 11.0 or newer;
 Intel macOS is not supported.
 
 The normal source build uses **CMake -> Cargo**; Python source installs and
@@ -143,7 +143,7 @@ vcpkg toolchain is unavailable, CMake fetches and bootstraps the exact revision 
   selects stable and includes rustfmt and Clippy.
 - C and C++17 compilers (MSVC with the dynamic CRT on Windows).
 - CMake >= 3.22, Ninja, Git and the vcpkg submodule.
-- Python 3.14 or newer with loadable SQLite extensions enabled, pytest and NumPy
+- Python 3.11 or newer with loadable SQLite extensions enabled, pytest and NumPy
   for the integration suites.
 
 From the repository root:
@@ -289,8 +289,8 @@ host process.
 
 ## Testing
 
-CI builds and tests the latest stable Rust on Linux x64, Windows x64 and
-macOS Apple Silicon (arm64) only. Native ABI checks compare the Rust layouts
+CI builds and tests the latest stable Rust on Linux x64, Linux aarch64, Windows
+x64 and macOS Apple Silicon (arm64). Native ABI checks compare the Rust layouts
 and API offsets used by the extension against the installed SQLite C headers.
 
 From the repository root, the normal scripts run CMake's Cargo-backed build,

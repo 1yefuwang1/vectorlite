@@ -1,5 +1,5 @@
 vectorlite_py>=0.2.0
-numpy>=2.5.5
+numpy>=2.4.0
 hnswlib>=0.8
 matplotlib>=3.11.2
 pandas>=3.1.2

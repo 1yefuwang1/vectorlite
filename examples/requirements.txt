@@ -1,2 +1,2 @@
 vectorlite_py
-numpy>=2.5.5
+numpy>=2.4.0

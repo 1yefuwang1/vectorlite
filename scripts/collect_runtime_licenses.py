@@ -16,7 +16,12 @@ import subprocess
 
 
 ROOT = Path(__file__).resolve().parents[1]
-TARGETS = ["x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc", "aarch64-apple-darwin"]
+TARGETS = [
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+    "x86_64-pc-windows-msvc",
+    "aarch64-apple-darwin",
+]
 LEGAL = re.compile(r"copyright|permission (?:is hereby|to use)|redistribution and use|SPDX-License-Identifier", re.I)
 LEADING_COMMENTS = re.compile(r"(?:\s*//[^\n]*(?:\n|$)|\s*/\*[\s\S]*?\*/|\s+)*")
 TEXT_PREFIXES = ("license", "licence", "copying", "copyright", "notice", "unlicense")

@@ -69,12 +69,17 @@ def test_ci_caching_and_linux_wheel_vcpkg_prerequisites():
     assert "command -v zip" in install_rust
     assert "dnf install -y zip" in install_rust
     # Linux wheel builds use Release-only vcpkg ports and mounted cache dirs outside /project.
-    assert linux_env["VCPKG_TARGET_TRIPLET"] == "x64-linux-release"
+    # CMake selects the host -release triplet so the same container env works on x64 and aarch64.
+    assert "VCPKG_TARGET_TRIPLET" not in linux_env
+    cmake = (ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
+    assert 'set(VCPKG_TARGET_TRIPLET "x64-linux-release"' in cmake
+    assert 'set(VCPKG_TARGET_TRIPLET "arm64-linux-release"' in cmake
     assert linux_env["VCPKG_DEFAULT_BINARY_CACHE"] == "/vcpkg-binary-cache"
     assert linux_env["VECTORLITE_CARGO_TARGET_DIR"] == "/cargo-target"
     # CI configures Cargo caching and parallel pytest in both stages.
     assert "cargo-native-" in workflow
     assert "cargo-wheel-linux-manylinux_2_28-" in workflow
+    assert "ubuntu-24.04-arm" in workflow
     assert "cargo-wheel-" in workflow
     assert "-n auto" in workflow
     assert "scripts/run_wheel_tests.py -n auto" in workflow
@@ -100,7 +105,7 @@ def mock_ninja_archive(monkeypatch, module, platform, version):
     payload = buffer.getvalue()
 
     def download(url, timeout):
-        assert url == f"https://github.com/ninja-build/ninja/releases/download/v1.13.2/{module.ASSETS[platform]}"
+        assert url == f"https://github.com/ninja-build/ninja/releases/download/v1.13.2/{module.ninja_asset(platform)}"
         assert timeout == 60
         return io.BytesIO(payload)
 
@@ -128,10 +133,35 @@ def test_ninja_installs_exact_upstream_binary_and_preserves_path(ninja_setup, mo
         assert stat.S_IMODE(executable.stat().st_mode) == 0o755
 
 
+def test_ninja_selects_linux_aarch64_release_asset(ninja_setup, monkeypatch):
+    module, github_path = ninja_setup
+    mock_ninja_archive(monkeypatch, module, "linux", module.VERSION)
+
+    def download(url, timeout):
+        assert url.endswith("/ninja-linux-aarch64.zip")
+        assert timeout == 60
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w") as archive:
+            archive.writestr("ninja", b"mock Ninja binary")
+        return io.BytesIO(buffer.getvalue())
+
+    monkeypatch.setattr(module.urllib.request, "urlopen", download)
+    module.install_ninja("linux", "aarch64")
+    executable = github_path.parent / "runner" / "ninja-1.13.2" / "ninja"
+    assert executable.read_bytes() == b"mock Ninja binary"
+
+
 def test_ninja_rejects_unsupported_host_before_downloading(ninja_setup):
     module, github_path = ninja_setup
     with pytest.raises(RuntimeError, match="Unsupported Ninja host"):
         module.install_ninja("unsupported")
+    assert github_path.read_text(encoding="utf-8") == "existing-path\n"
+
+
+def test_ninja_rejects_unsupported_linux_architecture_before_downloading(ninja_setup):
+    module, github_path = ninja_setup
+    with pytest.raises(RuntimeError, match="Unsupported Ninja Linux architecture"):
+        module.install_ninja("linux", "ppc64le")
     assert github_path.read_text(encoding="utf-8") == "existing-path\n"
 
 

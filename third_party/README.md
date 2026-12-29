@@ -6,7 +6,7 @@ The [DiskANN 0.60.0 license, notice, and provenance](<diskann-0.60.0/PROVENANCE.
 are pinned to the release's recorded source revision; its Microsoft and NSG
 copyright/permission notices must accompany the compiled components.
 The [selected Rust runtime inventory](<rust-runtime/MANIFEST.json>) additionally
-records the normal dependency union for all three official targets, with exact
+records the normal dependency union for all official targets, with exact
 upstream texts and source-comment notices. It preserves declared SPDX alternatives
 without choosing one. This is provenance data, not legal review or a compliance
 certification; the [inventory scope](<rust-runtime/README.md>) identifies its limits.

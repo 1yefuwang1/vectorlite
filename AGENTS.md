@@ -6,14 +6,14 @@ Vectorlite is a SQLite extension for fast vector search using HNSW and an option
 
 CMake and scikit-build-core remain the source-build and packaging frontends; the `vectorlite` library target invokes Cargo, not a C++ virtual-table implementation.
 
-Official release and CI platforms are Linux x64, Windows x64 and macOS Apple Silicon (arm64) only. The macOS arm64 wheel requires macOS 11.0 or newer; Intel macOS is not supported.
+Official release and CI platforms are Linux x64, Linux aarch64, Windows x64 and macOS Apple Silicon (arm64). The macOS arm64 wheel requires macOS 11.0 or newer; Intel macOS is not supported.
 
 ## Prerequisites
 
 - Latest stable Rust, including rustfmt and Clippy (selected by [rust-toolchain.toml](<rust-toolchain.toml>)).
 - C and C++ compilers with C++17 support; MSVC with the dynamic CRT on Windows.
 - CMake >= 3.22, Ninja, Git and the vcpkg submodule.
-- Python 3.14 or newer with loadable SQLite extensions enabled for integration tests, plus pytest and NumPy.
+- Python 3.11 or newer with loadable SQLite extensions enabled for integration tests, plus pytest and NumPy.
 
 ```bash
 # Initialize native dependency tooling once after cloning.

@@ -12,7 +12,7 @@ license-files = ["LICENSE", "LICENSE-MIT", "LICENSE-APACHE"]
 authors = [
     {name = "Yefu Wang", email = "1yefuwang1@gmail.com"}
 ]
-requires-python = ">=3.14"
+requires-python = ">=3.11"
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
@@ -20,6 +20,9 @@ classifiers = [
     "Operating System :: Microsoft :: Windows",
     "Operating System :: POSIX :: Linux",
     "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
     "Programming Language :: Python :: 3.14",
     "Programming Language :: Rust",
 ]
@@ -60,9 +63,10 @@ VECTORLITE_DEPLOY_TO_PYTHON = "OFF"
 # cibuildwheel uses (manylinux/macOS/Windows) ship a `sqlite3` module compiled
 # without loadable-extension support, so they cannot load the vectorlite
 # extension. The built wheels are instead tested in CI with a uv-managed
-# CPython 3.14, whose `sqlite3` has loadable extensions enabled and bundles a
-# recent SQLite (>= 3.38).
-skip = ["*-win32", "*-win_arm64", "*-manylinux_i686", "*musllinux*", "*-macosx_x86_64", "*-macosx_universal2", "cp39*", "cp310*", "cp311*", "cp312*", "cp313*"]
+# CPython 3.11, whose `sqlite3` has loadable extensions enabled and bundles a
+# recent SQLite (>= 3.38). Skip extra CPython versions so each OS/architecture
+# still produces a single py3-none wheel.
+skip = ["*-win32", "*-win_arm64", "*-manylinux_i686", "*-manylinux_armv7l", "*musllinux*", "*-macosx_x86_64", "*-macosx_universal2", "cp39*", "cp310*", "cp311*", "cp312*", "cp313*"]
 
 # macOS releases support Apple Silicon only; never build an Intel slice.
 [tool.cibuildwheel.macos]
@@ -70,8 +74,11 @@ archs = ["arm64"]
 environment = {MACOSX_DEPLOYMENT_TARGET = "11.0"}
 
 # Rust must be installed inside the manylinux container, not only on the host.
+# Build the native architecture only; CI pins CIBW_ARCHS per runner. CMake
+# selects x64-linux-release or arm64-linux-release from the container host.
 [tool.cibuildwheel.linux]
-archs = ["x86_64"]
+archs = ["auto"]
 manylinux-x86_64-image = "manylinux_2_28"
+manylinux-aarch64-image = "manylinux_2_28"
 before-all = "sh {project}/scripts/install_rust.sh"
-environment = { CARGO_HOME = "/opt/rust/cargo", RUSTUP_HOME = "/opt/rust/rustup", RUSTUP_TOOLCHAIN = "stable", PATH = "/opt/rust/cargo/bin:$PATH", VCPKG_DEFAULT_BINARY_CACHE = "/vcpkg-binary-cache", VCPKG_TARGET_TRIPLET = "x64-linux-release", VECTORLITE_CARGO_TARGET_DIR = "/cargo-target" }
+environment = { CARGO_HOME = "/opt/rust/cargo", RUSTUP_HOME = "/opt/rust/rustup", RUSTUP_TOOLCHAIN = "stable", PATH = "/opt/rust/cargo/bin:$PATH", VCPKG_DEFAULT_BINARY_CACHE = "/vcpkg-binary-cache", VECTORLITE_CARGO_TARGET_DIR = "/cargo-target" }
