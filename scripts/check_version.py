@@ -97,13 +97,69 @@ def main() -> None:
                 f"optionalDependencies[{dep}] = '{ver}', expected '{expected}'"
             )
 
+    check_license_metadata(errors)
+
     if errors:
-        print("Version mismatches found:")
+        print("Version or license mismatches found:")
         for e in errors:
             print(e)
         sys.exit(1)
     else:
         print("All versions match.")
+        print("License metadata is MIT OR Apache-2.0.")
+
+
+def check_license_metadata(errors: list) -> None:
+    cargo_license = "MIT OR Apache-2.0"
+    npm_license = "(MIT OR Apache-2.0)"
+    license_files = ("LICENSE", "LICENSE-MIT", "LICENSE-APACHE")
+
+    for manifest in [
+        ROOT / "Cargo.toml",
+        ROOT / "vectorlite" / "vectorlite-sqlite-sys" / "Cargo.toml",
+    ]:
+        check_file_regex(manifest, r'^license = "(.+)"', cargo_license, errors)
+
+    check_file_regex(
+        ROOT / "pyproject.toml",
+        r'^license = "(.+)"',
+        cargo_license,
+        errors,
+    )
+    check_file_regex(
+        ROOT / "vcpkg.json",
+        r'"license": "(.+)"',
+        cargo_license,
+        errors,
+    )
+
+    nodejs_dir = ROOT / "bindings" / "nodejs" / "packages"
+    for pkg_name in [
+        "vectorlite",
+        "vectorlite-darwin-arm64",
+        "vectorlite-linux-x64",
+        "vectorlite-win32-x64",
+    ]:
+        package_dir = nodejs_dir / pkg_name
+        manifest = json.loads((package_dir / "package.json").read_text())
+        actual = manifest.get("license", "")
+        if actual != npm_license:
+            errors.append(
+                f"  {package_dir / 'package.json'}: license '{actual}', expected '{npm_license}'"
+            )
+        files = set(manifest.get("files", []))
+        missing = [name for name in license_files if name not in files]
+        if missing:
+            errors.append(
+                f"  {package_dir / 'package.json'}: files omitted {', '.join(missing)}"
+            )
+        for name in license_files:
+            packaged = package_dir / name
+            source = ROOT / name
+            if not packaged.is_file():
+                errors.append(f"  {packaged}: missing")
+            elif packaged.read_bytes() != source.read_bytes():
+                errors.append(f"  {packaged}: differs from repository root {name}")
 
 
 if __name__ == "__main__":

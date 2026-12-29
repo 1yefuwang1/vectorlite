@@ -132,7 +132,7 @@ def collect(metadata, output):
     manifest = {
         "format_version": 1, "cargo_lock_sha256": digest((ROOT / "Cargo.lock").read_bytes()),
         "target_triples": TARGETS, "collection_method": "cargo metadata --locked --format-version 1 --offline --filter-platform <target>; normal-edge traversal from vectorlite stopping before proc-macro subtrees",
-        "scope": "Conservative union of selected external normal runtime dependencies for official target triples; build/dev/proc-macro dependencies and unused optional dependency branches excluded. Project/workspace license and native HNSW/Highway notices are packaged separately. Rust standard-library/toolchain licensing is outside this crate inventory. This manifest is provenance, not legal review or a redistribution-compliance certification.",
+        "scope": "Conservative union of selected external normal runtime dependencies for official target triples; build/dev/proc-macro dependencies and unused optional dependency branches excluded. Project/workspace MIT OR Apache-2.0 license files and native HNSW/Highway notices are packaged separately. Rust standard-library/toolchain licensing is outside this crate inventory. This manifest is provenance, not legal review or a redistribution-compliance certification.",
         "excluded_packages": [{"name": name, "version": version} for name, version in sorted(exclusions - chosen)],
         "packages": records, "unresolved_notice_gaps": unresolved,
     }

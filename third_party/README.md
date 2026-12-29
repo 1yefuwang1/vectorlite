@@ -1,7 +1,8 @@
 # Bundled component notices and artifact validation
 
-The extension's own [Apache-2.0 license](<../LICENSE>) is unchanged. The
-[DiskANN 0.60.0 license, notice, and provenance](<diskann-0.60.0/PROVENANCE.json>)
+The extension is dual-licensed under [MIT OR Apache-2.0](<../LICENSE>), with the
+full texts in [LICENSE-MIT](<../LICENSE-MIT>) and [LICENSE-APACHE](<../LICENSE-APACHE>).
+The [DiskANN 0.60.0 license, notice, and provenance](<diskann-0.60.0/PROVENANCE.json>)
 are pinned to the release's recorded source revision; its Microsoft and NSG
 copyright/permission notices must accompany the compiled components.
 The [selected Rust runtime inventory](<rust-runtime/MANIFEST.json>) additionally
@@ -13,9 +14,10 @@ certification; the [inventory scope](<rust-runtime/README.md>) identifies its li
 CMake installs these files under `vectorlite_py/licenses`, together with the
 hnswlib and Highway copyrights from the **selected native installation**. Wheel
 staging copies that same directory into each native npm package's `src/licenses`.
-The project license is also present at each npm package root. The wrapper package
-and native package metadata continue to identify the project's Apache license;
-bundled MIT components retain their own notices.
+The project `LICENSE`, `LICENSE-MIT`, and `LICENSE-APACHE` files are also present
+at each npm package root. The wrapper package and native package metadata
+identify the project's `MIT OR Apache-2.0` license; bundled third-party
+components retain their own notices.
 
 ## macOS release floor
 

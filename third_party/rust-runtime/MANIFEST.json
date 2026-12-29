@@ -6917,7 +6917,7 @@
       "version": "1.0.23"
     }
   ],
-  "scope": "Conservative union of selected external normal runtime dependencies for official target triples; build/dev/proc-macro dependencies and unused optional dependency branches excluded. Project/workspace license and native HNSW/Highway notices are packaged separately. Rust standard-library/toolchain licensing is outside this crate inventory. This manifest is provenance, not legal review or a redistribution-compliance certification.",
+  "scope": "Conservative union of selected external normal runtime dependencies for official target triples; build/dev/proc-macro dependencies and unused optional dependency branches excluded. Project/workspace MIT OR Apache-2.0 license files and native HNSW/Highway notices are packaged separately. Rust standard-library/toolchain licensing is outside this crate inventory. This manifest is provenance, not legal review or a redistribution-compliance certification.",
   "target_triples": [
     "x86_64-unknown-linux-gnu",
     "x86_64-pc-windows-msvc",

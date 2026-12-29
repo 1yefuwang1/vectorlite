@@ -140,3 +140,7 @@ Notes for Node.js callers:
 - `node:sqlite` binds JavaScript numbers as SQLite REAL values. Bind rowid
   constraints and integer `knn_param` values as `BigInt` when they are
   parameters (for example, `db.prepare('... WHERE rowid=?').run(1n)`).
+
+# License
+This package is dual-licensed under `MIT OR Apache-2.0`. See `LICENSE`,
+`LICENSE-MIT`, and `LICENSE-APACHE`.
