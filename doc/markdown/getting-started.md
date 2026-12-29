@@ -8,7 +8,7 @@ The packaged extension is implemented in Rust, with native hnswlib and Highway S
 
 Official release and CI platforms are Linux x64, Linux aarch64, Windows x64 and macOS Apple Silicon (arm64). The macOS arm64 wheel requires macOS 11.0 or newer; Intel macOS is not supported.
 
-Use a Python build with loadable SQLite extensions enabled. Vectorlite requires Python >= 3.11 and SQLite >= 3.20; rowid lookups and metadata filtering require SQLite >= 3.38. Python 3.11 or newer with a recent bundled SQLite is recommended. On SQLite >= 3.31, vectorlite tables cannot be accessed from views or triggers; issue queries and save/load commands directly from application SQL.
+Use a Python build with loadable SQLite extensions enabled. Vectorlite requires Python >= 3.11 and SQLite >= 3.20; rowid lookups and metadata filtering require SQLite >= 3.38. Python 3.11 or newer with a recent bundled SQLite is recommended. On SQLite >= 3.31, vectorlite tables cannot be accessed from views or triggers; issue queries and save/load commands directly from application SQL. Load the extension once per process against a single SQLite runtime. Reinstalling the same API table pointer is allowed.
 
 Below is a minimal example of using vectorlite. It can also be found in the [examples folder](https://github.com/1yefuwang1/vectorlite/tree/main/examples).
 
@@ -73,7 +73,7 @@ conn.close()
 
 ```
 
-More examples can be found in the [examples](https://github.com/1yefuwang1/vectorlite/tree/main/examples) folder. For persistence, issue explicit `INSERT INTO <table>(operation, path) VALUES('save'|'load', ...)` commands from application SQL in autocommit mode. HNSW mutations are nontransactional: `ROLLBACK` does not restore the in-memory graph. New saves have a versioned schema descriptor; raw legacy files use the receiving table's declared schema. Hidden `operation` and `path` columns read as NULL. See the [API reference](<api.md>) for details.
+More examples can be found in the [examples](https://github.com/1yefuwang1/vectorlite/tree/main/examples) folder. For persistence, issue explicit `INSERT INTO <table>(operation, path) VALUES('save'|'load'|'load_legacy', ...)` commands from application SQL in autocommit mode. HNSW INSERT/UPDATE/DELETE and `save`/`load`/`load_legacy` require autocommit and are rejected inside a transaction. New saves write a checksummed v2 `VLTIDX01` envelope; default `load` accepts v1 and v2. Raw legacy files are host-endian and require `load_legacy`, whose schema comes from the receiving table. When `VECTORLITE_INDEX_DIR` is set, save/load reject `..` and paths outside that directory. Hidden `operation`, `path`, and `filter` columns read as NULL. The packed `filter` BLOB is little-endian 8-byte rowids. See the [API reference](<api.md>) for details.
 
 **Breaking change for existing users:** the third file-path argument to `CREATE VIRTUAL TABLE` has been removed, along with automatic loading and saving. Remove that argument and explicitly `load` an existing index after creating the table. **Save changes before closing the connection**; otherwise, the in-memory changes are lost. See the [persistence migration guide](<api.md#breaking-change-explicit-index-persistence>) for before/after SQL and existing-database considerations.
 
@@ -107,7 +107,10 @@ cur.executemany(
 # Ingest is canonical; publish a graph generation before querying.
 # publish() runs index_prepare, snapshot, build, import, validate, publish
 # and index_cleanup_step. Recover a lost candidate with index_cancel or
-# index_restart. Run maintenance in autocommit; do not wrap it in BEGIN.
+# index_restart. If index_claim_build commits but this connection loses the
+# in-memory session, recover with index_cancel (force), the original
+# connection, or a retry of index_claim_build. Run maintenance in autocommit;
+# do not wrap it in BEGIN.
 publish(conn, table='embeddings')
 
 print(cur.execute(

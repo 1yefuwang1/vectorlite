@@ -18,6 +18,8 @@ const vectorlite = require('vectorlite');
 
 const db = new DatabaseSync(':memory:', { allowExtension: true });
 db.loadExtension(vectorlite.vectorlitePath());
+// Load once per process against a single SQLite runtime. Reinstalling the same
+// API table pointer is allowed.
 
 console.log(db.prepare('select vectorlite_info()').all());
 
@@ -56,8 +58,9 @@ HNSW also supports `float16` / `bfloat16` storage and inner-product (`ip`)
 distance. JSON helpers (`vector_from_json` / `vector_to_json`) are float32;
 half-precision HNSW tables still use float32 blobs. Use a file-backed database
 for disk storage. `:memory:` still works but keeps all pages in RAM. Only SQLite
-3.38 or newer is required for DiskANN. Load the extension into one SQLite
-runtime per process.
+3.38 or newer is required for DiskANN. Load the extension once per process
+against a single SQLite runtime. Reinstalling the same API table pointer is
+allowed.
 
 ```javascript
 const { DatabaseSync } = require('node:sqlite');
@@ -81,8 +84,10 @@ console.log(db.prepare('SELECT rowid FROM embeddings WHERE ' +
 The package exports `status`, `control`, `publish`, `packVector` and
 `knnParamBind`. `publish` runs the fenced protocol for a quiescent bulk load,
 including `index_cleanup_step`. Recover a lost candidate with `index_cancel` or
-`index_restart` through `control`. Run each maintenance statement in autocommit
-mode and do not wrap the campaign in `BEGIN`:
+`index_restart` through `control`. If `index_claim_build` commits durably but
+this connection loses the in-memory session, recover with `index_cancel`
+(`force`), the original connection, or a retry of `index_claim_build`. Run each
+maintenance statement in autocommit mode and do not wrap the campaign in `BEGIN`:
 
 ```javascript
 vectorlite.publish(db, 'embeddings');
@@ -128,13 +133,15 @@ Notes for Node.js callers:
 - The `insert_batch` control operation uses a tagged native pointer; it is not
   available from `node:sqlite`. Use ordinary multi-row `INSERT` statements.
 - The HNSW `save`/`load` file commands do not apply to DiskANN. Current builds
-  reject them with `unknown DiskANN control operation`. Persist DiskANN data
-  with a SQLite backup; the graph is stored in the SQLite database and survives
-  reconnects automatically.
+  reject them with `DiskANN data persists inside SQLite; use SQLite backup instead of save/load`.
+  Persist DiskANN data with a SQLite backup; the graph is stored in the SQLite
+  database and survives reconnects automatically.
 - Hidden `operation` and `path` columns read as SQL NULL. DiskANN status is
   `vectorlite_index_status`. `vectorlite_atomic_write` is internal.
-- HNSW INSERT/UPDATE/DELETE and `save`/`load` are nontransactional. Issue them
-  in autocommit; `ROLLBACK` does not restore the HNSW graph.
+- Direct shadow-table and `sqlite3_blob_write` edits are not a supported API.
+- HNSW INSERT/UPDATE/DELETE and `save`/`load`/`load_legacy` require autocommit
+  and are rejected inside a transaction. Default HNSW `load` requires a
+  versioned `VLTIDX01` envelope; raw files require `load_legacy`.
 - `node:sqlite` binds JavaScript numbers as SQLite REAL values. Bind rowid
   constraints, `k`, and integer HNSW `ef` as `BigInt` when they are parameters
   (for example, `db.prepare('... WHERE rowid=?').run(1n)`). DiskANN's third

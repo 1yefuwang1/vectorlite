@@ -1769,7 +1769,8 @@ unsafe extern "C" fn x_update(
 // SQLite owns semantic undo, including statement savepoints: a single VUpdate
 // callback alone is not a sufficient journal boundary for several shadow writes.
 // No graph/workspace is buffered between callbacks, and xCommit must never do
-// fallible I/O. HNSW remains intentionally nontransactional despite these hooks.
+// fallible I/O. HNSW mutations require autocommit and are rejected inside a
+// transaction; these hooks stay no-ops because HNSW has no undo log.
 unsafe extern "C" fn x_transaction(_p_vtab: *mut sqlite3_vtab) -> c_int {
     ffi::SQLITE_OK as c_int
 }

@@ -339,6 +339,20 @@ def test_per_maintenance_overrides_do_not_change_declaration_defaults(conn):
     assert status(conn)['current_job'] is None
 
 
+def test_diskann_integer_ef_knn_param_is_accepted_then_rejected_by_search(diskann):
+    insert(diskann, 1, [1.0] * DIM)
+    blob = vector([1.0] * DIM)
+    diskann.execute('select knn_param(?, 1, ?)', (blob, 10)).fetchone()
+    with pytest.raises(
+        sqlite3.OperationalError,
+        match='integer ef is an HNSW option; DiskANN uses JSON search_list_size',
+    ):
+        diskann.execute(
+            'select rowid from vectors where knn_search(embedding, knn_param(?, 1, ?))',
+            (blob, 10),
+        ).fetchall()
+
+
 def test_python_cannot_bind_native_batch_and_save_load_are_not_supported(diskann):
     insert(diskann, 1, [1.0] * DIM)
     publish(diskann)
@@ -354,7 +368,10 @@ def test_python_cannot_bind_native_batch_and_save_load_are_not_supported(diskann
     with tempfile.TemporaryDirectory() as directory:
         path = os.path.join(directory, 'index.bin')
         for operation in ('save', 'load'):
-            with pytest.raises(sqlite3.OperationalError):
+            with pytest.raises(
+                sqlite3.OperationalError,
+                match='DiskANN data persists inside SQLite; use SQLite backup instead of save/load',
+            ):
                 diskann.execute(
                     'insert into vectors(operation, path) values (?, ?)',
                     (operation, path)).fetchall()

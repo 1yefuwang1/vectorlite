@@ -284,7 +284,7 @@ test('DiskANN rejects file commands, native batch values and rolls back late fai
             for (const operation of ['save', 'load']) {
                 assert.throws(
                     () => db.prepare('INSERT INTO vectors(operation,path) VALUES(?,?)').run(operation, index),
-                    /unknown DiskANN control operation/,
+                    /DiskANN data persists inside SQLite; use SQLite backup instead of save\/load/,
                 );
             }
             assert.equal(fs.existsSync(index), false);

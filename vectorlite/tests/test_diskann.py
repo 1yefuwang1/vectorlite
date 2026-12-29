@@ -915,7 +915,10 @@ def test_diskann_has_no_external_file_command(conn, tmp_path, operation):
     _seed(conn)
     path = tmp_path / "not-an-index.bin"
     before = _snapshot(conn)
-    with pytest.raises(sqlite3.DatabaseError):
+    with pytest.raises(
+        sqlite3.DatabaseError,
+        match="DiskANN data persists inside SQLite; use SQLite backup instead of save/load",
+    ):
         conn.execute("INSERT INTO v(operation,path) VALUES(?,?)", (operation, str(path)))
     assert not path.exists()
     assert _snapshot(conn) == before

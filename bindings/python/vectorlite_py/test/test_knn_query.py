@@ -146,3 +146,19 @@ def test_unconstrained_scan_is_rejected(conn):
     # vectorlite requires a knn_search or rowid constraint on every query.
     with pytest.raises(sqlite3.OperationalError):
         cur.execute('select rowid from t').fetchall()
+
+
+def test_hnsw_json_knn_param_is_accepted_then_rejected_by_search(conn):
+    vectors = random_vectors(np.random.default_rng(32), 5, DIM)
+    cur = conn.cursor()
+    _fill(cur, vectors, space='l2', max_elements=10)
+    options = '{"search_list_size": 8}'
+    cur.execute('select knn_param(?, 1, ?)', (vectors[0].tobytes(), options)).fetchone()
+    with pytest.raises(
+        sqlite3.OperationalError,
+        match='search_list_size is a DiskANN option; HNSW uses integer ef',
+    ):
+        cur.execute(
+            'select rowid from t where knn_search(e, knn_param(?, 1, ?))',
+            (vectors[0].tobytes(), options),
+        ).fetchall()

@@ -558,3 +558,34 @@ def test_index_dir_rejects_parent_components(conn, tmp_path, monkeypatch):
             "INSERT INTO v(operation,path) VALUES('save',?)",
             (str(tmp_path / ".." / "escape.bin"),),
         )
+
+
+def test_hnsw_json_knn_param_is_accepted_then_rejected_by_search(conn):
+    blob = conn.execute("SELECT vector_from_json('[1,2]')").fetchone()[0]
+    options = '{"search_list_size": 8}'
+    conn.execute("SELECT knn_param(?, 1, ?)", (blob, options)).fetchone()
+    with pytest.raises(
+        sqlite3.OperationalError,
+        match="search_list_size is a DiskANN option; HNSW uses integer ef",
+    ):
+        conn.execute(
+            "SELECT rowid FROM v WHERE knn_search(embedding, knn_param(?, 1, ?))",
+            (blob, options),
+        ).fetchall()
+
+
+def test_diskann_integer_ef_knn_param_is_accepted_then_rejected_by_search(conn):
+    conn.execute(
+        "CREATE VIRTUAL TABLE d USING vectorlite(embedding float32[2] l2, "
+        "diskann(degree=4, build_list_size=8, quantization=none))"
+    )
+    blob = conn.execute("SELECT vector_from_json('[1,2]')").fetchone()[0]
+    conn.execute("SELECT knn_param(?, 1, ?)", (blob, 10)).fetchone()
+    with pytest.raises(
+        sqlite3.OperationalError,
+        match="integer ef is an HNSW option; DiskANN uses JSON search_list_size",
+    ):
+        conn.execute(
+            "SELECT rowid FROM d WHERE knn_search(embedding, knn_param(?, 1, ?))",
+            (blob, 10),
+        ).fetchall()
