@@ -1,0 +1,24 @@
+{
+  "name": "@1yefuwang1/vectorlite-linux-arm64",
+  "version": "0.3.0",
+  "homepage": "https://github.com/1yefuwang1/vectorlite",
+  "main": "src/index.js",
+  "files": [
+    "src",
+    "LICENSE"
+  ],
+  "author": "1yefuwang1@gmail.com",
+  "license": "Apache-2.0",
+  "description": "A fast and tunable vector search extension for SQLite",
+  "keywords": [
+    "sqlite3",
+    "vector database",
+    "vectordb"
+  ],
+  "os": [
+    "linux"
+  ],
+  "cpu": [
+    "arm64"
+  ]
+}

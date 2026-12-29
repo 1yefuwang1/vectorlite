@@ -5,7 +5,7 @@ The extension's own [Apache-2.0 license](<../LICENSE>) is unchanged. The
 are pinned to the release's recorded source revision; its Microsoft and NSG
 copyright/permission notices must accompany the compiled components.
 The [selected Rust runtime inventory](<rust-runtime/MANIFEST.json>) additionally
-records the normal dependency union for all three official targets, with exact
+records the normal dependency union for all official targets, with exact
 upstream texts and source-comment notices. It preserves declared SPDX alternatives
 without choosing one. This is provenance data, not legal review or a compliance
 certification; the [inventory scope](<rust-runtime/README.md>) identifies its limits.

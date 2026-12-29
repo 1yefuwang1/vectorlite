@@ -92,6 +92,24 @@ if((CMAKE_SYSTEM_NAME STREQUAL "Windows" OR
     set(VCPKG_TARGET_TRIPLET "x64-windows-static-md" CACHE STRING "vcpkg target triplet")
 endif()
 
+# Linux source and wheel builds use the Release-only community triplets so vcpkg
+# does not compile an unused Debug half of every native port. Select the host
+# architecture when the caller did not pin a triplet. CMAKE_HOST_SYSTEM_PROCESSOR
+# is empty until project() on some CMake versions, so query OS_PLATFORM as well.
+if((CMAKE_SYSTEM_NAME STREQUAL "Linux" OR
+    (NOT CMAKE_SYSTEM_NAME AND CMAKE_HOST_SYSTEM_NAME STREQUAL "Linux")) AND
+   NOT DEFINED VCPKG_TARGET_TRIPLET)
+    set(_vectorlite_host_arch "${CMAKE_HOST_SYSTEM_PROCESSOR}")
+    if(NOT _vectorlite_host_arch)
+        cmake_host_system_information(RESULT _vectorlite_host_arch QUERY OS_PLATFORM)
+    endif()
+    if(_vectorlite_host_arch MATCHES "^(aarch64|arm64|ARM64)$")
+        set(VCPKG_TARGET_TRIPLET "arm64-linux-release" CACHE STRING "vcpkg target triplet")
+    elseif(_vectorlite_host_arch MATCHES "^(x86_64|amd64|AMD64)$")
+        set(VCPKG_TARGET_TRIPLET "x64-linux-release" CACHE STRING "vcpkg target triplet")
+    endif()
+endif()
+
 project(vectorlite VERSION ${VECTORLITE_VERSION} LANGUAGES C CXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)

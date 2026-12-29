@@ -1,7 +1,7 @@
 # Selected Rust runtime crate notice inventory
 
 [MANIFEST.json](<MANIFEST.json>) records the conservative union of external
-normal dependencies selected for Linux x64, Windows x64/MSVC, and macOS arm64
+normal dependencies selected for Linux x64, Linux aarch64, Windows x64/MSVC, and macOS arm64
 by the locked default extension build. Build/development-only edges, proc-macro
 subtrees, and unused optional branches are excluded. The project/workspace
 Apache license and native Highway/hnswlib notices are packaged separately.

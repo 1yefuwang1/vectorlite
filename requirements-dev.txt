@@ -1,2 +1,2 @@
-numpy>=2.5.5
+numpy>=2.4.0
 pytest>=9.2.0

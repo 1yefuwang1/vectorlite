@@ -44,7 +44,8 @@ test('native npm payload includes unchanged project and pinned component notices
     assert.equal(runtime.format_version, 1);
     assert.deepEqual(runtime.unresolved_notice_gaps, []);
     assert.deepEqual(new Set(runtime.target_triples), new Set([
-        'x86_64-unknown-linux-gnu', 'x86_64-pc-windows-msvc', 'aarch64-apple-darwin',
+        'x86_64-unknown-linux-gnu', 'aarch64-unknown-linux-gnu',
+        'x86_64-pc-windows-msvc', 'aarch64-apple-darwin',
     ]));
     assert.equal(runtime.packages.length, 65);
     for (const crate of runtime.packages) {

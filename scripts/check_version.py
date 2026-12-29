@@ -3,6 +3,11 @@
 
 Usage: python scripts/check_version.py
 Exit code 0 if all versions match, 1 if any mismatch.
+
+Nightly workflow stamps rewrite packaging versions in the working tree:
+Python uses PEP 440 ``X.Y.Z.devYYYYMMDDNN``, while npm, Cargo, and
+``vectorlite_py.__version__`` use ``X.Y.Z-nightly.YYYYMMDD[.N]``. VERSION and
+vcpkg stay on the numeric base so CMake can still parse the project version.
 """
 
 import json
@@ -12,9 +17,29 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 
+BASE_VERSION_RE = re.compile(r"^\d+\.\d+\.\d+$")
+PYTHON_NIGHTLY_RE = re.compile(r"^(\d+\.\d+\.\d+)\.dev(\d{8})(\d{2})$")
+NPM_NIGHTLY_RE = re.compile(r"^(\d+\.\d+\.\d+)-nightly\.(\d{8})(?:\.(\d+))?$")
+
+NODEJS_PACKAGES = [
+    "vectorlite",
+    "vectorlite-darwin-arm64",
+    "vectorlite-linux-arm64",
+    "vectorlite-linux-x64",
+    "vectorlite-win32-x64",
+]
+
 
 def read_expected_version() -> str:
     return (ROOT / "VERSION").read_text().strip()
+
+
+def read_pyproject_version() -> str:
+    text = (ROOT / "pyproject.toml").read_text()
+    match = re.search(r'^version = "(.+)"', text, re.MULTILINE)
+    if not match:
+        raise SystemExit("pyproject.toml: version pattern not found")
+    return match.group(1)
 
 
 def check_file_regex(path: Path, pattern: str, expected: str, errors: list) -> None:
@@ -33,38 +58,7 @@ def check_json_version(path: Path, expected: str, errors: list) -> None:
         errors.append(f"  {path}: found '{actual}', expected '{expected}'")
 
 
-def main() -> None:
-    expected = read_expected_version()
-    print(f"Expected version: {expected}")
-
-    errors: list[str] = []
-
-    # pyproject.toml
-    check_file_regex(
-        ROOT / "pyproject.toml",
-        r'^version = "(.+)"',
-        expected,
-        errors,
-    )
-
-    # Python __init__.py
-    check_file_regex(
-        ROOT / "bindings" / "python" / "vectorlite_py" / "__init__.py",
-        r"^__version__ = '(.+)'",
-        expected,
-        errors,
-    )
-
-    # vcpkg.json
-    check_file_regex(
-        ROOT / "vcpkg.json",
-        r'"version-string": "(.+)"',
-        expected,
-        errors,
-    )
-
-    # The shipped extension reports CARGO_PKG_VERSION; include both Rust crates
-    # and their workspace lockfile records in the release consistency check.
+def check_cargo(expected: str, errors: list) -> None:
     for manifest in [
         ROOT / "Cargo.toml",
         ROOT / "vectorlite" / "vectorlite-sqlite-sys" / "Cargo.toml",
@@ -78,17 +72,12 @@ def main() -> None:
             errors,
         )
 
-    # Node.js package.json files
+
+def check_nodejs(expected: str, errors: list) -> None:
     nodejs_dir = ROOT / "bindings" / "nodejs" / "packages"
-    for pkg_name in [
-        "vectorlite",
-        "vectorlite-darwin-arm64",
-        "vectorlite-linux-x64",
-        "vectorlite-win32-x64",
-    ]:
+    for pkg_name in NODEJS_PACKAGES:
         check_json_version(nodejs_dir / pkg_name / "package.json", expected, errors)
 
-    # Main package optionalDependencies
     main_pkg = json.loads((nodejs_dir / "vectorlite" / "package.json").read_text())
     for dep, ver in main_pkg.get("optionalDependencies", {}).items():
         if ver != expected:
@@ -96,6 +85,92 @@ def main() -> None:
                 f"  {nodejs_dir / 'vectorlite' / 'package.json'}: "
                 f"optionalDependencies[{dep}] = '{ver}', expected '{expected}'"
             )
+
+
+def npm_version_for(base: str, date: str, rebuild: int) -> str:
+    if rebuild == 0:
+        return f"{base}-nightly.{date}"
+    return f"{base}-nightly.{date}.{rebuild}"
+
+
+def check_release_versions(expected: str, errors: list) -> None:
+    check_file_regex(
+        ROOT / "pyproject.toml",
+        r'^version = "(.+)"',
+        expected,
+        errors,
+    )
+    check_file_regex(
+        ROOT / "bindings" / "python" / "vectorlite_py" / "__init__.py",
+        r"^__version__ = '(.+)'",
+        expected,
+        errors,
+    )
+    check_file_regex(
+        ROOT / "vcpkg.json",
+        r'"version-string": "(.+)"',
+        expected,
+        errors,
+    )
+    check_cargo(expected, errors)
+    check_nodejs(expected, errors)
+
+
+def check_nightly_versions(base: str, python_version: str, errors: list) -> None:
+    match = PYTHON_NIGHTLY_RE.match(python_version)
+    if not match or match.group(1) != base:
+        errors.append(
+            f"  pyproject.toml: found '{python_version}', expected a {base}.devYYYYMMDDNN nightly"
+        )
+        return
+
+    date = match.group(2)
+    rebuild = int(match.group(3))
+    npm_version = npm_version_for(base, date, rebuild)
+
+    check_file_regex(
+        ROOT / "bindings" / "python" / "vectorlite_py" / "__init__.py",
+        r"^__version__ = '(.+)'",
+        npm_version,
+        errors,
+    )
+    # CMake project(VERSION) and the vcpkg manifest stay on the numeric base.
+    check_file_regex(
+        ROOT / "vcpkg.json",
+        r'"version-string": "(.+)"',
+        base,
+        errors,
+    )
+    check_cargo(npm_version, errors)
+    check_nodejs(npm_version, errors)
+
+    npm_match = NPM_NIGHTLY_RE.match(npm_version)
+    if not npm_match:
+        errors.append(f"  derived npm version '{npm_version}' is not a nightly SemVer")
+
+
+def main() -> None:
+    global ROOT
+    if len(sys.argv) == 3 and sys.argv[1] == "--root":
+        ROOT = Path(sys.argv[2]).resolve()
+    elif len(sys.argv) != 1:
+        print(f"Usage: {sys.argv[0]} [--root PATH]")
+        sys.exit(1)
+
+    expected = read_expected_version()
+    print(f"Expected version: {expected}")
+
+    errors: list[str] = []
+    if not BASE_VERSION_RE.match(expected):
+        errors.append(f"  VERSION: found '{expected}', expected a numeric X.Y.Z release")
+        pyproject_version = expected
+    else:
+        pyproject_version = read_pyproject_version()
+        if pyproject_version == expected:
+            check_release_versions(expected, errors)
+        else:
+            print(f"Nightly Python version: {pyproject_version}")
+            check_nightly_versions(expected, pyproject_version, errors)
 
     if errors:
         print("Version mismatches found:")
