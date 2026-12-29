@@ -116,7 +116,7 @@ pub(crate) struct ShadowStamp {
 
 /// Per-generation code-slab geometry, identical to the builder packing.
 ///
-/// This is the same arithmetic Format 6's operation-local reader uses, kept here
+/// This is the same arithmetic Format 7's operation-local reader uses, kept here
 /// so the cache and the uncached read path can never disagree about which slab
 /// holds a local id or how many bytes that slab must store.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

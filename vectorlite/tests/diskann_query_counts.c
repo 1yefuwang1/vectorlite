@@ -150,7 +150,10 @@ enum {
    * so a new eager read or a leaked prepare cannot hide. */
   PREPARE_LIMIT = 16,
   /* Demotion must prepare far more than the retained reader set. */
-  FORCED_DEMOTE_MIN_EXTRA_PREPARES = 8,
+  /* Chunked rerank prepares one statement per 16 candidates, so demotion still
+   * prepares more than the retained baseline but no longer one statement per
+   * candidate. */
+  FORCED_DEMOTE_MIN_EXTRA_PREPARES = 2,
   /* Measured Phase-4 exact value: the fixed setup/header prepares the partial
    * route issues before its reader allowance closes (metadata, generation, root,
    * retired count, identity/state probes, schema stamp and the cache-key
@@ -2099,7 +2102,7 @@ static void test_cross_generation_wal(const char *extension,
     sqlite3_stmt *prime = NULL;
     int prime_rc;
     written = snprintf(prime_sql, sizeof(prime_sql),
-                       "SELECT rowid FROM %s WHERE rowid=-1", WAL_TABLE);
+                       "SELECT rowid FROM %s WHERE rowid=0", WAL_TABLE);
     REQUIRE(written > 0 && (size_t)written < sizeof(prime_sql));
     REQUIRE(sqlite3_prepare_v2(reader, prime_sql, -1, &prime, NULL) ==
             SQLITE_OK);

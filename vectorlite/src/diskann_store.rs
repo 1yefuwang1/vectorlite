@@ -1,4 +1,4 @@
-//! SQLite-authoritative deferred DiskANN canonical/version storage (Format7).
+//! SQLite-authoritative deferred DiskANN canonical/version storage (Format 7).
 //! Mutations remain inside the ordinary two-row journal carrier. No constructor,
 //! graph traversal, runtime, background work, recovery write, or GC is performed
 //! by canonical DML or open. All names refer to the borrowed host connection.
@@ -271,7 +271,7 @@ pub(crate) struct GraphNodeRecord {
     pub(crate) native_local_id: u64,
     pub(crate) entry_id: Option<u64>,
     pub(crate) frozen_vector: Option<Vec<u8>>,
-    /// Four-byte `native_local_id` slots in stored order (Format 6 adjacency).
+    /// Four-byte `native_local_id` slots in stored order (Format 7 adjacency).
     pub(crate) neighbors: Vec<u32>,
 }
 /// Durable progress is authoritative; no state here survives a callback.
@@ -577,11 +577,12 @@ impl WriterStatements {
 /// (D3.2/P3c).
 ///
 /// Tier-A slots (0..=5) are the per-route readers admitted inside the query's
-/// reader allowance. Tier-B slots (6..=13) are the setup/pragma statements, the
-/// lazily admitted frozen-root score reader and the exact route's frozen-root
-/// node reader, whose retention is bounded by the pre-`open_navigation`
-/// `tier_b_budget` split. Every slot holds only a `SELECT` or a read-only
-/// `PRAGMA`: no DML and no borrowed pointer ever survives a callback.
+/// reader allowance. Tier-B slots (6..=15) are the setup/pragma statements, the
+/// lazily admitted frozen-root score reader, the exact route's frozen-root
+/// node reader, and the shape-stable chunked point readers, whose retention is
+/// bounded by the pre-`open_navigation` `tier_b_budget` split. Every slot holds
+/// only a `SELECT` or a read-only `PRAGMA`: no DML and no borrowed pointer ever
+/// survives a callback.
 pub(crate) const QSLOT_NODE_EXPAND: usize = 0;
 pub(crate) const QSLOT_RERANK_POINT: usize = 1;
 pub(crate) const QSLOT_NODE_IDENTITY: usize = 2;
@@ -606,8 +607,14 @@ pub(crate) const QSLOT_ROOT_SCORE: usize = 12;
 /// it. It is a Tier-B slot: a warm query returns it through `with_pooled_reader`
 /// only inside the exact envelope the route just committed to.
 pub(crate) const QSLOT_ROOT_NODE: usize = 13;
+/// Shape-stable `IN (?1…?16)` rerank reader. Admitted lazily after the first
+/// quantized rerank so a warm query does not re-prepare the chunk SQL.
+pub(crate) const QSLOT_RERANK_CHUNK: usize = 14;
+/// Shape-stable `IN (?2…?17)` exact-IN reader. Admitted lazily after the first
+/// exact `rowid IN` probe so a warm filtered query does not re-prepare.
+pub(crate) const QSLOT_EXACT_IN_CHUNK: usize = 15;
 /// Total read-only query slots (Tier-A plus Tier-B).
-pub(crate) const QUERY_SLOTS: usize = 14;
+pub(crate) const QUERY_SLOTS: usize = 16;
 /// First Tier-B slot: slots at or above this index are setup/pragma reads.
 pub(crate) const QUERY_TIER_A_SLOTS: usize = 6;
 
@@ -629,6 +636,8 @@ const _: [usize; QUERY_SLOTS] = [
     QSLOT_PRAGMA_SCHEMA_VERSION,
     QSLOT_ROOT_SCORE,
     QSLOT_ROOT_NODE,
+    QSLOT_RERANK_CHUNK,
+    QSLOT_EXACT_IN_CHUNK,
 ];
 
 /// One retained read-only query statement plus the budget evidence around it.
@@ -1044,7 +1053,7 @@ fn job_sql(table: &DiskAnnTable) -> String {
 /// pooled statement and `read_graph_node` can never disagree about which
 /// columns, length bound or adjacency projection they validate.
 pub(crate) fn graph_node_sql(table: &DiskAnnTable) -> String {
-    // Format 6 addresses a node by its packed `node_key` INTEGER PRIMARY KEY, so
+    // Format 7 addresses a node by its packed `node_key` INTEGER PRIMARY KEY, so
     // this is `SEARCH ... USING INTEGER PRIMARY KEY (rowid=?)` with no index and
     // no `generation_id` prefix scan.
     format!(
@@ -1195,7 +1204,7 @@ impl DiskAnnTable {
     /// Starts one operation's exclusive lease over the navigation cache (D1).
     ///
     /// Returns `None` - never panics and never borrows the cell - while another
-    /// lease is outstanding, so a nested call simply runs the uncached Format 6
+    /// lease is outstanding, so a nested call simply runs the uncached Format 7
     /// path with its own operation-local reads.
     pub(crate) fn begin_nav_cache(&self) -> Option<NavCacheLease<'_>> {
         if self.nav_cache_in_use.get() {
@@ -1743,7 +1752,7 @@ impl DiskAnnTable {
         } else {
             None
         };
-        // Format 6 slots carry only the four-byte `native_local_id`; the frozen
+        // Format 7 slots carry only the four-byte `native_local_id`; the frozen
         // root is the ordinary id `total_count`, and the owner may never appear.
         let local_id =
             u32::try_from(id).map_err(|_| corrupt("DiskANN local node ID exceeds generation"))?;

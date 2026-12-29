@@ -412,9 +412,14 @@ fn resolve(
     let finish = s.finish();
     let (name, parsed) = result?;
     finish?;
-    // Force this proved vectorlite table's xConnect; every reader, including the vtab cursor, closes.
+    // Force this proved vectorlite table's xConnect and xFilter. Status and
+    // control must drop any retained writer statements on the live vtab before
+    // a later measured query; xFilter is the public path that does that.
+    // An empty packed filter enters xFilter and releases the writer set without
+    // a population lookup. Negative rowids are rejected, and a missing rowid
+    // still reads the current/entries point shape that status must not touch.
     connection.execute(&format!(
-        "SELECT rowid FROM {}.{} WHERE rowid=-1",
+        "SELECT rowid FROM {}.{} WHERE filter=x''",
         quote_identifier(schema)?,
         quote_identifier(&name)?
     ))?;
@@ -865,7 +870,24 @@ pub(crate) fn after_action(
 ) -> Result<()> {
     match e {
         ActionEffect::None => Ok(()),
-        ActionEffect::Claim(job, fence) => registration.claimed(&a.target.binding, job, fence),
+        ActionEffect::Claim(job, fence) => {
+            // Durable claim already committed. Registration::claimed is
+            // idempotent for the same owner/job/fence, so retry once and, if
+            // the in-memory record still cannot be stored, tell the operator
+            // to cancel with force rather than leaving a silent split brain.
+            match registration.claimed(&a.target.binding, job, fence) {
+                Ok(()) => Ok(()),
+                Err(_) => registration.claimed(&a.target.binding, job, fence).map_err(|error| {
+                    crate::index_error::IndexError::with_code(
+                        error.code,
+                        format!(
+                            "{}; DiskANN claim persisted but registration failed; retry index_claim_build or run index_cancel with force",
+                            error.message
+                        ),
+                    )
+                }),
+            }
+        }
         ActionEffect::Forget => registration.forget(&a.target.binding),
     }
 }

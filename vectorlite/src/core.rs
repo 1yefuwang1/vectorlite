@@ -6,11 +6,12 @@
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
+use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::fs::File;
 use std::io::{Read, Seek, Write};
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 
 use crate::half::{Bf16Bits, F16Bits};
 use crate::hnsw::{Hnsw, Space};
@@ -37,11 +38,19 @@ impl Stored<'_> {
     }
 }
 
-// Version 1 envelope: magic, little-endian version and dimension, element,
+// Versioned envelope: magic, little-endian version and dimension, element,
 // metric, normalization, native-layout identifier, and raw payload byte length.
-// Legacy raw HNSW files use the receiving table's schema instead of a descriptor.
+// Version 2 appends a SHA-256 digest of the 32-byte prefix plus the payload.
+// Legacy raw HNSW files have no envelope and load only through `load_legacy`.
 const FILE_MAGIC: &[u8; 8] = b"VLTIDX01";
-const HEADER_LEN: usize = 32;
+const HEADER_LEN_V1: usize = 32;
+const HEADER_LEN_V2: usize = 64;
+const ENVELOPE_V1: u32 = 1;
+const ENVELOPE_V2: u32 = 2;
+/// Optional directory policy for HNSW save/load. When unset, paths keep the
+/// historical unrestricted behaviour. When set, `..` components are rejected
+/// and the resolved path must stay inside this directory.
+const INDEX_DIR_ENV: &str = "VECTORLITE_INDEX_DIR";
 
 pub struct Index {
     // Interior mutability so `load` can swap the underlying hnswlib index behind
@@ -132,9 +141,35 @@ impl Index {
 
     pub fn add(&self, v: &[f32], rowid: u64) -> Result<(), String> {
         let stored = self.encode(v)?;
-        self.index
+        // Native `current_count` includes deleted labels, so occupancy is decided
+        // by hnswlib. A deleted slot can be reused when `allow_replace_deleted`
+        // is set. Resize only when the live native capacity is still below the
+        // declared `max_elements`.
+        match self
+            .index
             .borrow()
             .add_point(stored.bytes(), rowid, self.allow_replace_deleted)
+        {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                if self.index.borrow().max_elements() < self.max_elements {
+                    self.index.borrow().resize(self.max_elements)?;
+                    return self.index.borrow().add_point(
+                        stored.bytes(),
+                        rowid,
+                        self.allow_replace_deleted,
+                    );
+                }
+                if error.contains("exceeds the specified limit")
+                    || error.contains("maximum number of elements")
+                    || self.index.borrow().current_count() >= self.max_elements
+                {
+                    Err(format!("HNSW index is at capacity ({})", self.max_elements))
+                } else {
+                    Err(error)
+                }
+            }
+        }
     }
 
     pub fn mark_delete(&self, rowid: u64) -> Result<(), String> {
@@ -199,10 +234,10 @@ impl Index {
         result
     }
 
-    fn descriptor(&self) -> [u8; 24] {
+    fn descriptor(&self, version: u32) -> [u8; 24] {
         let mut descriptor = [0u8; 24];
         descriptor[..8].copy_from_slice(FILE_MAGIC);
-        descriptor[8..12].copy_from_slice(&1u32.to_le_bytes());
+        descriptor[8..12].copy_from_slice(&version.to_le_bytes());
         descriptor[12..20].copy_from_slice(&(self.dim as u64).to_le_bytes());
         descriptor[20] = self.vector_type as u8;
         descriptor[21] = self.distance_type as u8;
@@ -213,13 +248,18 @@ impl Index {
         descriptor
     }
 
+    fn descriptor_matches(&self, header: &[u8], version: u32) -> bool {
+        header.len() >= 24 && header[..24] == self.descriptor(version)
+    }
+
     /// Writes a versioned, typed index to a sibling temporary file, checks and
     /// syncs every write, and atomically replaces the destination on success.
     pub fn save(&self, path: &str) -> Result<(), String> {
         if path.is_empty() {
             return Err("path must not be empty".to_string());
         }
-        self.save_to(Path::new(path))
+        let path = resolve_index_path(path)?;
+        self.save_to(&path)
             .map_err(|e| format!("failed to save index: {e}"))
     }
 
@@ -247,16 +287,27 @@ impl Index {
         let mut input = File::open(&payload).map_err(|e| e.to_string())?;
         let payload_len = input.metadata().map_err(|e| e.to_string())?.len();
         let mut output = tempfile::NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
-        output
-            .write_all(&self.descriptor())
-            .map_err(|e| e.to_string())?;
+        let descriptor = self.descriptor(ENVELOPE_V2);
+        output.write_all(&descriptor).map_err(|e| e.to_string())?;
         output
             .write_all(&payload_len.to_le_bytes())
             .map_err(|e| e.to_string())?;
-        let written = std::io::copy(&mut input, &mut output).map_err(|e| e.to_string())?;
-        if written != payload_len {
+        let mut hasher = Sha256::new();
+        hasher.update(descriptor);
+        hasher.update(payload_len.to_le_bytes());
+        let mut payload_bytes = Vec::new();
+        input
+            .read_to_end(&mut payload_bytes)
+            .map_err(|e| e.to_string())?;
+        if payload_bytes.len() as u64 != payload_len {
             return Err("native payload length changed during save".to_string());
         }
+        hasher.update(&payload_bytes);
+        let digest = hasher.finalize();
+        output.write_all(&digest).map_err(|e| e.to_string())?;
+        output
+            .write_all(&payload_bytes)
+            .map_err(|e| e.to_string())?;
         #[cfg(unix)]
         if let Some(permissions) = destination_permissions {
             output
@@ -270,42 +321,90 @@ impl Index {
         Ok(())
     }
 
-    /// Replaces the in-memory index only after validating the native payload.
-    /// Versioned files must also match the table's vector descriptor. Legacy raw
-    /// HNSW files use this table's dimension, element type, metric and normalization
-    /// policy; their stored bytes are accepted when the per-vector data size matches.
+    /// Replaces the in-memory index only after validating a versioned envelope.
+    /// Version 1 and version 2 files are accepted. Raw/legacy payloads require
+    /// the explicit `load_legacy` operation.
     pub fn load(&self, path: &str) -> Result<(), String> {
+        self.load_inner(path, false)
+    }
+
+    /// Loads a raw hnswlib payload that has no Vectorlite envelope. The declared
+    /// table space supplies dimension, element type, metric and normalization.
+    pub fn load_legacy(&self, path: &str) -> Result<(), String> {
+        self.load_inner(path, true)
+    }
+
+    fn load_inner(&self, path: &str, allow_legacy: bool) -> Result<(), String> {
         if path.is_empty() {
             return Err("path must not be empty".to_string());
         }
-        let mut input = File::open(path).map_err(|e| format!("cannot open index file: {e}"))?;
+        let path = resolve_index_path(path)?;
+        let mut input = File::open(&path).map_err(|e| format!("cannot open index file: {e}"))?;
         let file_len = input.metadata().map_err(|e| e.to_string())?.len();
-        let mut header = [0u8; HEADER_LEN];
-        input
-            .read_exact(&mut header)
-            .map_err(|e| format!("unsupported or truncated index header: {e}"))?;
-        let payload_len = if &header[..8] == FILE_MAGIC {
-            // A recognized envelope never falls back to the raw loader when its
-            // descriptor or length is invalid.
-            if header[..24] != self.descriptor() {
-                return Err("index descriptor mismatch: version, dimension, element type, metric, normalization, and native layout must match the table".to_string());
+        let mut prefix = [0u8; HEADER_LEN_V1];
+        let read = input.read(&mut prefix).map_err(|e| e.to_string())?;
+        let payload_len = if read >= 8 && &prefix[..8] == FILE_MAGIC {
+            if read < HEADER_LEN_V1 {
+                return Err("unsupported or truncated index header".to_string());
             }
-            let payload_len =
-                u64::from_le_bytes(header[24..32].try_into().expect("fixed header width"));
-            if payload_len.checked_add(HEADER_LEN as u64) != Some(file_len) {
-                return Err("index payload length does not match the envelope".to_string());
+            let version = u32::from_le_bytes(prefix[8..12].try_into().expect("version width"));
+            match version {
+                ENVELOPE_V1 => {
+                    if !self.descriptor_matches(&prefix, ENVELOPE_V1) {
+                        return Err("index descriptor mismatch: version, dimension, element type, metric, normalization, and native layout must match the table".to_string());
+                    }
+                    let payload_len =
+                        u64::from_le_bytes(prefix[24..32].try_into().expect("fixed header width"));
+                    if payload_len.checked_add(HEADER_LEN_V1 as u64) != Some(file_len) {
+                        return Err("index payload length does not match the envelope".to_string());
+                    }
+                    payload_len
+                }
+                ENVELOPE_V2 => {
+                    if !self.descriptor_matches(&prefix, ENVELOPE_V2) {
+                        return Err("index descriptor mismatch: version, dimension, element type, metric, normalization, and native layout must match the table".to_string());
+                    }
+                    let mut checksum = [0u8; 32];
+                    input
+                        .read_exact(&mut checksum)
+                        .map_err(|e| format!("unsupported or truncated index header: {e}"))?;
+                    let payload_len =
+                        u64::from_le_bytes(prefix[24..32].try_into().expect("fixed header width"));
+                    if payload_len.checked_add(HEADER_LEN_V2 as u64) != Some(file_len) {
+                        return Err("index payload length does not match the envelope".to_string());
+                    }
+                    let mut payload = vec![0u8; payload_len as usize];
+                    input
+                        .read_exact(&mut payload)
+                        .map_err(|e| format!("truncated index payload: {e}"))?;
+                    let mut hasher = Sha256::new();
+                    hasher.update(prefix);
+                    hasher.update(&payload);
+                    if hasher.finalize().as_slice() != checksum {
+                        return Err("index envelope checksum mismatch".to_string());
+                    }
+                    return self.install_loaded(std::io::Cursor::new(payload), payload_len);
+                }
+                _ => {
+                    return Err("unsupported index envelope version; expected 1 or 2".to_string());
+                }
             }
-            payload_len
-        } else {
-            // Legacy files have no Vectorlite metadata. The declared table space
-            // supplies it, while the same checked native loader validates their
-            // layout, per-vector byte size, graph links and effective capacity.
+        } else if allow_legacy {
             input.rewind().map_err(|e| e.to_string())?;
             file_len
+        } else {
+            return Err(
+                "index file is not a versioned VLTIDX01 envelope; use operation 'load_legacy' for raw HNSW files"
+                    .to_string(),
+            );
         };
+        self.install_loaded(input.take(payload_len), payload_len)
+    }
+
+    fn install_loaded<R: Read>(&self, input: R, payload_len: u64) -> Result<(), String> {
         let new_index = Hnsw::load(
             &self.space,
-            input.take(payload_len),
+            input,
             payload_len,
             self.max_elements,
             self.allow_replace_deleted,
@@ -316,6 +415,31 @@ impl Index {
         *self.index.borrow_mut() = new_index;
         Ok(())
     }
+}
+
+fn resolve_index_path(path: &str) -> Result<PathBuf, String> {
+    let requested = Path::new(path);
+    let Some(base) = std::env::var_os(INDEX_DIR_ENV).filter(|value| !value.is_empty()) else {
+        return Ok(requested.to_path_buf());
+    };
+    if requested
+        .components()
+        .any(|component| matches!(component, Component::ParentDir))
+    {
+        return Err(
+            "index path must not contain '..' when VECTORLITE_INDEX_DIR is set".to_string(),
+        );
+    }
+    let base = PathBuf::from(base);
+    let resolved = if requested.is_absolute() {
+        requested.to_path_buf()
+    } else {
+        base.join(requested)
+    };
+    if !resolved.starts_with(&base) {
+        return Err("index path is outside VECTORLITE_INDEX_DIR".to_string());
+    }
+    Ok(resolved)
 }
 
 /// Computes the distance between two equal-length f32 vectors via `ops`.

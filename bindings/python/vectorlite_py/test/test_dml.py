@@ -27,7 +27,7 @@ def test_duplicate_rowid_insert_is_rejected(conn):
     cur = conn.cursor()
     cur.execute(f'create virtual table t using vectorlite(e float32[{DIM}], hnsw(max_elements=10))')
     cur.execute('insert into t(rowid, e) values (?, ?)', (0, _vec(1).tobytes()))
-    with pytest.raises(sqlite3.OperationalError):
+    with pytest.raises(sqlite3.IntegrityError):
         cur.execute('insert into t(rowid, e) values (?, ?)', (0, _vec(2).tobytes()))
 
 
@@ -96,3 +96,18 @@ def test_large_batch_insert_and_search(conn):
                          (vectors[123].tobytes(), 10)).fetchall()
     assert len(result) == 10
     assert result[0][0] == 123 and np.isclose(result[0][1], 0.0, atol=1e-4)
+
+
+def test_hnsw_dml_requires_autocommit_and_rollback_does_not_apply(conn):
+    cur = conn.cursor()
+    cur.execute(f'create virtual table t using vectorlite(e float32[{DIM}], hnsw(max_elements=10))')
+    cur.execute('insert into t(rowid, e) values (?, ?)', (1, _vec(1).tobytes()))
+    cur.execute('BEGIN')
+    with pytest.raises(sqlite3.OperationalError, match='autocommit'):
+        cur.execute('insert into t(rowid, e) values (?, ?)', (2, _vec(2).tobytes()))
+    cur.execute('ROLLBACK')
+    rows = cur.execute(
+        'select rowid from t where knn_search(e, knn_param(?, ?))',
+        (_vec(1).tobytes(), 5),
+    ).fetchall()
+    assert rows == [(1,)]

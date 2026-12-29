@@ -108,6 +108,12 @@ size_t vl_hnsw_per_vector_data_size(VlHnsw* index);
 // Used by the caller to cap `k` before allocating result buffers.
 size_t vl_hnsw_current_count(VlHnsw* index);
 
+// Current allocated capacity (`max_elements_` in hnswlib).
+size_t vl_hnsw_max_elements(VlHnsw* index);
+
+// Grow the native index to `max_elements`. Returns 0 on success.
+int vl_hnsw_resize(VlHnsw* index, size_t max_elements, char** err);
+
 void vl_free_err(char* err);
 
 #ifdef __cplusplus

@@ -257,50 +257,102 @@ extern "C" {
 
 // ------------------------------------------------------------------ ops FFI --
 
+// Distance callbacks and SIMD helpers must never unwind a C++ exception across
+// the Rust `extern "C"` boundary. A thrown kernel is translated to NaN / no-op
+// so the caller can fail closed instead of invoking undefined behaviour.
 float vl_ops_l2_sq_f32(const float* a, const float* b, size_t n) {
-  return vectorlite::ops::L2DistanceSquared(a, b, n);
+  try {
+    return vectorlite::ops::L2DistanceSquared(a, b, n);
+  } catch (...) {
+    return std::numeric_limits<float>::quiet_NaN();
+  }
 }
 float vl_ops_l2_sq_bf16(const uint16_t* a, const uint16_t* b, size_t n) {
-  return vectorlite::ops::L2DistanceSquared(AsBf16(a), AsBf16(b), n);
+  try {
+    return vectorlite::ops::L2DistanceSquared(AsBf16(a), AsBf16(b), n);
+  } catch (...) {
+    return std::numeric_limits<float>::quiet_NaN();
+  }
 }
 float vl_ops_l2_sq_f16(const uint16_t* a, const uint16_t* b, size_t n) {
-  return vectorlite::ops::L2DistanceSquared(AsF16(a), AsF16(b), n);
+  try {
+    return vectorlite::ops::L2DistanceSquared(AsF16(a), AsF16(b), n);
+  } catch (...) {
+    return std::numeric_limits<float>::quiet_NaN();
+  }
 }
 float vl_ops_ip_dist_f32(const float* a, const float* b, size_t n) {
-  return vectorlite::ops::InnerProductDistance(a, b, n);
+  try {
+    return vectorlite::ops::InnerProductDistance(a, b, n);
+  } catch (...) {
+    return std::numeric_limits<float>::quiet_NaN();
+  }
 }
 float vl_ops_ip_dist_bf16(const uint16_t* a, const uint16_t* b, size_t n) {
-  return vectorlite::ops::InnerProductDistance(AsBf16(a), AsBf16(b), n);
+  try {
+    return vectorlite::ops::InnerProductDistance(AsBf16(a), AsBf16(b), n);
+  } catch (...) {
+    return std::numeric_limits<float>::quiet_NaN();
+  }
 }
 float vl_ops_ip_dist_f16(const uint16_t* a, const uint16_t* b, size_t n) {
-  return vectorlite::ops::InnerProductDistance(AsF16(a), AsF16(b), n);
+  try {
+    return vectorlite::ops::InnerProductDistance(AsF16(a), AsF16(b), n);
+  } catch (...) {
+    return std::numeric_limits<float>::quiet_NaN();
+  }
 }
 
 void vl_ops_normalize_f32(float* inout, size_t n) {
-  vectorlite::ops::Normalize(inout, n);
+  try {
+    vectorlite::ops::Normalize(inout, n);
+  } catch (...) {
+  }
 }
 void vl_ops_normalize_bf16(uint16_t* inout, size_t n) {
-  vectorlite::ops::Normalize(AsBf16(inout), n);
+  try {
+    vectorlite::ops::Normalize(AsBf16(inout), n);
+  } catch (...) {
+  }
 }
 void vl_ops_normalize_f16(uint16_t* inout, size_t n) {
-  vectorlite::ops::Normalize(AsF16(inout), n);
+  try {
+    vectorlite::ops::Normalize(AsF16(inout), n);
+  } catch (...) {
+  }
 }
 
 void vl_ops_quantize_f32_to_bf16(const float* in, uint16_t* out, size_t n) {
-  vectorlite::ops::QuantizeF32ToBF16(in, AsBf16(out), n);
+  try {
+    vectorlite::ops::QuantizeF32ToBF16(in, AsBf16(out), n);
+  } catch (...) {
+  }
 }
 void vl_ops_quantize_f32_to_f16(const float* in, uint16_t* out, size_t n) {
-  vectorlite::ops::QuantizeF32ToF16(in, AsF16(out), n);
+  try {
+    vectorlite::ops::QuantizeF32ToF16(in, AsF16(out), n);
+  } catch (...) {
+  }
 }
 void vl_ops_bf16_to_f32(const uint16_t* in, float* out, size_t n) {
-  vectorlite::ops::BF16ToF32(AsBf16(in), out, n);
+  try {
+    vectorlite::ops::BF16ToF32(AsBf16(in), out, n);
+  } catch (...) {
+  }
 }
 void vl_ops_f16_to_f32(const uint16_t* in, float* out, size_t n) {
-  vectorlite::ops::F16ToF32(AsF16(in), out, n);
+  try {
+    vectorlite::ops::F16ToF32(AsF16(in), out, n);
+  } catch (...) {
+  }
 }
 
 const char* vl_ops_best_target(void) {
-  return vectorlite::ops::GetBestTarget();
+  try {
+    return vectorlite::ops::GetBestTarget();
+  } catch (...) {
+    return "unknown";
+  }
 }
 
 // -------------------------------------------------------------- hnswlib FFI --
@@ -500,6 +552,24 @@ size_t vl_hnsw_per_vector_data_size(VlHnsw* index) {
 size_t vl_hnsw_current_count(VlHnsw* index) {
   return reinterpret_cast<hnswlib::HierarchicalNSW<float>*>(index)
       ->getCurrentElementCount();
+}
+
+size_t vl_hnsw_max_elements(VlHnsw* index) {
+  return reinterpret_cast<hnswlib::HierarchicalNSW<float>*>(index)->max_elements_;
+}
+
+int vl_hnsw_resize(VlHnsw* index, size_t max_elements, char** err) {
+  auto* idx = reinterpret_cast<hnswlib::HierarchicalNSW<float>*>(index);
+  try {
+    idx->resizeIndex(max_elements);
+  } catch (const std::exception& ex) {
+    SetError(err, ex.what());
+    return 1;
+  } catch (...) {
+    SetError(err, "unknown native operation failure");
+    return 1;
+  }
+  return 0;
 }
 
 void vl_free_err(char* err) { std::free(err); }

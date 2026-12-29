@@ -12,9 +12,9 @@ mod diskann_build;
 mod diskann_build_guard;
 mod diskann_control;
 mod diskann_core;
+mod diskann_deferred;
 pub(crate) mod diskann_quant;
-#[path = "diskann_deferred/query.rs"]
-mod diskann_query;
+use diskann_deferred::query as diskann_query;
 mod diskann_registration;
 mod diskann_store;
 mod diskann_target;
