@@ -25,6 +25,24 @@ STAMP_PATHS = [
     Path("bindings/nodejs/packages/vectorlite-linux-arm64/package.json"),
     Path("bindings/nodejs/packages/vectorlite-linux-x64/package.json"),
     Path("bindings/nodejs/packages/vectorlite-win32-x64/package.json"),
+    Path("LICENSE"),
+    Path("LICENSE-MIT"),
+    Path("LICENSE-APACHE"),
+    Path("bindings/nodejs/packages/vectorlite/LICENSE"),
+    Path("bindings/nodejs/packages/vectorlite/LICENSE-MIT"),
+    Path("bindings/nodejs/packages/vectorlite/LICENSE-APACHE"),
+    Path("bindings/nodejs/packages/vectorlite-darwin-arm64/LICENSE"),
+    Path("bindings/nodejs/packages/vectorlite-darwin-arm64/LICENSE-MIT"),
+    Path("bindings/nodejs/packages/vectorlite-darwin-arm64/LICENSE-APACHE"),
+    Path("bindings/nodejs/packages/vectorlite-linux-arm64/LICENSE"),
+    Path("bindings/nodejs/packages/vectorlite-linux-arm64/LICENSE-MIT"),
+    Path("bindings/nodejs/packages/vectorlite-linux-arm64/LICENSE-APACHE"),
+    Path("bindings/nodejs/packages/vectorlite-linux-x64/LICENSE"),
+    Path("bindings/nodejs/packages/vectorlite-linux-x64/LICENSE-MIT"),
+    Path("bindings/nodejs/packages/vectorlite-linux-x64/LICENSE-APACHE"),
+    Path("bindings/nodejs/packages/vectorlite-win32-x64/LICENSE"),
+    Path("bindings/nodejs/packages/vectorlite-win32-x64/LICENSE-MIT"),
+    Path("bindings/nodejs/packages/vectorlite-win32-x64/LICENSE-APACHE"),
 ]
 
 
@@ -126,6 +144,8 @@ def test_extract_wheels_accepts_nightly_wheel_filenames(tmp_path):
     (tmp_path / "scripts").mkdir()
     shutil.copy2(ROOT / "scripts/check_macos_artifact.py", tmp_path / "scripts")
     shutil.copy2(ROOT / "LICENSE", tmp_path / "LICENSE")
+    shutil.copy2(ROOT / "LICENSE-MIT", tmp_path / "LICENSE-MIT")
+    shutil.copy2(ROOT / "LICENSE-APACHE", tmp_path / "LICENSE-APACHE")
     shutil.copytree(ROOT / "third_party/diskann-0.60.0", tmp_path / "third_party/diskann-0.60.0")
     shutil.copytree(ROOT / "third_party/rust-runtime", tmp_path / "third_party/rust-runtime")
     shutil.copy2(ROOT / "Cargo.lock", tmp_path / "Cargo.lock")
@@ -140,6 +160,8 @@ def test_extract_wheels_accepts_nightly_wheel_filenames(tmp_path):
         with zipfile.ZipFile(wheel, "w") as archive:
             archive.writestr(f"vectorlite_py/{filename}", platforms.platform_payload(platform))
             archive.writestr("vectorlite_py/licenses/LICENSE.txt", (ROOT / "LICENSE").read_bytes())
+            archive.writestr("vectorlite_py/licenses/LICENSE-MIT.txt", (ROOT / "LICENSE-MIT").read_bytes())
+            archive.writestr("vectorlite_py/licenses/LICENSE-APACHE.txt", (ROOT / "LICENSE-APACHE").read_bytes())
             for component in ("hnswlib", "highway"):
                 archive.writestr(
                     f"vectorlite_py/licenses/{component}/LICENSE.txt",

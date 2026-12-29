@@ -33,7 +33,11 @@ def member(name, payload):
 
 
 def notices():
-    payloads = {"LICENSE.txt": (ROOT / "LICENSE").read_bytes()}
+    payloads = {
+        "LICENSE.txt": (ROOT / "LICENSE").read_bytes(),
+        "LICENSE-MIT.txt": (ROOT / "LICENSE-MIT").read_bytes(),
+        "LICENSE-APACHE.txt": (ROOT / "LICENSE-APACHE").read_bytes(),
+    }
     for component in ("hnswlib", "highway"):
         payloads[f"{component}/LICENSE.txt"] = (ROOT / "LICENSE").read_bytes()
     for name in ("LICENSE.txt", "NOTICE.txt", "PROVENANCE.json"):
@@ -173,6 +177,9 @@ def test_sdist_explicitly_includes_new_build_and_notice_inputs():
         "scripts/check_generated_bindings.py", "scripts/collect_runtime_licenses.py",
         "scripts/run_batch_native_test.py",
         "scripts/run_batch_tokio_host.py", "third_party/**",
+        "bindings/nodejs/packages/*/LICENSE",
+        "bindings/nodejs/packages/*/LICENSE-MIT",
+        "bindings/nodejs/packages/*/LICENSE-APACHE",
         "vectorlite/src/**/*.rs", "vectorlite/include/*.h", "vectorlite/tests/*.py",
         "vectorlite/tests/*.c", "vectorlite/tests/batch_tokio_host/Cargo.toml",
         "vectorlite/tests/batch_tokio_host/Cargo.lock", "vectorlite/tests/batch_tokio_host/src/*.rs",
@@ -182,6 +189,9 @@ def test_sdist_explicitly_includes_new_build_and_notice_inputs():
     excludes = configuration["tool"]["scikit-build"]["sdist"]["exclude"]
     assert {"build/**", "target/**", ".cache/**"} <= set(excludes)
     assert configuration["tool"]["cibuildwheel"]["macos"]["environment"]["MACOSX_DEPLOYMENT_TARGET"] == "11.0"
+    assert configuration["project"]["license"] == "MIT OR Apache-2.0"
+    assert configuration["project"]["license-files"] == ["LICENSE", "LICENSE-MIT", "LICENSE-APACHE"]
+    assert not any(classifier.startswith("License ::") for classifier in configuration["project"]["classifiers"])
 
 
 def test_upstream_provenance_and_own_npm_license_remain_distinct():
@@ -201,6 +211,9 @@ def test_upstream_provenance_and_own_npm_license_remain_distinct():
     assert "local_patch" not in provenance
     cargo = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))
     assert "patch" not in cargo
+    assert cargo["package"]["license"] == "MIT OR Apache-2.0"
+    sqlite_sys = tomllib.loads((ROOT / "vectorlite/vectorlite-sqlite-sys/Cargo.toml").read_text(encoding="utf-8"))
+    assert sqlite_sys["package"]["license"] == "MIT OR Apache-2.0"
     lock = tomllib.loads((ROOT / "Cargo.lock").read_text(encoding="utf-8"))
     diskann_lock = {package["name"]: package for package in lock["package"] if package["name"].startswith("diskann")}
     assert set(diskann_lock) == set(provenance["crates"])
@@ -213,9 +226,10 @@ def test_upstream_provenance_and_own_npm_license_remain_distinct():
     for package in ("vectorlite", "vectorlite-linux-x64", "vectorlite-linux-arm64", "vectorlite-win32-x64", "vectorlite-darwin-arm64"):
         directory = ROOT / "bindings/nodejs/packages" / package
         manifest = json.loads((directory / "package.json").read_text())
-        assert manifest["license"] == "Apache-2.0"
-        assert {"src", "LICENSE"} <= set(manifest["files"])
-        assert (directory / "LICENSE").read_bytes() == (ROOT / "LICENSE").read_bytes()
+        assert manifest["license"] == "(MIT OR Apache-2.0)"
+        assert {"src", "LICENSE", "LICENSE-MIT", "LICENSE-APACHE"} <= set(manifest["files"])
+        for name in ("LICENSE", "LICENSE-MIT", "LICENSE-APACHE"):
+            assert (directory / name).read_bytes() == (ROOT / name).read_bytes()
     manifest = json.loads((ROOT / "bindings/nodejs/packages/vectorlite/package.json").read_text())
     assert "notices.test.js" in manifest["scripts"]["test"]
     assert "test:node-sqlite" in manifest["scripts"]

@@ -287,6 +287,8 @@ jobs:
           shutil.copy2(source, destination)
           shutil.copytree(source.parent / "licenses", destination.parent / "licenses", dirs_exist_ok=True)
           shutil.copy2(source.parent / "licenses/LICENSE.txt", destination.parent.parent / "LICENSE")
+          shutil.copy2(source.parent / "licenses/LICENSE-MIT.txt", destination.parent.parent / "LICENSE-MIT")
+          shutil.copy2(source.parent / "licenses/LICENSE-APACHE.txt", destination.parent.parent / "LICENSE-APACHE")
           print(f"Testing Node package binary and bundled notices: {destination}")
           PY
 

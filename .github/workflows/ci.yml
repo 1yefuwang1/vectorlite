@@ -218,6 +218,8 @@ jobs:
             build/release/vectorlite/vectorlite.dylib
             build/release/vectorlite/vectorlite.dll
             LICENSE
+            LICENSE-MIT
+            LICENSE-APACHE
             third_party/diskann-0.60.0/
             third_party/rust-runtime/
             build/release/vcpkg_installed/${{ matrix.vcpkg_triplet }}/share/hnswlib/copyright
@@ -471,6 +473,8 @@ jobs:
           shutil.copy2(source, destination)
           shutil.copytree(source.parent / "licenses", destination.parent / "licenses", dirs_exist_ok=True)
           shutil.copy2(source.parent / "licenses/LICENSE.txt", destination.parent.parent / "LICENSE")
+          shutil.copy2(source.parent / "licenses/LICENSE-MIT.txt", destination.parent.parent / "LICENSE-MIT")
+          shutil.copy2(source.parent / "licenses/LICENSE-APACHE.txt", destination.parent.parent / "LICENSE-APACHE")
           print(f"Testing Node package binary and bundled notices: {destination}")
           PY
 

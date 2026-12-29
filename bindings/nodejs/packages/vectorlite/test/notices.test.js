@@ -14,15 +14,23 @@ test('native npm payload includes unchanged project and pinned component notices
     const suffix = { darwin: 'dylib', win32: 'dll', linux: 'so' }[process.platform];
     const binary = `src/vectorlite.${suffix}`;
     const required = [
-        'LICENSE', binary, 'src/licenses/LICENSE.txt',
+        'LICENSE', 'LICENSE-MIT', 'LICENSE-APACHE', binary,
+        'src/licenses/LICENSE.txt', 'src/licenses/LICENSE-MIT.txt',
+        'src/licenses/LICENSE-APACHE.txt',
         'src/licenses/diskann-0.60.0/LICENSE.txt',
         'src/licenses/diskann-0.60.0/NOTICE.txt',
         'src/licenses/diskann-0.60.0/PROVENANCE.json',
         'src/licenses/hnswlib/LICENSE.txt', 'src/licenses/highway/LICENSE.txt',
     ];
     const ownLicense = fs.readFileSync(path.join(packageRoot, 'LICENSE'), 'utf8');
-    assert.match(ownLicense, /Apache License/);
+    const mitLicense = fs.readFileSync(path.join(packageRoot, 'LICENSE-MIT'), 'utf8');
+    const apacheLicense = fs.readFileSync(path.join(packageRoot, 'LICENSE-APACHE'), 'utf8');
+    assert.match(ownLicense, /MIT OR Apache-2\.0/);
+    assert.match(mitLicense, /MIT License/);
+    assert.match(apacheLicense, /Apache License/);
     assert.equal(fs.readFileSync(path.join(source, 'licenses/LICENSE.txt'), 'utf8'), ownLicense);
+    assert.equal(fs.readFileSync(path.join(source, 'licenses/LICENSE-MIT.txt'), 'utf8'), mitLicense);
+    assert.equal(fs.readFileSync(path.join(source, 'licenses/LICENSE-APACHE.txt'), 'utf8'), apacheLicense);
     const upstream = path.join(source, 'licenses/diskann-0.60.0');
     assert.match(fs.readFileSync(path.join(upstream, 'LICENSE.txt'), 'utf8'), /Copyright \(c\) Microsoft Corporation\./);
     assert.match(fs.readFileSync(path.join(upstream, 'NOTICE.txt'), 'utf8'), /Cong Fu, Changxu Wang, Deng Cai/);

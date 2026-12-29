@@ -66,6 +66,8 @@ for platform, (package, filename) in platforms.items():
         raise SystemExit(f"Platform package is missing: {destination.parent}")
     binaries.append((destination, binary))
     binaries.append((destination.parent.parent / "LICENSE", notices["LICENSE.txt"]))
+    binaries.append((destination.parent.parent / "LICENSE-MIT", notices["LICENSE-MIT.txt"]))
+    binaries.append((destination.parent.parent / "LICENSE-APACHE", notices["LICENSE-APACHE.txt"]))
     for relative, payload in notices.items():
         binaries.append((destination.parent / "licenses" / relative, payload))
 
