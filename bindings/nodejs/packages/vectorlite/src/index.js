@@ -1,4 +1,5 @@
 const os = require('os');
+const diskann = require('./diskann.js');
 
 const supportedPlatformsAndArchs = {
     'darwin-arm64': '@1yefuwang1/vectorlite-darwin-arm64',
@@ -26,3 +27,10 @@ function vectorlitePath() {
 }
 
 exports.vectorlitePath = vectorlitePath;
+exports.BUILD_BUDGET = diskann.BUILD_BUDGET;
+exports.control = diskann.control;
+exports.knnParamBind = diskann.knnParamBind;
+exports.packVector = diskann.packVector;
+exports.publish = diskann.publish;
+exports.status = diskann.status;
+exports.vector = diskann.packVector;

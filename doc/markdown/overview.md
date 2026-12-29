@@ -15,7 +15,7 @@ Below is an example of using it in sqlite CLI shell:
 select vectorlite_info(); 
 -- Calculate vector l2(squared) distance
 select vector_distance(vector_from_json('[1,2,3]'), vector_from_json('[3,4,5]'), 'l2');
--- Create a virtual table named my_table with one vector column my_embedding with dimention of 3
+-- Create a virtual table named my_table with one vector column my_embedding with dimension of 3
 create virtual table my_table using vectorlite(my_embedding float32[3], hnsw(max_elements=100));
 -- Insert vectors into my_table. rowid can be used to relate to a vector's metadata stored elsewhere, e.g. another table.
 insert into my_table(rowid, my_embedding) values (0, vector_from_json('[1,2,3]'));
@@ -45,7 +45,7 @@ Vectorlite is currently in beta. There could be breaking changes. SQLite >= 3.20
 1. Fast ANN(approximate nearest neighbors) search backed by [hnswlib](https://github.com/nmslib/hnswlib). Vector query is significantly faster than similar projects like [sqlite-vec](https://github.com/asg017/sqlite-vec) and [sqlite-vss](https://github.com/asg017/sqlite-vss). Please see benchmark [below](https://github.com/1yefuwang1/vectorlite?tab=readme-ov-file#benchmark).
 2. Works on Linux x64, Linux aarch64, Windows x64 and macOS Apple Silicon (arm64).
 3. A fast and portable SIMD accelerated vector distance implementation using Google's [highway](https://github.com/google/highway) library. On my PC(i5-12600KF with AVX2 support), vectorlite's implementation is 1.5x-3x faster than hnswlib's when dealing vectors with dimension >= 256.
-4. Supports all vector distance types provided by hnswlib: l2(squared l2), cosine, ip(inner product. I do not recomend you to use it though). For more info please check [hnswlib's doc](https://github.com/nmslib/hnswlib/tree/v0.8.0?tab=readme-ov-file#supported-distances).
+4. Supports all vector distance types provided by hnswlib: l2(squared l2), cosine, ip(inner product. I do not recommend you to use it though). For more info please check [hnswlib's doc](https://github.com/nmslib/hnswlib/tree/v0.8.0?tab=readme-ov-file#supported-distances).
 3. Full control over [HNSW parameters](https://github.com/nmslib/hnswlib/blob/v0.8.0/ALGO_PARAMS.md) for performance tuning. Please check [this example](https://github.com/1yefuwang1/vectorlite/blob/main/examples/hnsw_param.py).
 4. Predicate pushdown support for vector metadata(rowid) filter (requires sqlite version >= 3.38). Please check [this example](https://github.com/1yefuwang1/vectorlite/blob/main/examples/metadata_filter.py);
 5. Explicit index save/load support. New saves use a versioned, typed envelope; legacy raw hnswlib files can be loaded using the receiving table's declared schema, then saved again to upgrade. See the [API reference](<api.md>) for schema/layout checks and atomic saves.

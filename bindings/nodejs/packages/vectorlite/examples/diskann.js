@@ -27,56 +27,15 @@ const db = new DatabaseSync(database, { allowExtension: true });
 db.loadExtension(process.env.VECTORLITE_RUST_EXTENSION || vectorlite.vectorlitePath());
 
 function vector(values) {
-    return Buffer.from(Float32Array.from(values).buffer);
+    return vectorlite.packVector(values);
 }
 
 function status() {
-    return JSON.parse(db.prepare(
-        'SELECT vectorlite_index_status(?,?) AS value',
-    ).get('main', TABLE).value);
-}
-
-function control(operation, options) {
-    db.prepare(`INSERT INTO ${TABLE}(operation,path) VALUES(?,?)`)
-        .run(operation, JSON.stringify(options || {}));
+    return vectorlite.status(db, TABLE);
 }
 
 function publish(prepare = {}) {
-    control('index_prepare', prepare);
-    let job = status().current_job;
-    while (job && job.phase === 0) {
-        control('index_snapshot_step', {
-            job_id: job.job_id,
-            fence: job.fence,
-            max_records: 256,
-        });
-        job = status().current_job;
-    }
-    const ids = { job_id: job.job_id, fence: job.fence };
-    control('index_claim_build', ids);
-    const candidate = JSON.parse(db.prepare(
-        'SELECT vectorlite_index_build(?,?,?) AS value',
-    ).get('main', TABLE, JSON.stringify({
-        ...ids,
-        memory_budget_bytes: 128 * 1024 * 1024,
-        workers: 1,
-    })).value);
-    const options = {
-        ...ids,
-        candidate_token: candidate.candidate_token,
-        max_records: 256,
-    };
-    for (const [phase, operation] of [[2, 'index_import_step'], [3, 'index_validate_step']]) {
-        while (status().current_job?.phase === phase) {
-            control(operation, options);
-        }
-    }
-    control('index_publish', {
-        ...ids,
-        candidate_token: candidate.candidate_token,
-    });
-    control('index_cleanup_step', {});
-    return candidate;
+    return vectorlite.publish(db, TABLE, prepare);
 }
 
 try {
