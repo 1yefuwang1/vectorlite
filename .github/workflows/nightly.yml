@@ -1,0 +1,410 @@
+name: Nightly
+
+on:
+  schedule:
+    # Daily on main. GitHub schedules run on the default branch.
+    - cron: '0 6 * * *'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Build and test without publishing to PyPI, npm, or GitHub Releases'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nightly-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    name: Plan nightly version
+    if: ${{ github.repository == '1yefuwang1/vectorlite' }}
+    runs-on: ubuntu-latest
+    outputs:
+      should_run: ${{ steps.plan.outputs.should_run }}
+      publish: ${{ steps.plan.outputs.publish }}
+      python_version: ${{ steps.plan.outputs.python_version }}
+      npm_version: ${{ steps.plan.outputs.npm_version }}
+      cargo_version: ${{ steps.plan.outputs.cargo_version }}
+      tag: ${{ steps.plan.outputs.tag }}
+      sha: ${{ steps.plan.outputs.sha }}
+      skip_reason: ${{ steps.plan.outputs.skip_reason }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.11'
+
+      - name: Decide whether to build and choose unused nightly versions
+        id: plan
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+        run: |
+          git fetch --tags --force
+          publish_flag=()
+          if [ "$DRY_RUN" != "true" ]; then
+            publish_flag=(--publish)
+          fi
+          python scripts/nightly_version.py plan \
+            --event "$EVENT_NAME" \
+            --sha "$GITHUB_SHA" \
+            --github-output \
+            "${publish_flag[@]}"
+
+  build_wheels:
+    name: Build nightly wheels on ${{ matrix.os }}
+    needs: prepare
+    if: ${{ needs.prepare.outputs.should_run == 'true' }}
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      RUSTUP_TOOLCHAIN: stable
+      CARGO_BUILD_TARGET: ${{ matrix.rust_target }}
+      CIBW_ARCHS: ${{ matrix.wheel_arch }}
+      NODE_PLATFORM_PACKAGE: ${{ matrix.node_package }}
+      MACOSX_DEPLOYMENT_TARGET: ${{ matrix.macos_target }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            rust_target: x86_64-unknown-linux-gnu
+            vcpkg_triplet: x64-linux-release
+            wheel_arch: x86_64
+            node_package: vectorlite-linux-x64
+          - os: windows-latest
+            rust_target: x86_64-pc-windows-msvc
+            vcpkg_triplet: x64-windows-static-md-release
+            wheel_arch: AMD64
+            node_package: vectorlite-win32-x64
+          - os: macos-15
+            rust_target: aarch64-apple-darwin
+            vcpkg_triplet: arm64-osx
+            wheel_arch: arm64
+            node_package: vectorlite-darwin-arm64
+            macos_target: '11.0'
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: benjlevesque/short-sha@v4.0
+        id: short_sha
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.11'
+
+      - name: Create vcpkg binary cache directory
+        shell: bash
+        env:
+          VCPKG_DEFAULT_BINARY_CACHE: ${{ runner.temp }}/vectorlite-vcpkg-binary-cache
+        run: |
+          mkdir -p "$VCPKG_DEFAULT_BINARY_CACHE"
+          printf 'VCPKG_DEFAULT_BINARY_CACHE=%s\n' "$VCPKG_DEFAULT_BINARY_CACHE" >> "$GITHUB_ENV"
+
+      - name: Fingerprint the vcpkg ABI inputs
+        id: vcpkg_abi
+        shell: bash
+        run: |
+          if [ "${RUNNER_OS:-}" = "Linux" ]; then
+            raw="manylinux_2_28-cibw3.3.1-${{ matrix.vcpkg_triplet }}"
+          else
+            compiler=unknown
+            if command -v cc >/dev/null 2>&1; then
+              compiler=$(cc --version 2>&1 | head -1)
+            fi
+            raw="${ImageOS:-unknown}-${ImageVersion:-unknown}-${compiler}-${{ matrix.vcpkg_triplet }}"
+          fi
+          fingerprint=$(printf '%s' "$raw" | tr -cs 'A-Za-z0-9._-' '-')
+          echo "id=${fingerprint}" >> "$GITHUB_OUTPUT"
+
+      - name: Cache vcpkg binary packages
+        uses: actions/cache@v6
+        with:
+          path: ${{ env.VCPKG_DEFAULT_BINARY_CACHE }}
+          key: vcpkg-wheel-v2-${{ matrix.os }}-${{ matrix.wheel_arch }}-${{ steps.vcpkg_abi.outputs.id }}-${{ hashFiles('vcpkg.json', 'pyproject.toml', 'cmake/triplets/*.cmake', 'scripts/install_rust.sh') }}
+
+      - name: Install cibuildwheel
+        run: python -m pip install cibuildwheel==3.3.1
+
+      - name: Initialize the MSVC developer environment
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./scripts/setup_msvc.ps1
+
+      - name: Pin the MSVC linker for Cargo
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $linker = Join-Path $env:VCToolsInstallDir 'bin\Hostx64\x64\link.exe'
+          if (!(Test-Path -LiteralPath $linker -PathType Leaf)) {
+            throw "MSVC linker not found: $linker"
+          }
+          "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=$linker" |
+            Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Setup cmake
+        uses: jwlawson/actions-setup-cmake@v2
+        with:
+          cmake-version: '3.29.6'
+
+      - name: Setup Ninja
+        run: python scripts/setup_ninja.py
+
+      - name: Bootstrap vcpkg
+        run: |
+          git submodule update --init --recursive
+          python bootstrap_vcpkg.py
+
+      - name: Install latest stable Rust toolchain for wheel builds
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy,rustfmt
+          rustup target add --toolchain stable "$CARGO_BUILD_TARGET"
+
+      - name: Prepare wheel Cargo cache directories and fingerprint Rust
+        id: wheel_rust_abi
+        run: |
+          fingerprint=$(rustc -V | tr -cs 'A-Za-z0-9._-' '-')
+          echo "id=${fingerprint}" >> "$GITHUB_OUTPUT"
+          if [ "${RUNNER_OS:-}" = "Linux" ]; then
+            wheel_cargo_cache="${RUNNER_TEMP}/vectorlite-wheel-cargo-cache"
+            mkdir -p "$wheel_cargo_cache/registry/index" "$wheel_cargo_cache/registry/cache" "$wheel_cargo_cache/git/db" "$wheel_cargo_cache/target"
+            printf 'WHEEL_CARGO_CACHE=%s\n' "$wheel_cargo_cache" >> "$GITHUB_ENV"
+          else
+            wheel_cargo_target="${RUNNER_TEMP}/vectorlite-wheel-cargo-target"
+            mkdir -p "$wheel_cargo_target"
+            printf 'VECTORLITE_CARGO_TARGET_DIR=%s\n' "$wheel_cargo_target" >> "$GITHUB_ENV"
+            printf 'VCPKG_TARGET_TRIPLET=%s\n' "${{ matrix.vcpkg_triplet }}" >> "$GITHUB_ENV"
+          fi
+
+      - name: Cache Cargo registry and target directory (Linux wheel container)
+        if: runner.os == 'Linux'
+        uses: actions/cache@v6
+        with:
+          path: |
+            ${{ env.WHEEL_CARGO_CACHE }}/registry/index
+            ${{ env.WHEEL_CARGO_CACHE }}/registry/cache
+            ${{ env.WHEEL_CARGO_CACHE }}/git/db
+            ${{ env.WHEEL_CARGO_CACHE }}/target
+          key: cargo-wheel-linux-manylinux_2_28-${{ steps.wheel_rust_abi.outputs.id }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-wheel-linux-manylinux_2_28-${{ steps.wheel_rust_abi.outputs.id }}-
+
+      - name: Cache Cargo registry and target directory (macOS/Windows wheel)
+        if: runner.os != 'Linux'
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            ${{ env.VECTORLITE_CARGO_TARGET_DIR }}
+          key: cargo-wheel-${{ matrix.os }}-${{ matrix.rust_target }}-${{ steps.wheel_rust_abi.outputs.id }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-wheel-${{ matrix.os }}-${{ matrix.rust_target }}-${{ steps.wheel_rust_abi.outputs.id }}-
+
+      - name: Stamp nightly versions without committing
+        run: |
+          python scripts/nightly_version.py stamp \
+            --python-version "${{ needs.prepare.outputs.python_version }}" \
+            --npm-version "${{ needs.prepare.outputs.npm_version }}"
+          python scripts/check_version.py
+
+      - name: Build wheels
+        env:
+          CIBW_CONTAINER_ENGINE_LINUX: >-
+            docker; create_args: --volume="${{ env.VCPKG_DEFAULT_BINARY_CACHE }}:/vcpkg-binary-cache" --volume="${{ env.WHEEL_CARGO_CACHE }}/registry:/opt/rust/cargo/registry" --volume="${{ env.WHEEL_CARGO_CACHE }}/git:/opt/rust/cargo/git" --volume="${{ env.WHEEL_CARGO_CACHE }}/target:/cargo-target"
+        run: python -m cibuildwheel --output-dir wheelhouse
+
+      - name: Check wheel notices and macOS binary deployment metadata
+        run: python scripts/check_macos_artifact.py wheelhouse/*.whl
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: vectorlite-wheel-${{ matrix.os }}-${{ steps.short_sha.outputs.sha }}
+          path: ./wheelhouse/*.whl
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v8.2.0
+        with:
+          cache-suffix: hnswlib-no-native-v1
+
+      - name: Set up Python 3.14 test environment
+        shell: bash
+        run: |
+          ws="$(pwd)"
+          uv python install 3.14
+          uv venv --python 3.14 "${ws}/.venv-test"
+          if [ -f "${ws}/.venv-test/bin/python" ]; then
+            echo "TEST_PYTHON=${ws}/.venv-test/bin/python" >> "$GITHUB_ENV"
+          else
+            echo "TEST_PYTHON=${ws}/.venv-test/Scripts/python.exe" >> "$GITHUB_ENV"
+          fi
+
+      - name: Run both Python integration suites against each built wheel
+        run: |
+          uv pip install --python "$TEST_PYTHON" pytest pytest-xdist numpy
+          shopt -s nullglob
+          wheels=(wheelhouse/*.whl)
+          if [ "${#wheels[@]}" -eq 0 ]; then
+            echo "Error: cibuildwheel produced no wheels"
+            exit 1
+          fi
+          for wheel in "${wheels[@]}"; do
+            echo "Installing $wheel"
+            uv pip install --python "$TEST_PYTHON" "$wheel" --reinstall
+            "$TEST_PYTHON" scripts/run_wheel_tests.py -n auto
+          done
+
+      - name: Stage the built Rust extension and notices for Node smoke tests
+        working-directory: bindings/nodejs/packages/vectorlite
+        run: |
+          "$TEST_PYTHON" - <<'PY'
+          import os
+          from pathlib import Path
+          import shutil
+          import sys
+          import vectorlite_py
+
+          suffix = ".dll" if sys.platform == "win32" else ".dylib" if sys.platform == "darwin" else ".so"
+          source = Path(vectorlite_py.vectorlite_path()).with_suffix(suffix)
+          destination = Path(os.environ["GITHUB_WORKSPACE"]) / "bindings/nodejs/packages" / os.environ["NODE_PLATFORM_PACKAGE"] / "src" / source.name
+          shutil.copy2(source, destination)
+          shutil.copytree(source.parent / "licenses", destination.parent / "licenses", dirs_exist_ok=True)
+          shutil.copy2(source.parent / "licenses/LICENSE.txt", destination.parent.parent / "LICENSE")
+          print(f"Testing Node package binary and bundled notices: {destination}")
+          PY
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+
+      - name: Test HNSW and DiskANN Node smoke on Node 24
+        working-directory: bindings/nodejs/packages/vectorlite
+        run: |
+          node --version
+          npm install --include=dev --omit=optional
+          npm link "../$NODE_PLATFORM_PACKAGE"
+          npm test
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '26'
+
+      - name: Test HNSW and DiskANN Node smoke on Node 26
+        working-directory: bindings/nodejs/packages/vectorlite
+        run: |
+          node --version
+          npm test
+
+  publish:
+    name: Publish nightly artifacts
+    needs: [prepare, build_wheels]
+    if: ${{ needs.prepare.outputs.should_run == 'true' && needs.prepare.outputs.publish == 'true' && github.repository == '1yefuwang1/vectorlite' && github.ref == 'refs/heads/main' && github.event.repository.fork == false }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.11'
+
+      - name: Stamp nightly versions for npm packaging
+        run: |
+          python scripts/nightly_version.py stamp \
+            --python-version "${{ needs.prepare.outputs.python_version }}" \
+            --npm-version "${{ needs.prepare.outputs.npm_version }}"
+          python scripts/check_version.py
+
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: vectorlite-wheel-*
+          path: ./wheelhouse
+
+      - name: Confirm downloaded wheels use the stamped nightly version
+        env:
+          PYTHON_VERSION: ${{ needs.prepare.outputs.python_version }}
+        run: |
+          shopt -s nullglob
+          wheels=(wheelhouse/vectorlite-wheel-*/*.whl)
+          if [ "${#wheels[@]}" -eq 0 ]; then
+            echo "Error: no nightly wheels were downloaded"
+            exit 1
+          fi
+          for wheel in "${wheels[@]}"; do
+            echo "Found $wheel"
+            case "$(basename "$wheel")" in
+              vectorlite_py-"${PYTHON_VERSION}"-*.whl) ;;
+              *)
+                echo "Error: $wheel does not carry nightly version ${PYTHON_VERSION}"
+                exit 1
+                ;;
+            esac
+          done
+
+      - name: Upload wheels to PyPI as a .dev prerelease
+        env:
+          TWINE_USERNAME: __token__
+          TWINE_PASSWORD: ${{ secrets.PYPI_TOKEN }}
+        run: pipx run twine upload wheelhouse/vectorlite-wheel-*/*.whl
+
+      - name: Stage npm platform binaries from the validated wheels
+        run: sh extract_wheels.sh
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '26'
+          registry-url: 'https://registry.npmjs.org'
+
+      - name: Test staged npm packages
+        working-directory: bindings/nodejs/packages/vectorlite
+        run: |
+          npm install --omit=optional
+          npm link ../vectorlite-linux-x64
+          npm run test
+
+      - name: Publish npm packages under the nightly dist-tag
+        working-directory: bindings/nodejs
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_PUBLISH_TOKEN }}
+        run: |
+          mv package.json.tpl package.json
+          npm publish --workspaces --access public --tag nightly
+
+      - name: Create GitHub prerelease
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          PYTHON_VERSION: ${{ needs.prepare.outputs.python_version }}
+          NPM_VERSION: ${{ needs.prepare.outputs.npm_version }}
+          SHA: ${{ needs.prepare.outputs.sha }}
+        run: |
+          notes=$(cat <<EOF
+          Nightly prerelease of unreleased 0.3.0 from \`main\`.
+
+          - Commit: \`${SHA}\`
+          - Python: \`pip install --pre vectorlite-py==${PYTHON_VERSION}\`
+          - npm: \`npm install vectorlite@nightly\` (this build is \`${NPM_VERSION}\`)
+
+          Stable \`pip install vectorlite-py\` and \`npm install vectorlite\` stay on 0.2.0.
+          0.3.0 contains breaking changes relative to 0.2.0.
+          EOF
+          )
+          gh release create "$TAG" wheelhouse/vectorlite-wheel-*/*.whl \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$SHA" \
+            --title "Nightly ${PYTHON_VERSION}" \
+            --notes "$notes" \
+            --prerelease

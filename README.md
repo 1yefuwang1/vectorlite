@@ -39,6 +39,12 @@ pip install vectorlite-py
 # for nodejs (requires Node.js 24 LTS or newer)
 npm i vectorlite
 ```
+Stable packages currently publish 0.2.0. Unreleased 0.3.0 on `main` includes breaking changes; opt in to those nightly builds with:
+```shell
+pip install --pre vectorlite-py
+npm install vectorlite@nightly
+```
+Nightly wheels, the matching commit SHA, and install commands are also attached to [GitHub Pre-releases](https://github.com/1yefuwang1/vectorlite/releases).
 For other languages, `vectorlite.[so|dll|dylib]` can be extracted from the wheel for your platform, given that a *.whl file is actually a zip archive.
 
 Vectorlite is currently in beta. There could be breaking changes.
