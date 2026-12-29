@@ -81,6 +81,8 @@ extern "C" {
     fn vl_hnsw_set_ef(index: *mut VlHnsw, ef: usize);
     fn vl_hnsw_per_vector_data_size(index: *mut VlHnsw) -> usize;
     fn vl_hnsw_current_count(index: *mut VlHnsw) -> usize;
+    fn vl_hnsw_max_elements(index: *mut VlHnsw) -> usize;
+    fn vl_hnsw_resize(index: *mut VlHnsw, max_elements: usize, err: *mut *mut c_char) -> c_int;
     fn vl_free_err(err: *mut c_char);
 }
 
@@ -493,6 +495,22 @@ impl Hnsw {
     pub fn current_count(&self) -> usize {
         // SAFETY: reads the count of the live index.
         unsafe { vl_hnsw_current_count(self.ptr.as_ptr()) }
+    }
+
+    pub fn max_elements(&self) -> usize {
+        // SAFETY: reads the allocated capacity of the live index.
+        unsafe { vl_hnsw_max_elements(self.ptr.as_ptr()) }
+    }
+
+    pub fn resize(&self, max_elements: usize) -> Result<(), String> {
+        if max_elements == 0 || max_elements > u32::MAX as usize {
+            return Err("resize capacity is out of range".to_string());
+        }
+        let mut err = std::ptr::null_mut();
+        // SAFETY: self owns a live index; native resize does not retain Rust
+        // pointers and reports failure through the owned error slot.
+        let rc = unsafe { vl_hnsw_resize(self.ptr.as_ptr(), max_elements, &mut err) };
+        Self::check_result(rc, err)
     }
 }
 

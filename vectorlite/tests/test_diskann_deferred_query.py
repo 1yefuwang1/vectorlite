@@ -2914,7 +2914,7 @@ def test_name_swap_pins_route_outcomes(churn):
                 "SELECT rowid,distance FROM v WHERE knn_search(embedding,knn_param(?,?,?)) AND rowid IN (1,?)",
                 (blob([0, 0]), 2, json.dumps({"search_list_size": 4}), target),
             ).fetchall(),
-            "c.public_rowid=?2",
+            "c.public_rowid IN (",
         )
         assert in_outcome[0] == "err", in_outcome
         assert "no such column" in str(in_outcome[1]).lower(), (churn, in_outcome)

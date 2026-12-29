@@ -30,10 +30,15 @@ const COL_VECTOR: c_int = 0;
 const COL_DISTANCE: c_int = 1;
 const COL_OPERATION: c_int = 2;
 const COL_PATH: c_int = 3;
+const COL_FILTER: c_int = 4;
 const FUNC_KNN: c_int = ffi::SQLITE_INDEX_CONSTRAINT_FUNCTION as c_int;
 const SQLITE_VTAB_DIRECTONLY_MIN_VERSION: c_int = 3_031_000;
 // The low bits remain SQLite's argument count, preserving the checked plan.
 const PLAN_VECTOR_OUTPUT: c_int = 1 << 30;
+/// HNSW has no DiskANN `cache_bytes` budget, so IN/blob filters are capped at a
+/// fixed slot count and rejected with SQLITE_TOOBIG above that bound.
+const HNSW_IN_LIMIT: usize = 1_048_576;
+const UPDATE_ARGC: c_int = 7;
 
 /// SQLite owns the header and can write it while Rust holds shared references
 /// to the table state. `UnsafeCell` explicitly permits those writes. `repr(C)`
@@ -45,6 +50,7 @@ pub struct VTab {
     registry: *mut Registry,
     schema: String,
     table: String,
+    db: *mut sqlite3,
     // Retaining the entry avoids registry lookups and key allocations in row
     // callbacks, while the registry retains it across xDisconnect/xConnect.
     backend: Backend,
@@ -63,8 +69,9 @@ thread_local! {
     static DISKANN_CALLBACK_ACTIVE: Cell<bool> = const { Cell::new(false) };
 }
 
-/// Keeps exact-scan and graph paths under the same callback reentrancy rule.
-/// The marker prevents moving cleanup to a different thread's TLS instance.
+/// Keeps exact-scan, graph, and HNSW index paths under the same callback
+/// reentrancy rule. The marker prevents moving cleanup to a different thread's
+/// TLS instance.
 struct DiskannCallbackGuard(PhantomData<Rc<()>>);
 
 impl DiskannCallbackGuard {
@@ -73,19 +80,15 @@ impl DiskannCallbackGuard {
             if active.replace(true) {
                 return Err(VTabError::with_code(
                     ffi::SQLITE_LOCKED as c_int,
-                    "recursive DiskANN callbacks are not supported",
+                    "recursive vectorlite callbacks are not supported",
                 ));
             }
             Ok(Self(PhantomData))
         })
     }
 
-    fn for_backend(backend: &Backend) -> Result<Option<Self>, VTabError> {
-        if matches!(backend, Backend::Diskann(_)) {
-            Self::enter().map(Some)
-        } else {
-            Ok(None)
-        }
+    fn for_backend(_backend: &Backend) -> Result<Option<Self>, VTabError> {
+        Self::enter().map(Some)
     }
 }
 
@@ -238,9 +241,14 @@ impl Drop for VTab {
 /// # Safety
 /// `p` is a NUL-terminated string supplied for the current SQLite callback and
 /// remains valid for the returned borrow.
-unsafe fn cstr<'a>(p: *const c_char) -> &'a str {
+unsafe fn cstr<'a>(p: *const c_char) -> Result<&'a str, VTabError> {
+    if p.is_null() {
+        return Err(VTabError::new("null string"));
+    }
     // SAFETY: guaranteed by this helper's caller.
-    unsafe { CStr::from_ptr(p) }.to_str().unwrap_or("")
+    unsafe { CStr::from_ptr(p) }
+        .to_str()
+        .map_err(|_| VTabError::new("string is not valid UTF-8"))
 }
 
 // ---- create / connect ----
@@ -295,6 +303,9 @@ fn find_or_create_entry(
             {
                 return Ok(existing);
             }
+            return Err(VTabError::new(
+                "HNSW connect declaration does not match the live registry entry",
+            ));
         }
     }
     let index = Index::create(
@@ -354,12 +365,21 @@ unsafe fn init_vtab(
     }
     // SAFETY: argc was checked; SQLite supplies argc valid C string pointers.
     let (schema, table, vector_space_str, index_options_str) = unsafe {
-        (
-            cstr(*argv.add(1)).to_owned(),
-            cstr(*argv.add(2)).to_owned(),
-            cstr(*argv.add(3)).to_owned(),
-            cstr(*argv.add(4)).to_owned(),
-        )
+        let parse = |index: usize| -> Result<String, VTabError> {
+            cstr(*argv.add(index)).map(str::to_owned)
+        };
+        match (parse(1), parse(2), parse(3), parse(4)) {
+            (Ok(schema), Ok(table), Ok(space), Ok(options)) => (schema, table, space, options),
+            (Err(error), _, _, _)
+            | (_, Err(error), _, _)
+            | (_, _, Err(error), _)
+            | (_, _, _, Err(error)) => {
+                // SAFETY: pz_err is SQLite's writable constructor error output.
+                // This match already runs inside the constructor's unsafe block.
+                ffi::set_err(pz_err, &error.message);
+                return error.code;
+            }
+        }
     };
     let definition = match TableDefinition::parse(vector_space_str, index_options_str) {
         Ok(definition) => definition,
@@ -389,7 +409,7 @@ unsafe fn init_vtab(
         return ffi::SQLITE_ERROR as c_int;
     }
     let declare_sql = format!(
-        "CREATE TABLE X({}, distance REAL hidden, operation TEXT hidden, path TEXT hidden)",
+        "CREATE TABLE X({}, distance REAL hidden, operation TEXT hidden, path TEXT hidden, filter BLOB hidden)",
         definition.space.vector_name
     );
     // SAFETY: called from the constructor with its live connection handle.
@@ -477,6 +497,7 @@ unsafe fn init_vtab(
         registry,
         schema,
         table,
+        db,
         backend,
         diskann_registration: if lease.is_some() { registration } else { None },
         diskann_lease: lease,
@@ -541,7 +562,10 @@ unsafe extern "C" fn x_rename(p_vtab: *mut sqlite3_vtab, z_new: *const c_char) -
     // SAFETY: SQLite keeps this wrapper live through the rename callback.
     let vtab = unsafe { &*p_vtab.cast::<VTab>() };
     // SAFETY: z_new is a valid callback-scoped C string.
-    let new_table = unsafe { cstr(z_new) }.to_owned();
+    let new_table = match unsafe { cstr(z_new) } {
+        Ok(name) => name.to_owned(),
+        Err(error) => return vtab.report(error),
+    };
     if let Backend::Diskann(table) = &vtab.backend {
         let state = vtab
             .diskann_registration
@@ -680,22 +704,28 @@ unsafe extern "C" fn x_column(
             // SAFETY: SQLite keeps the parent table alive until xClose.
             let vtab = unsafe { &*cursor.base.pVtab.cast::<VTab>() };
             match &vtab.backend {
-                Backend::Hnsw(entry) => match entry.index.get_vector(row.rowid) {
-                    Some(v) => {
-                        // SAFETY: SQLite copies these bytes before return.
-                        unsafe { ffi::result_blob(ctx, &vector::blob_from_f32(&v)) };
+                Backend::Hnsw(entry) => {
+                    let _guard = match DiskannCallbackGuard::for_backend(&vtab.backend) {
+                        Ok(guard) => guard,
+                        Err(error) => return vtab.report(error),
+                    };
+                    match entry.index.get_vector(row.rowid) {
+                        Some(v) => {
+                            // SAFETY: SQLite copies these bytes before return.
+                            unsafe { ffi::result_blob(ctx, &vector::blob_from_f32(&v)) };
+                        }
+                        None => {
+                            // SAFETY: ctx is the callback's live result context.
+                            unsafe {
+                                ffi::result_error(
+                                    ctx,
+                                    &format!("Can't find vector with rowid {}", row.rowid),
+                                )
+                            };
+                            return ffi::SQLITE_ERROR as c_int;
+                        }
                     }
-                    None => {
-                        // SAFETY: ctx is the callback's live result context.
-                        unsafe {
-                            ffi::result_error(
-                                ctx,
-                                &format!("Can't find vector with rowid {}", row.rowid),
-                            )
-                        };
-                        return ffi::SQLITE_ERROR as c_int;
-                    }
-                },
+                }
                 Backend::Diskann(table) => {
                     // The projection borrow is restricted to its own field, so
                     // the row slice and the snapshot anchor stay readable here.
@@ -754,7 +784,7 @@ unsafe extern "C" fn x_column(
                 }
             }
         }
-        COL_OPERATION | COL_PATH => {
+        COL_OPERATION | COL_PATH | COL_FILTER => {
             // SAFETY: ctx is the callback's live result context.
             unsafe { ffi::result_null(ctx) };
         }
@@ -796,6 +826,9 @@ unsafe extern "C" fn x_best_index(
         let short_name = if op == FUNC_KNN && column == COL_VECTOR {
             info.estimatedCost = 100.0;
             Some("ks")
+        } else if column == COL_FILTER && op == ffi::SQLITE_INDEX_CONSTRAINT_EQ as c_int {
+            info.estimatedCost = 150.0;
+            Some("fb")
         } else if column == -1 {
             // SAFETY: the extension API is initialized before any callback.
             if unsafe { ffi::libversion_number() } < 3038000 {
@@ -858,6 +891,7 @@ enum Constraint {
     Knn,
     In,
     Eq,
+    FilterBlob,
 }
 
 fn parse_plan(idx_num: c_int, codes: &[u8], argc: c_int) -> Result<Vec<Constraint>, VTabError> {
@@ -878,6 +912,7 @@ fn parse_plan(idx_num: c_int, codes: &[u8], argc: c_int) -> Result<Vec<Constrain
             b"ks" => Ok(Constraint::Knn),
             b"in" => Ok(Constraint::In),
             b"eq" => Ok(Constraint::Eq),
+            b"fb" => Ok(Constraint::FilterBlob),
             _ => Err(VTabError::new("unknown constraint short name")),
         })
         .collect()
@@ -953,7 +988,13 @@ impl Iterator for InRowids<'_, '_> {
                     self.done = true;
                     Some(Err(VTabError::new("rowid must be of type INTEGER")))
                 } else {
-                    Some(Ok(value.int64() as u64))
+                    let rowid = value.int64();
+                    if rowid < 0 {
+                        self.done = true;
+                        Some(Err(VTabError::new("rowid must be non-negative")))
+                    } else {
+                        Some(Ok(rowid as u64))
+                    }
                 }
             }
         }
@@ -979,7 +1020,7 @@ impl RowidSet {
         let toobig = || {
             VTabError::with_code(
                 ffi::SQLITE_TOOBIG as c_int,
-                "DiskANN rowid filter exceeds its memory budget",
+                "rowid filter exceeds its memory budget",
             )
         };
         let nomem = || {
@@ -1083,7 +1124,7 @@ unsafe fn materialize_constraints<'a>(
                 // the borrowed object is consumed before xFilter returns.
                 constraints.knn = Some(unsafe { &*pointer });
             }
-            Constraint::In | Constraint::Eq => {
+            Constraint::In | Constraint::Eq | Constraint::FilterBlob => {
                 if constraints.rowid_in.is_some() || constraints.rowid_eq.is_some() {
                     return Err(VTabError::new("only one rowid constraint is allowed"));
                 }
@@ -1095,16 +1136,67 @@ unsafe fn materialize_constraints<'a>(
                     let rowids = unsafe { InRowids::new(value) };
                     constraints.rowid_in =
                         Some(RowidSet::from_in_rowids(rowids, diskann_in_limit)?);
+                } else if *code == Constraint::FilterBlob {
+                    constraints.rowid_in = Some(rowid_set_from_blob(value, diskann_in_limit)?);
                 } else {
                     if value.kind() != ffi::SQLITE_INTEGER as c_int {
                         return Err(VTabError::new("rowid must be of type INTEGER"));
                     }
-                    constraints.rowid_eq = Some(value.int64() as u64);
+                    let rowid = value.int64();
+                    if rowid < 0 {
+                        return Err(VTabError::new("rowid must be non-negative"));
+                    }
+                    constraints.rowid_eq = Some(rowid as u64);
                 }
             }
         }
     }
     Ok(constraints)
+}
+
+fn require_hnsw_autocommit(vtab: &VTab) -> Result<(), VTabError> {
+    // SAFETY: VTab stores the constructor's live connection; SQLite serializes
+    // callbacks on that connection for the duration of xUpdate.
+    match unsafe { ffi::get_autocommit(vtab.db) } {
+        Some(flag) if flag != 0 => Ok(()),
+        Some(_) => Err(VTabError::new(
+            "HNSW INSERT/UPDATE/DELETE/save/load require autocommit; transactional HNSW DML is not supported",
+        )),
+        None => Err(VTabError::new(
+            "SQLite get_autocommit is required to enforce HNSW autocommit DML",
+        )),
+    }
+}
+
+fn rowid_set_from_blob(value: &mut Value<'_>, limit: Option<usize>) -> Result<RowidSet, VTabError> {
+    if value.kind() != ffi::SQLITE_BLOB as c_int {
+        return Err(VTabError::new("filter must be of type BLOB"));
+    }
+    let bytes = value.blob().map_err(VTabError::new)?;
+    if !bytes.len().is_multiple_of(8) {
+        return Err(VTabError::new(
+            "filter blob length must be a multiple of 8 little-endian rowid bytes",
+        ));
+    }
+    let count = bytes.len() / 8;
+    if limit.is_some_and(|limit| count > limit) {
+        return Err(VTabError::with_code(
+            ffi::SQLITE_TOOBIG as c_int,
+            "rowid filter exceeds its memory budget",
+        ));
+    }
+    let mut ids = Vec::new();
+    ids.try_reserve_exact(count).map_err(|_| {
+        VTabError::with_code(ffi::SQLITE_NOMEM as c_int, "cannot allocate rowid filter")
+    })?;
+    for chunk in bytes.as_chunks::<8>().0 {
+        let rowid = i64::from_le_bytes(*chunk);
+        if rowid < 0 {
+            return Err(VTabError::new("rowid must be non-negative"));
+        }
+        ids.push(rowid as u64);
+    }
+    Ok(RowidSet::from_unsorted_vec(ids))
 }
 
 fn query_rows(
@@ -1261,7 +1353,7 @@ unsafe extern "C" fn x_filter(
             table.release_writer();
             Some(table.options().cache_bytes / 256)
         }
-        Backend::Hnsw(_) => None,
+        Backend::Hnsw(_) => Some(HNSW_IN_LIMIT),
     };
     // SAFETY: the validated xBestIndex plan describes these protected xFilter
     // values; IN iteration and KnnParam borrows remain within this callback.
@@ -1301,7 +1393,7 @@ unsafe extern "C" fn x_find_function(
     pp_arg: *mut *mut c_void,
 ) -> c_int {
     // SAFETY: SQLite supplies a valid NUL-terminated function name.
-    if unsafe { cstr(z_name) } == "knn_search" {
+    if unsafe { cstr(z_name) }.ok() == Some("knn_search") {
         // SAFETY: both output pointers are writable for this callback.
         unsafe {
             *px_func = Some(scalar::knn_search);
@@ -1327,9 +1419,10 @@ fn execute_persistence(entry: &IndexEntry, values: &mut [Value<'_>]) -> Result<i
     match operation.as_str() {
         "save" => entry.index.save(path),
         "load" => entry.index.load(path),
+        "load_legacy" => entry.index.load_legacy(path),
         _ => {
             return Err(VTabError::new(format!(
-                "unknown operation '{operation}'; expected 'save' or 'load'"
+                "unknown operation '{operation}'; expected 'save', 'load' or 'load_legacy'"
             )))
         }
     }
@@ -1449,7 +1542,7 @@ fn update(
     values: &mut [Value<'_>],
     insert_rowid: Option<i64>,
 ) -> Result<i64, VTabError> {
-    if values.len() != 1 && values.len() != 6 {
+    if values.len() != 1 && values.len() != UPDATE_ARGC as usize {
         return Err(VTabError::new("invalid update argument count"));
     }
     let argv0_type = values[0].kind();
@@ -1465,6 +1558,9 @@ fn update(
                     match values[(2 + COL_OPERATION) as usize].text()? {
                         "insert_batch" => execute_insert_batch(table, values),
                         "consolidate" => Err(VTabError::new("consolidate must use the prepared index_prepare protocol")),
+                        "save" | "load" | "load_legacy" => Err(VTabError::new(
+                            "DiskANN data persists inside SQLite; use SQLite backup instead of save/load",
+                        )),
                         _ => Err(VTabError::new(
                             "DiskANN data persists inside SQLite; use SQLite backup instead of save/load. Supported operations: consolidate, insert_batch",
                         )),
@@ -1481,12 +1577,10 @@ fn update(
         }
         let rowid = raw_rowid as u64;
         if backend.contains(rowid)? {
-            let error = format!("row {rowid} already exists");
-            return Err(if matches!(backend, Backend::Diskann(_)) {
-                VTabError::with_code(ffi::SQLITE_CONSTRAINT as c_int, error)
-            } else {
-                VTabError::new(error)
-            });
+            return Err(VTabError::with_code(
+                ffi::SQLITE_CONSTRAINT as c_int,
+                format!("row {rowid} already exists"),
+            ));
         }
         // The probe above is this row's single pre-write live-id check.
         insert_or_update_vector(
@@ -1540,12 +1634,12 @@ unsafe extern "C" fn x_update(
         Ok(guard) => guard,
         Err(error) => return vtab.report(error),
     };
-    if argc != 1 && argc != 6 {
+    if argc != 1 && argc != UPDATE_ARGC {
         return vtab.report(VTabError::new("invalid update argument count"));
     }
     // SAFETY: SQLite supplies the checked number of protected callback values.
     let values = unsafe { ffi::arguments(argc, argv) };
-    let insert_rowid = if argc == 6
+    let insert_rowid = if argc == UPDATE_ARGC
         && values[0].kind() == ffi::SQLITE_NULL as c_int
         && values[(2 + COL_OPERATION) as usize].kind() != ffi::SQLITE_TEXT as c_int
     {
@@ -1556,13 +1650,15 @@ unsafe extern "C" fn x_update(
         None
     };
     let result = match &vtab.backend {
-        Backend::Hnsw(_) => update(&vtab.backend, values, insert_rowid),
+        Backend::Hnsw(_) => {
+            require_hnsw_autocommit(vtab).and_then(|()| update(&vtab.backend, values, insert_rowid))
+        }
         Backend::Diskann(table) => {
             // A control row drives maintenance, which claims the same budget the
             // retained writer set occupies. Suppress retention for the whole
             // callback - candidate copying, the carrier's own pre-guard arm and
             // the action - then restore it, so the next row can retain again.
-            let control_action = argc == 6
+            let control_action = argc == UPDATE_ARGC
                 && values[0].kind() == ffi::SQLITE_NULL as c_int
                 && values[(2 + COL_OPERATION) as usize].kind() == ffi::SQLITE_TEXT as c_int
                 && values[(2 + COL_OPERATION) as usize]
@@ -1572,7 +1668,7 @@ unsafe extern "C" fn x_update(
             // Parameter parsing, owned token resolution, fresh SQL cursor reads and
             // bounded candidate copying happen BEFORE the journal carrier dispatch.
             let prepared = (|| -> Result<_, VTabError> {
-                if argc != 6
+                if argc != UPDATE_ARGC
                     || values[0].kind() != ffi::SQLITE_NULL as c_int
                     || values[(2 + COL_OPERATION) as usize].kind() == ffi::SQLITE_NULL as c_int
                 {
@@ -1581,6 +1677,11 @@ unsafe extern "C" fn x_update(
                 let operation = values[(2 + COL_OPERATION) as usize].text()?.to_owned();
                 if operation == "insert_batch" {
                     return Ok(None);
+                }
+                if matches!(operation.as_str(), "save" | "load" | "load_legacy") {
+                    return Err(VTabError::new(
+                        "DiskANN data persists inside SQLite; use SQLite backup instead of save/load",
+                    ));
                 }
                 if values[1].kind() != ffi::SQLITE_NULL as c_int
                     || values[(2 + COL_VECTOR) as usize].kind() != ffi::SQLITE_NULL as c_int
@@ -1684,8 +1785,11 @@ unsafe extern "C" fn x_shadow_name(suffix: *const c_char) -> c_int {
         return 0;
     }
     // SAFETY: SQLite supplies the NUL-terminated suffix synchronously.
+    let Ok(suffix) = (unsafe { cstr(suffix) }) else {
+        return 0;
+    };
     i32::from(matches!(
-        unsafe { cstr(suffix) },
+        suffix,
         "diskann_meta"
             | "diskann_entries"
             | "diskann_current"
@@ -1779,6 +1883,10 @@ mod tests {
             vec![Constraint::Knn, Constraint::In]
         );
         assert_eq!(parse_plan(1, b"eq", 1).unwrap(), vec![Constraint::Eq]);
+        assert_eq!(
+            parse_plan(1, b"fb", 1).unwrap(),
+            vec![Constraint::FilterBlob]
+        );
         for (number, codes, count) in [
             (0, &b""[..], 0),
             (1, &b"ks"[..], 0),
@@ -1925,5 +2033,16 @@ mod tests {
             let error = in_step_status(code as c_int, false).unwrap_err();
             assert_eq!(error.code, code as c_int);
         }
+    }
+
+    #[test]
+    fn callback_guard_rejects_reentry() {
+        let first = DiskannCallbackGuard::enter().expect("first callback");
+        match DiskannCallbackGuard::enter() {
+            Ok(_) => panic!("nested callback must fail closed"),
+            Err(error) => assert_eq!(error.code, ffi::SQLITE_LOCKED as c_int),
+        }
+        drop(first);
+        DiskannCallbackGuard::enter().expect("guard released");
     }
 }

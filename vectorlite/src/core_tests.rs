@@ -157,7 +157,7 @@ fn persistence_loads_legacy_and_resaves_with_descriptor() {
 
             let dst = index(kind, metric);
             dst.add(&[4., 3., 2., 1.], 2).unwrap();
-            dst.load(&raw).unwrap();
+            dst.load_legacy(&raw).unwrap();
             assert_eq!(dst.get_vector(1), expected);
             assert!(!dst.contains(2));
 
@@ -168,8 +168,46 @@ fn persistence_loads_legacy_and_resaves_with_descriptor() {
             let restored = index(kind, metric);
             restored.load(&upgraded).unwrap();
             assert_eq!(restored.get_vector(1), expected);
+
+            assert!(dst.load(&raw).unwrap_err().contains("load_legacy"));
         }
     }
+}
+
+#[test]
+fn versioned_save_writes_v2_and_rejects_checksum_mismatch() {
+    let dir = TestDirectory::new();
+    let src = index(VectorType::Float32, DistanceType::L2);
+    src.add(&[1., 2., 3., 4.], 1).unwrap();
+    let path = dir.file("index.bin");
+    src.save(&path).unwrap();
+    let mut bytes = std::fs::read(&path).unwrap();
+    assert_eq!(&bytes[..8], FILE_MAGIC);
+    assert_eq!(u32::from_le_bytes(bytes[8..12].try_into().unwrap()), 2);
+    let last = bytes.len() - 1;
+    bytes[last] ^= 0xff;
+    std::fs::write(&path, &bytes).unwrap();
+    let dst = index(VectorType::Float32, DistanceType::L2);
+    assert!(dst.load(&path).unwrap_err().contains("checksum"));
+    assert!(!dst.contains(1));
+}
+
+#[test]
+fn load_accepts_v1_envelopes() {
+    let dir = TestDirectory::new();
+    let src = index(VectorType::Float32, DistanceType::L2);
+    src.add(&[1., 2., 3., 4.], 1).unwrap();
+    let v2 = dir.file("v2.bin");
+    src.save(&v2).unwrap();
+    let bytes = std::fs::read(&v2).unwrap();
+    let mut v1 = Vec::from(&bytes[..32]);
+    v1[8..12].copy_from_slice(&1u32.to_le_bytes());
+    v1.extend_from_slice(&bytes[64..]);
+    let path = dir.file("v1.bin");
+    std::fs::write(&path, v1).unwrap();
+    let dst = index(VectorType::Float32, DistanceType::L2);
+    dst.load(&path).unwrap();
+    assert_eq!(dst.get_vector(1), Some(vec![1., 2., 3., 4.]));
 }
 
 #[test]

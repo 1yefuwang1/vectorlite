@@ -532,7 +532,7 @@ mod tests {
         };
         let physical = options.physical_degree();
         assert_eq!(physical, 13_000);
-        // Format 6 adjacency is four bytes per slot, so the owner adjacency term
+        // Format 7 adjacency is four bytes per slot, so the owner adjacency term
         // is a quarter of the Format-5 pair encoding.
         assert_eq!(physical * 4, 52_000);
         assert!(physical * 4 > 8 * 1024);

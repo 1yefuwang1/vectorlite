@@ -1,4 +1,4 @@
-//! Format-6 quantized navigation codes for the SQLite-backed deferred DiskANN index.
+//! Format-7 quantized navigation codes for the SQLite-backed deferred DiskANN index.
 //!
 //! This module owns the normative on-disk layout and every quantizer computation:
 //! the fixed 64-byte generation header, the single shared quantizer-plan resolver,
@@ -85,7 +85,7 @@ fn splitmix64(mut x: u64) -> u64 {
     x ^ (x >> 31)
 }
 
-/// The normative 64-bit domain-separated wire checksum for Format-6 code payloads.
+/// The normative 64-bit domain-separated wire checksum for Format-7 code payloads.
 ///
 /// This is a fast tamper detector for query-time slab reads, not a signature: full
 /// SHA-256 integrity of the same bytes is enforced at build/import/validation time by
@@ -2280,7 +2280,7 @@ impl CachedQuantParams {
         quant_add(total, 64)
     }
 
-    /// The cold-build peak for one generation: Format-6's exact query-side setup
+    /// The cold-build peak for one generation: Format-7's exact query-side setup
     /// peak plus the cached root code the navigation cache keeps alive.
     ///
     /// Bounding admission by this value guarantees a cold build fits inside
@@ -3709,7 +3709,7 @@ mod tests {
         }
 
         // A header that stores no quantizer has no cached parameters and no build
-        // peak beyond Format 6's own.
+        // peak beyond Format 7's own.
         let none = *QuantizedArtifact::overflow_fallback(2, 3, BuildMetric::L2Squared).header();
         assert!(CachedQuantParams::estimated_base_bytes(&none).is_err());
         assert_eq!(setup_peak_bytes(&none, 10).unwrap(), usize::MAX);

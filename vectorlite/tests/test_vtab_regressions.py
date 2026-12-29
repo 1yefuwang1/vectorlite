@@ -1,5 +1,6 @@
 """SQL regressions for Rust callbacks, registry ownership, and persistence."""
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -77,10 +78,11 @@ def _save_legacy_index(conn, table, path):
     )
     contents = path.read_bytes()
     assert contents[:8] == b"VLTIDX01"
-    assert int.from_bytes(contents[24:32], "little") == len(contents) - 32
+    assert int.from_bytes(contents[8:12], "little") == 2
+    assert int.from_bytes(contents[24:32], "little") == len(contents) - 64
     # The envelope contains an unmodified native hnswlib payload, using the same
     # serialized layout as the C++ extension's raw saveIndex output.
-    path.write_bytes(contents[32:])
+    path.write_bytes(contents[64:])
 
 
 @pytest.mark.parametrize("vector_type", ["float32", "float16", "bfloat16"])
@@ -118,7 +120,7 @@ def test_legacy_load_and_versioned_resave(conn, tmp_path, vector_type, metric, e
         "INSERT INTO loaded(rowid,embedding) VALUES(99,vector_from_json('[9,8]'))"
     )
     conn.execute(
-        "INSERT INTO loaded(operation,path) VALUES('load',?)", (str(legacy_path),)
+        "INSERT INTO loaded(operation,path) VALUES('load_legacy',?)", (str(legacy_path),)
     )
     assert conn.execute(
         "SELECT rowid,embedding FROM loaded WHERE rowid IN (10,11,12) ORDER BY rowid"
@@ -172,7 +174,7 @@ def test_legacy_uses_declared_schema(
         "hnsw(max_elements=8))"
     )
     conn.execute(
-        "INSERT INTO loaded(operation,path) VALUES('load',?)", (str(legacy_path),)
+        "INSERT INTO loaded(operation,path) VALUES('load_legacy',?)", (str(legacy_path),)
     )
     blob = conn.execute("SELECT embedding FROM loaded WHERE rowid=10").fetchone()[0]
     assert list(struct.unpack(f"<{len(expected_vector)}f", blob)) == expected_vector
@@ -214,9 +216,9 @@ def test_invalid_legacy_load_preserves_live_index(conn, tmp_path, invalid):
         struct.pack_into("=I", payload, data_offset + 4, 1)  # count is only one
     legacy_path.write_bytes(payload)
 
-    with pytest.raises(sqlite3.OperationalError, match="load failed"):
+    with pytest.raises(sqlite3.OperationalError, match="load_legacy failed"):
         conn.execute(
-            "INSERT INTO v(operation,path) VALUES('load',?)", (str(legacy_path),)
+            "INSERT INTO v(operation,path) VALUES('load_legacy',?)", (str(legacy_path),)
         )
     assert conn.execute(
         "SELECT rowid,vector_to_json(embedding) FROM v WHERE rowid IN (1,10)"
@@ -278,7 +280,7 @@ def test_legacy_preserves_configured_capacity_and_deletion_policy(
         f"hnsw(max_elements=4,allow_replace_deleted={replace}))"
     )
     conn.execute(
-        "INSERT INTO loaded(operation,path) VALUES('load',?)", (str(legacy_path),)
+        "INSERT INTO loaded(operation,path) VALUES('load_legacy',?)", (str(legacy_path),)
     )
     insert = "INSERT INTO loaded(rowid,embedding) VALUES(?,vector_from_json('[3,4]'))"
     conn.execute(insert, (13,))  # Uses the receiving table's larger capacity.
@@ -315,21 +317,26 @@ def test_load_ignores_untrusted_saved_capacity(conn, tmp_path, file_format):
 
     # The raw HNSW payload begins with offsetLevel0_ followed by max_elements_,
     # both native-size words. Exercise the capacity limit with both file formats.
-    payload_offset = 32
+    payload_offset = 64
     if file_format == "legacy":
-        index_path.write_bytes(index_path.read_bytes()[32:])
+        index_path.write_bytes(index_path.read_bytes()[64:])
         payload_offset = 0
     word_size = struct.calcsize("P")
     with index_path.open("r+b") as index_file:
         index_file.seek(payload_offset + word_size)
         index_file.write((1_000_000).to_bytes(word_size, sys.byteorder))
+    if file_format == "versioned":
+        contents = bytearray(index_path.read_bytes())
+        contents[32:64] = hashlib.sha256(contents[:32] + contents[64:]).digest()
+        index_path.write_bytes(contents)
 
     conn.execute(
         "CREATE VIRTUAL TABLE loaded USING "
         "vectorlite(embedding float32[2], hnsw(max_elements=2))"
     )
+    load_op = "load_legacy" if file_format == "legacy" else "load"
     conn.execute(
-        "INSERT INTO loaded(operation,path) VALUES('load',?)",
+        f"INSERT INTO loaded(operation,path) VALUES('{load_op}',?)",
         (str(index_path),),
     )
     assert conn.execute(
@@ -422,3 +429,132 @@ conn.close()
         check=False,
     )
     assert result.returncode == 0, result.stderr
+
+
+def test_default_load_rejects_legacy_raw_files(conn, tmp_path):
+    legacy_path = tmp_path / "legacy.bin"
+    _save_legacy_index(conn, "v", legacy_path)
+    with pytest.raises(sqlite3.OperationalError, match="load_legacy"):
+        conn.execute(
+            "INSERT INTO v(operation,path) VALUES('load',?)", (str(legacy_path),)
+        )
+    conn.execute(
+        "INSERT INTO v(operation,path) VALUES('load_legacy',?)", (str(legacy_path),)
+    )
+    assert conn.execute("SELECT rowid FROM v WHERE rowid=1").fetchall() == [(1,)]
+
+
+def test_versioned_save_writes_checksummed_v2_envelope(conn, tmp_path):
+    path = tmp_path / "index.bin"
+    conn.execute("INSERT INTO v(operation,path) VALUES('save',?)", (str(path),))
+    contents = path.read_bytes()
+    assert contents[:8] == b"VLTIDX01"
+    assert int.from_bytes(contents[8:12], "little") == 2
+    damaged = bytearray(contents)
+    damaged[-1] ^= 0xFF
+    path.write_bytes(damaged)
+    with pytest.raises(sqlite3.OperationalError, match="checksum"):
+        conn.execute("INSERT INTO v(operation,path) VALUES('load',?)", (str(path),))
+
+
+def test_packed_filter_blob_matches_rowid_in(conn):
+    conn.execute("INSERT INTO v(rowid,embedding) VALUES(2,vector_from_json('[3,4]'))")
+    blob = (1).to_bytes(8, "little") + (2).to_bytes(8, "little")
+    packed = conn.execute(
+        "SELECT rowid FROM v WHERE knn_search(embedding, knn_param(vector_from_json('[1,2]'), 8)) "
+        "AND filter = ? ORDER BY rowid",
+        (blob,),
+    ).fetchall()
+    listed = conn.execute(
+        "SELECT rowid FROM v WHERE knn_search(embedding, knn_param(vector_from_json('[1,2]'), 8)) "
+        "AND rowid IN (1,2) ORDER BY rowid"
+    ).fetchall()
+    assert packed == listed == [(1,), (2,)]
+
+
+def test_negative_rowid_filter_is_rejected(conn):
+    with pytest.raises(sqlite3.OperationalError, match="non-negative"):
+        conn.execute("SELECT rowid FROM v WHERE rowid = -1").fetchall()
+    with pytest.raises(sqlite3.OperationalError, match="non-negative"):
+        conn.execute("SELECT rowid FROM v WHERE rowid IN (-1, 1)").fetchall()
+
+
+def test_hnsw_nested_query_fails_locked(conn):
+    # Sequential overlapping cursors remain valid: the guard is callback-scoped.
+    first = conn.execute("SELECT rowid FROM v WHERE rowid IN (1)")
+    second = conn.execute(
+        "SELECT rowid FROM v WHERE knn_search(embedding, knn_param(vector_from_json('[1,2]'), 1))"
+    )
+    assert first.fetchall() == [(1,)]
+    assert second.fetchall() == [(1,)]
+
+    # HNSW xFilter does not run SQLite VM opcodes, so a progress handler cannot
+    # land inside that callback. DiskANN xFilter does run SQL; a nested query
+    # from its progress handler hits the same fail-closed guard used by HNSW.
+    conn.execute(
+        "CREATE VIRTUAL TABLE d USING vectorlite(embedding float32[2] l2, "
+        "diskann(degree=4, build_list_size=8, quantization=none))"
+    )
+    for rowid in range(8):
+        conn.execute(
+            "INSERT INTO d(rowid, embedding) VALUES(?, vector_from_json('[1,2]'))",
+            (rowid,),
+        )
+    from vectorlite_py.test.diskann_helpers import publish
+
+    publish(conn, table="d")
+    fired = {"count": 0, "nested": False, "error": None}
+
+    def progress():
+        fired["count"] += 1
+        # The first progress callbacks run during prepare, before xFilter holds
+        # the guard. Nested query only after the DiskANN readers are stepping.
+        # Catch inside the handler: an uncaught exception becomes SQLITE_INTERRUPT.
+        if fired["count"] >= 20 and not fired["nested"]:
+            fired["nested"] = True
+            try:
+                conn.execute(
+                    "SELECT rowid FROM v WHERE knn_search(embedding, knn_param(vector_from_json('[1,2]'), 1))"
+                ).fetchall()
+            except sqlite3.Error as error:
+                fired["error"] = error
+        return 0
+
+    conn.set_progress_handler(progress, 1)
+    try:
+        conn.execute(
+            "SELECT rowid FROM d WHERE knn_search(embedding, knn_param(vector_from_json('[1,2]'), 1))"
+        ).fetchall()
+    finally:
+        conn.set_progress_handler(None, 0)
+    assert fired["nested"]
+    assert fired["error"] is not None
+    assert "recursive" in str(fired["error"])
+
+
+def test_hnsw_connect_mismatch_does_not_replace_live_index(conn):
+    conn.execute("PRAGMA writable_schema=ON")
+    conn.execute(
+        "UPDATE sqlite_master SET sql=? WHERE name='v'",
+        ("CREATE VIRTUAL TABLE v USING vectorlite(embedding float32[3], hnsw(max_elements=8))",),
+    )
+    version = conn.execute("PRAGMA schema_version").fetchone()[0]
+    conn.execute(f"PRAGMA schema_version={version + 1}")
+    conn.execute("PRAGMA writable_schema=OFF")
+    with pytest.raises(sqlite3.DatabaseError, match="declaration does not match|malformed"):
+        conn.execute("SELECT rowid FROM v WHERE rowid=1").fetchall()
+
+
+def test_hnsw_in_list_cap_is_too_big(conn):
+    blob = b"".join(i.to_bytes(8, "little") for i in range(1_048_577))
+    with pytest.raises(sqlite3.DataError, match="memory budget"):
+        conn.execute("SELECT rowid FROM v WHERE filter = ?", (blob,)).fetchall()
+
+
+def test_index_dir_rejects_parent_components(conn, tmp_path, monkeypatch):
+    monkeypatch.setenv("VECTORLITE_INDEX_DIR", str(tmp_path))
+    with pytest.raises(sqlite3.OperationalError, match=r"\.\."):
+        conn.execute(
+            "INSERT INTO v(operation,path) VALUES('save',?)",
+            (str(tmp_path / ".." / "escape.bin"),),
+        )

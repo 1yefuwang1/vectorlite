@@ -387,7 +387,7 @@ pub(crate) fn snapshot_step(table: &DiskAnnTable, id: u64, opts: StepOptions) ->
     }
     map.finish()?;
     if count < j.expected_count && (exhausted || scan == j.cutoff_entry_id) {
-        return Err(corrupt("DiskANN snapshot early exhaustion"));
+        return Err(stale("DiskANN snapshot early exhaustion"));
     }
     let sealed = count == j.expected_count;
     let mut s=table.connection().prepare(&format!("UPDATE {} SET scan_entry_id=?1,captured_count=?2,snapshot_chain=?3,source_hash=?4,phase=?5 WHERE job_id=?6 AND fence=?7 AND phase=0 AND captured_count=?8",table.names().jobs))?;
