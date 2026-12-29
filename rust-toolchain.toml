@@ -1,3 +1,5 @@
+# Keep the floating stable channel. Do not pin an older toolchain; CI and
+# contributors are expected to track the latest stable release.
 [toolchain]
 channel = "stable"
 profile = "minimal"

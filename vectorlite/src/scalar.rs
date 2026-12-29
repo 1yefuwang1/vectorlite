@@ -55,6 +55,17 @@ scalar!(vector_from_json, vector_from_json_impl);
 scalar!(vector_to_json, vector_to_json_impl);
 scalar!(vectorlite_info, vectorlite_info_impl);
 
+fn sqlite_type_name(kind: c_int) -> &'static str {
+    match kind {
+        kind if kind == ffi::SQLITE_INTEGER as c_int => "INTEGER",
+        kind if kind == ffi::SQLITE_FLOAT as c_int => "REAL",
+        kind if kind == ffi::SQLITE_TEXT as c_int => "TEXT",
+        kind if kind == ffi::SQLITE_BLOB as c_int => "BLOB",
+        kind if kind == ffi::SQLITE_NULL as c_int => "NULL",
+        _ => "unknown",
+    }
+}
+
 fn knn_param_impl(ctx: &Context, args: &mut [Value<'_>]) -> Result<(), String> {
     if args.len() != 2 && args.len() != 3 {
         return Err("invalid number of parameters to knn_param(). 2 or 3 is expected".into());
@@ -128,9 +139,9 @@ fn vector_distance_impl(ctx: &Context, args: &mut [Value<'_>]) -> Result<(), Str
     };
     if first.kind() != ffi::SQLITE_BLOB as c_int || second.kind() != ffi::SQLITE_BLOB as c_int {
         return Err(format!(
-            "vector_distance expects vectors of type blob but found {} and {}",
-            first.kind(),
-            second.kind()
+            "vector_distance expects vectors of type BLOB but found {} and {}",
+            sqlite_type_name(first.kind()),
+            sqlite_type_name(second.kind())
         ));
     }
     if metric.kind() != ffi::SQLITE_TEXT as c_int {

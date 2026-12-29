@@ -77,8 +77,13 @@ tables. It is **store-first**: INSERT/UPDATE/DELETE commit canonical immutable
 versions transactionally and never build a graph, and an explicit fenced SQL job
 builds one global graph from a frozen snapshot in owned worker RAM before staging
 and publishing it. Initial support is float32 squared L2/cosine; HNSW options,
-types, files, and nontransactional behavior remain unchanged. See the
+types, files, and autocommit-only mutation behavior remain unchanged. See the
 [SQL/operational guide](<../doc/diskann.md>).
+
+DiskANN `memory_budget_bytes`, query `cache_bytes`, and related admission
+limits are planner estimates used to accept or reject work. They are not
+process RSS caps and do not bound SQLite pager cache, allocator overhead, or
+the host interpreter.
 
 Relevant modules: [diskann_store.rs](<src/diskann_store.rs>) and
 [diskann_deferred/](<src/diskann_deferred/>) for the Format 5 schema, canonical
@@ -140,7 +145,9 @@ vcpkg toolchain is unavailable, CMake fetches and bootstraps the exact revision 
 ### Prerequisites
 
 - The **latest stable Rust release**; [rust-toolchain.toml](<../rust-toolchain.toml>)
-  selects stable and includes rustfmt and Clippy.
+  selects the floating `stable` channel and includes rustfmt and Clippy. The
+  channel is intentionally unpinned so contributor and CI builds track current
+  stable rather than an older frozen toolchain.
 - C and C++17 compilers (MSVC with the dynamic CRT on Windows).
 - CMake >= 3.22, Ninja, Git and the vcpkg submodule.
 - Python 3.11 or newer with loadable SQLite extensions enabled, pytest and NumPy
@@ -220,8 +227,10 @@ cargo build --locked --release
 Supported triplet names follow vcpkg's architecture/platform names, optionally
 ending in `-release`. Windows MSVC uses static libraries with the dynamic CRT
 (`x64-windows-static-md` or `x64-windows-static-md-release`); Linux musl and GNU
-libc installations are kept distinct. Cross builds also need a compatible
-native compiler/linker and an installed Rust target; configure CMake/Cargo for
+libc installations are kept distinct. MinGW and musl mappings exist for
+contributor builds; official CI and release artifacts remain Linux GNU, Windows
+MSVC, and macOS arm64. Cross builds also need a compatible native
+compiler/linker and an installed Rust target; configure CMake/Cargo for
 the same architecture and runtime.
 
 The C++ shim enables standard exception unwinding on MSVC (`/EHsc`). Native
@@ -262,28 +271,35 @@ host process.
   On macOS, use the Command Line Tools libclang with
   `LIBCLANG_PATH=/Library/Developer/CommandLineTools/usr/lib`; newer Homebrew
   LLVM releases may require a newer bindgen than the pinned generator supports.
-- New saves use a versioned envelope recording dimension, element type, distance
-  metric, normalization and native word size/endianness. Versioned files must
-  match the receiving table's descriptor; an invalid descriptor or payload is
-  rejected before replacing the live index.
-- Loading also accepts legacy raw HNSW files written by earlier Rust/C++ builds
-  or hnswlib. Since these files contain no Vectorlite metadata, the receiving
-  virtual table's declared dimension, element type, distance metric and
-  normalization policy are authoritative. A matching per-vector byte size is the
-  schema compatibility check, so same-width element types or different
-  dimensions with the same total byte size are accepted. The existing native
-  layout, graph-link and capacity checks still apply, and the raw payload's
-  native word size and endianness must be compatible with the current host.
-  Loading does not convert or re-normalize the stored vectors or rebuild the
-  graph; declare the intended schema when opening a legacy file.
-- No export/reinsertion is needed to upgrade a legacy file: load it into a table
-  and save again to write the versioned format with that table's descriptor.
-  Successful saves replace the destination atomically using a temporary file in
-  the same directory. Failed loads leave the current in-memory index unchanged.
+- New saves write a checksummed version-2 envelope recording dimension, element
+  type, distance metric, normalization, native word size/endianness, and a
+  SHA-256 digest over the header and payload. Default `load` accepts envelope v1
+  and v2, requires the receiving table's descriptor to match, and rejects a
+  checksum mismatch or an invalid payload before replacing the live index.
+- Raw/legacy HNSW files written by earlier Rust/C++ builds or hnswlib require
+  the explicit `load_legacy` operation. Raw files are host-endian and contain no
+  Vectorlite metadata, so the receiving virtual table's declared dimension,
+  element type, distance metric and normalization policy are authoritative only
+  for `load_legacy`. A matching per-vector byte size is the schema compatibility
+  check, so same-width element types or different dimensions with the same total
+  byte size are accepted. The existing native layout, graph-link and capacity
+  checks still apply. Loading does not convert or re-normalize the stored
+  vectors or rebuild the graph; declare the intended schema when opening a
+  legacy file.
+- No export/reinsertion is needed to upgrade a legacy file: `load_legacy` it
+  into a table and save again to write the versioned format with that table's
+  descriptor. Successful saves replace the destination atomically using a
+  temporary file in the same directory. Failed loads leave the current
+  in-memory index unchanged.
+- HNSW INSERT/UPDATE/DELETE/`save`/`load`/`load_legacy` require autocommit and
+  are rejected inside a transaction. When `VECTORLITE_INDEX_DIR` is set, save
+  and load reject `..` and paths outside that directory. Persistence remains a
+  privileged operation. Load the extension once per process against a single
+  SQLite runtime; reinstalling the same API table pointer is allowed.
 
   ```sql
   -- Create my_table with the intended schema before loading the raw index.
-  INSERT INTO my_table(operation, path) VALUES('load', 'legacy-hnsw.bin');
+  INSERT INTO my_table(operation, path) VALUES('load_legacy', 'legacy-hnsw.bin');
   INSERT INTO my_table(operation, path) VALUES('save', 'versioned-index.bin');
   ```
 

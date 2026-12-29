@@ -13,7 +13,7 @@ Cargo dependency patch, local path source, vendored DiskANN algorithm/provider
 source, fork, or private-helper copy. The current inventory has 65 selected
 external runtime crates (17 excluded build/dev/proc-macro/optional packages), is
 based on Cargo.lock SHA-256
-236324cf4f89cc937d3575d3f9c99cc4dcb9981b00ad6e7a487b0bab880ac1d1, and records
+982f1f4fc590912dd8d5572d78ea0ea59df983b3764902b2184d593fbba1dab6, and records
 each crate's registry archive checksum plus its Cargo-observed VCS metadata
 (including the pinned upstream DiskANN revision where the archive carries
 .cargo_vcs_info.json).

@@ -112,7 +112,11 @@ pub unsafe fn set_api(table: *const sqlite3_api_routines) -> Result<(), &'static
     ) {
         Ok(_) => Ok(()),
         Err(existing) if std::ptr::eq(existing, table) => Ok(()),
-        Err(_) => Err("loading the same extension into different SQLite runtimes is unsupported"),
+        Err(_) => Err(
+            "loading the same extension into different SQLite runtimes is unsupported; \
+             load vectorlite once per process against a single SQLite runtime. \
+             Reinstalling the same API table pointer is allowed",
+        ),
     }
 }
 
@@ -418,6 +422,23 @@ statement_api!(
 statement_api!(context_db_handle(context: *mut sqlite3_context) -> *mut sqlite3);
 statement_api!(user_data(context: *mut sqlite3_context) -> *mut c_void);
 statement_api!(result_error_code(context: *mut sqlite3_context, code: c_int) -> ());
+
+/// Returns the host autocommit flag when the loaded API table provides it.
+///
+/// # Safety
+/// `db` must be the live callback connection. The API table must already be
+/// installed by `set_api`.
+pub unsafe fn get_autocommit(db: *mut sqlite3) -> Option<c_int> {
+    let table = API.load(Ordering::Acquire);
+    if table.is_null() || db.is_null() {
+        return None;
+    }
+    // SAFETY: set_api validated the table pointer; get_autocommit is an optional
+    // field that older hosts may leave unset. addr_of! reads only this field.
+    let callback = unsafe { std::ptr::addr_of!((*table).get_autocommit).read() }?;
+    // SAFETY: the host supplied this live connection and function pointer.
+    Some(unsafe { callback(db) })
+}
 statement_api!(step(statement: *mut sqlite3_stmt) -> c_int);
 statement_api!(column_count(statement: *mut sqlite3_stmt) -> c_int);
 statement_api!(column_type(statement: *mut sqlite3_stmt, column: c_int) -> c_int);
@@ -502,7 +523,7 @@ pub(crate) mod instrumentation {
         BLOB_OPENS.store(0, Ordering::Relaxed);
         BLOB_CLOSES.store(0, Ordering::Relaxed);
         // The query adapter owns the reprepare-gated MEMUSED sample counter and
-        // the Format-6 code-slab/rerank counters; resetting them here keeps one
+        // the Format-7 code-slab/rerank counters; resetting them here keeps one
         // native call authoritative for a single query.
         crate::diskann_query::reset_query_counters();
     }
@@ -1055,6 +1076,20 @@ pub unsafe fn scalar_callback(
     let args = unsafe { arguments(argc, argv) };
     if let Err(error) = callback(&ctx, args) {
         ctx.error(&error);
+        // SAFETY: ctx is the live scalar result context for this callback.
+        unsafe { result_error_code(ctx.ptr, ffi_scalar_error_code(&error)) };
+    }
+}
+
+fn ffi_scalar_error_code(message: &str) -> c_int {
+    if message.contains("exceeds SQLite's maximum byte length") {
+        SQLITE_TOOBIG as c_int
+    } else {
+        // Keep the primary code SQLITE_ERROR so existing clients still see a
+        // generic SQL error. sqlite3_result_error already sets that code;
+        // result_error_code makes the assignment explicit.
+        let _ = message;
+        SQLITE_ERROR as c_int
     }
 }
 

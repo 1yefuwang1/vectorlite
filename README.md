@@ -17,7 +17,7 @@ Below is an example of using it in sqlite CLI shell:
 select vectorlite_info(); 
 -- Calculate vector l2(squared) distance
 select vector_distance(vector_from_json('[1,2,3]'), vector_from_json('[3,4,5]'), 'l2');
--- Create a virtual table named my_table with one vector column my_embedding with dimention of 3
+-- Create a virtual table named my_table with one vector column my_embedding with dimension of 3
 create virtual table my_table using vectorlite(my_embedding float32[3], hnsw(max_elements=100));
 -- Insert vectors into my_table. rowid can be used to relate to a vector's metadata stored elsewhere, e.g. another table.
 insert into my_table(rowid, my_embedding) values (0, vector_from_json('[1,2,3]'));
@@ -29,6 +29,9 @@ select rowid, distance from my_table where knn_search(my_embedding, knn_param(ve
 -- It is called metadata filter in vectorlite, because you could get rowid set beforehand based on vectors' metadata and then perform vector search.
 -- Metadata filter is pushed down to the underlying index when traversing the HNSW graph.
 select rowid, distance from my_table where knn_search(my_embedding, knn_param(vector_from_json('[3,4,5]'), 1)) and rowid in (0, 1) ;
+-- The hidden `filter` BLOB is the faster packed channel: concatenate little-endian 8-byte rowids.
+-- HNSW `rowid IN (...)` and packed `filter` lists are capped and return SQLITE_TOOBIG when oversized.
+-- select rowid, distance from my_table where knn_search(my_embedding, knn_param(vector_from_json('[3,4,5]'), 1)) and filter = ?;
 
 ```
 
@@ -52,11 +55,25 @@ Vectorlite is currently in beta. There could be breaking changes.
 1. Fast ANN(approximate nearest neighbors) search backed by [hnswlib](https://github.com/nmslib/hnswlib). Vector query is significantly faster than similar projects like [sqlite-vec](https://github.com/asg017/sqlite-vec) and [sqlite-vss](https://github.com/asg017/sqlite-vss). Please see benchmark [below](https://github.com/1yefuwang1/vectorlite?tab=readme-ov-file#benchmark).
 2. Works on Linux x64, Linux aarch64, Windows x64 and macOS Apple Silicon (arm64).
 3. A fast and portable SIMD accelerated vector distance implementation using Google's [highway](https://github.com/google/highway) library. On my PC(i5-12600KF with AVX2 support), vectorlite's implementation is 1.5x-3x faster than hnswlib's when dealing vectors with dimension >= 256.
-4. Supports all vector distance types provided by hnswlib: l2(squared l2), cosine, ip(inner product. I do not recomend you to use it though). For more info please check [hnswlib's doc](https://github.com/nmslib/hnswlib/tree/v0.8.0?tab=readme-ov-file#supported-distances).
+4. Supports all vector distance types provided by hnswlib: l2(squared l2), cosine, ip(inner product. I do not recommend you to use it though). For more info please check [hnswlib's doc](https://github.com/nmslib/hnswlib/tree/v0.8.0?tab=readme-ov-file#supported-distances).
 3. Full control over [HNSW parameters](https://github.com/nmslib/hnswlib/blob/v0.8.0/ALGO_PARAMS.md) for performance tuning. Please check [this example](https://github.com/1yefuwang1/vectorlite/blob/main/examples/hnsw_param.py).
 4. Predicate pushdown support for vector metadata(rowid) filter (requires sqlite version >= 3.38). Please check [this example](https://github.com/1yefuwang1/vectorlite/blob/main/examples/metadata_filter.py);
-5. Index serde support. A vectorlite table can be saved to a file, and be reloaded from it. Index files created by hnswlib can also be loaded by vectorlite. Please check [this example](https://github.com/1yefuwang1/vectorlite/blob/main/examples/index_serde.py);
-6. Vector json serde support using `vector_from_json()` and `vector_to_json()`.
+5. Index serde support. A vectorlite table can be saved to a file, and be reloaded from it. Default `load` requires a versioned `VLTIDX01` envelope; raw hnswlib files require `load_legacy`. Please check [this example](https://github.com/1yefuwang1/vectorlite/blob/main/examples/index_serde.py);
+6. Vector json serde support using `vector_from_json()` and `vector_to_json()`. Those helpers encode and decode little-endian **float32** blobs. Half-precision HNSW tables (`float16` / `bfloat16`) still take and return float32 blobs; pass packed blobs for those types.
+
+Load the extension into **one SQLite runtime per process**. The extension may be loaded once per process against a single SQLite runtime. Reinstalling the same API table pointer is allowed. Loading the same library into two different SQLite copies in one process is rejected.
+
+### Backend capabilities
+
+| | HNSW | DiskANN (experimental) |
+|---|---|---|
+| Storage types | `float32`, `float16`, `bfloat16` | `float32` only |
+| Distance metrics | `l2`, `cosine`, `ip` | `l2`, `cosine` |
+| Persistence | Explicit `save` / `load` / `load_legacy` files | SQLite database; survives reconnects |
+| Transactions | INSERT/UPDATE/DELETE/`save`/`load`/`load_legacy` require **autocommit** and are rejected inside a transaction. | Canonical writes use SQLite transactions and savepoints. Each maintenance step still requires autocommit. |
+| `knn_param` third argument | INTEGER `ef` | TEXT JSON `{"search_list_size": N}` |
+
+SQL vector inputs and outputs are always little-endian float32 blobs, including for half-precision HNSW tables.
 
 ## SQLite-backed DiskANN (experimental)
 
@@ -78,44 +95,32 @@ WHERE knn_search(embedding, knn_param(?, 10));
 
 A Python quickstart is in [examples/diskann.py](<examples/diskann.py>) and an
 explicit maintenance walkthrough is in
-[examples/diskann_maintenance.py](<examples/diskann_maintenance.py>). The essential
-publication loop is:
+[examples/diskann_maintenance.py](<examples/diskann_maintenance.py>). The Python
+and Node packages publish `status`, `control`, and `publish` helpers that drive
+the same fenced SQL protocol:
 
 ```python
-import json
+from vectorlite_py import publish, status
 
-status = lambda conn: json.loads(conn.execute(
-    "SELECT vectorlite_index_status('main','embeddings')").fetchone()[0])
-control = lambda conn, operation, options={}: conn.execute(
-    "INSERT INTO embeddings(operation,path) VALUES(?,?)",
-    (operation, json.dumps(options))).fetchall()
-
-control(conn, 'index_prepare')                  # optional per-job tuning here
-job = status(conn)['current_job']
-while job['phase'] == 0:
-    control(conn, 'index_snapshot_step', {
-        'job_id': job['job_id'], 'fence': job['fence'], 'max_records': 256})
-    job = status(conn)['current_job']
-ids = {'job_id': job['job_id'], 'fence': job['fence']}
-control(conn, 'index_claim_build', ids)
-candidate = json.loads(conn.execute(
-    "SELECT vectorlite_index_build('main','embeddings',?)",
-    (json.dumps({**ids, 'memory_budget_bytes': 134217728}),)).fetchone()[0])
-step = {**ids, 'candidate_token': candidate['candidate_token'], 'max_records': 256}
-for phase, operation in ((2, 'index_import_step'), (3, 'index_validate_step')):
-    while status(conn)['current_job']['phase'] == phase:
-        control(conn, operation, step)
-control(conn, 'index_publish', {
-    **ids, 'candidate_token': candidate['candidate_token']})
-control(conn, 'index_cleanup_step')
+publish(conn, table='embeddings')  # prepare → snapshot → build → import → validate → publish → cleanup
+print(status(conn, table='embeddings')['published_generation'])
 ```
 
-Run each maintenance statement in autocommit mode; do not wrap the campaign in
-one `BEGIN`/`COMMIT`. Use a separate worker connection for a file-backed database.
-Rows written after the job's cutoff stay canonical, are counted in
-`pending_count`, and are picked up by the next maintenance cycle.
+The equivalent SQL campaign is `index_prepare`, repeated `index_snapshot_step`,
+`index_claim_build`, `vectorlite_index_build`, repeated `index_import_step` and
+`index_validate_step`, `index_publish`, then `index_cleanup_step`. Recover a lost
+candidate with `index_cancel` or `index_restart`. If `index_claim_build` commits
+durably but this connection loses the in-memory session, recover with
+`index_cancel` (`force`), the original connection, or a retry of
+`index_claim_build`. Run each maintenance statement in autocommit mode; do not
+wrap the campaign in one `BEGIN`/`COMMIT`. Use a separate worker connection for
+a file-backed database. Rows written after the job's cutoff stay canonical, are
+counted in `pending_count`, and are picked up by the next maintenance cycle.
 
-DiskANN's named query option is a JSON object, not HNSW's numeric `ef`:
+`knn_param` chooses the third-argument meaning from the **SQLite type**, not from
+the table: INTEGER is HNSW `ef`, TEXT JSON is DiskANN `search_list_size`. Bind
+`k` as INTEGER. A type mismatch is accepted by `knn_param` and rejected later by
+`knn_search`. DiskANN's named query option is a JSON object:
 
 ```sql
 SELECT rowid, distance FROM embeddings
@@ -134,11 +139,14 @@ DiskANN notes for Python callers:
 - The native `insert_batch` interface requires a tagged C pointer and cannot be
   bound by Python's standard-library `sqlite3`; use `executemany` or ordinary
   multi-row `INSERT` statements.
-- HNSW's `save`/`load` commands are not supported. The DiskANN graph is stored in
-  the SQLite database and survives reconnects automatically.
+- HNSW's `save`/`load` commands are not supported. Current builds reject them
+  with `DiskANN data persists inside SQLite; use SQLite backup instead of save/load`.
+  Persist DiskANN data with a SQLite backup of the database; the graph is stored
+  in SQLite and survives reconnects automatically.
 - Use a file-backed database for data larger than memory. `:memory:` and `TEMP`
   databases cannot be opened by a second worker connection.
-- Direct shadow-table edits are not a supported API.
+- Direct shadow-table edits and `sqlite3_blob_write` are not a supported API.
+  Write only through the virtual table.
 
 See the [DiskANN API and operational guide](<doc/diskann.md>) for tuning, resource
 budgets, atomicity, maintenance, and current limitations. The Node.js package
@@ -155,8 +163,13 @@ The following functions can be used in any context.
 vectorlite_info() -- prints version info and the best SIMD target chosen by Highway at runtime.
 vector_from_json(json_string) -- converts a json array of type TEXT into BLOB(a c-style float32 array)
 vector_to_json(vector_blob) -- converts a vector of type BLOB(c-style float32 array) into a json array of type TEXT
-vector_distance(vector_blob1, vector_blob2, distance_type_str) -- calculate vector distance between two vectors, distance_type_str could be 'l2', 'cosine', 'ip' 
+vector_distance(vector_blob1, vector_blob2, distance_type_str) -- calculate vector distance between two vectors, distance_type_str could be 'l2', 'cosine', 'ip'
+vectorlite_index_status(schema, table) -- DiskANN status JSON; this is the DiskANN read path for generation, pending count and job state
 ```
+`vector_from_json` / `vector_to_json` are float32 helpers. Half-precision tables still use float32 blobs at the SQL boundary.
+
+`vectorlite_atomic_write` is an **internal** DiskANN journal helper. Application SQL should not call it.
+
 In fact, one can easily implement brute force searching using `vector_distance`, which returns 100% accurate search results:
 ```sql
 -- use a normal sqlite table
@@ -173,7 +186,7 @@ select rowid from my_table order by vector_distance({query_vector}, embedding, '
 The core of vectorlite is the [virtual table](https://www.sqlite.org/vtab.html) module, which is used to hold vector index and way faster than brute force approach at the cost of not being 100% accurate.
 A vectorlite table can be created using:
 
-SQL vector inputs and outputs are little-endian float32 blobs. The declared storage type can be `float32`, `float16` or `bfloat16`; half-precision tables quantize on insert/query and dequantize when reading the vector column. Supported metrics are `l2` (squared L2), `ip` and `cosine` (normalized inner-product distance).
+SQL vector inputs and outputs are little-endian float32 blobs. The declared HNSW storage type can be `float32`, `float16` or `bfloat16`; half-precision tables quantize on insert/query and dequantize when reading the vector column. HNSW metrics are `l2` (squared L2), `ip` and `cosine` (normalized inner-product distance). DiskANN currently accepts `float32` with `l2` or `cosine` only.
 
 ```sql
 -- Required fields: table_name, vector_name, dimension, max_elements
@@ -216,15 +229,35 @@ insert into {table_name}(operation, path) values ('save', '/path/to/index.bin');
 -- current in-memory index; on any error the existing index is left unchanged.
 insert into {table_name}(operation, path) values ('load', '/path/to/index.bin');
 ```
-New saves use a **versioned envelope** recording the vector dimension, element type (`float32`, `float16` or `bfloat16`), distance metric, normalization policy and native word size/endianness. These must match the receiving table on load. A successful save atomically replaces the destination; a failed load leaves the live index unchanged.
+New saves write a **checksummed version-2 envelope** (`VLTIDX01`) recording the vector dimension, element type (`float32`, `float16` or `bfloat16`), distance metric, normalization policy and native word size/endianness, plus a SHA-256 digest over the header and payload. These must match the receiving table on load. Default `load` accepts envelope v1 and v2 and rejects a checksum mismatch. A successful save atomically replaces the destination; a failed load leaves the live index unchanged.
 
-Loading also accepts **legacy raw HNSW files** from older Vectorlite builds or hnswlib. Raw files have no Vectorlite schema descriptor, so the receiving table's declaration is authoritative. The per-vector byte size and native layout must match, but equal-width types or dimensions with the same total byte size cannot be distinguished. Loading does not convert or re-normalize vectors or rebuild the graph: declare the intended schema. To upgrade, load the raw file and save again to write a versioned envelope.
+Raw/legacy HNSW files from older Vectorlite builds or hnswlib require the explicit `load_legacy` operation. Raw files are host-endian and have no Vectorlite schema descriptor, so the receiving table's declaration is authoritative only for `load_legacy`. The per-vector byte size and native layout must match, but equal-width types or dimensions with the same total byte size cannot be distinguished. Loading does not convert or re-normalize vectors or rebuild the graph: declare the intended schema. To upgrade, `load_legacy` the raw file and save again to write a versioned envelope.
+
+```sql
+-- Compatibility path for a raw hnswlib / older Vectorlite file:
+INSERT INTO my_table(operation, path) VALUES ('load_legacy', '/path/to/legacy-hnsw.bin');
+```
+
+HNSW `save`/`load`/`load_legacy` are privileged filesystem operations. When `VECTORLITE_INDEX_DIR` is set, those commands reject `..` and paths outside that directory. Unset keeps historical unrestricted paths.
 
 The receiving table's `max_elements` and `allow_replace_deleted` control capacity and deleted-slot reuse after loading. Capacity is at least the loaded element count; use a larger `max_elements` to allow growth. Other graph-construction parameters come from the saved graph.
 
 The HNSW in-memory index is held per database connection and survives schema reparses (e.g. `VACUUM`, `ALTER TABLE`, or DDL from other connections). It is lost when the connection closes unless you explicitly save it. On SQLite **3.31 or newer**, vectorlite tables are direct-only: application SQL can access them, but views and triggers cannot.
 
-Note: `operation`, `path`, and `distance` are reserved column names and cannot be used as the vector column name.
+Note: `operation`, `path`, `distance`, and `filter` are reserved column names and cannot be used as the vector column name. Hidden `operation`, `path`, and `filter` columns always **read as SQL NULL**. Write `operation`/`path` only with `INSERT`. Bind packed little-endian 8-byte rowids to `filter` for filtered search. DiskANN status is read with `vectorlite_index_status`, not by selecting those columns.
+
+HNSW INSERT/UPDATE/DELETE and `save`/`load`/`load_legacy` require autocommit. They are rejected inside a transaction. DiskANN canonical writes remain transactional.
+
+### Backend × `operation` / `path`
+
+The same hidden columns mean different things on each backend. Copying a command across backends fails in a backend-specific way.
+
+| Command | HNSW `path` | DiskANN `path` |
+|---|---|---|
+| `save` / `load` / `load_legacy` | Filesystem path to a versioned envelope (`load`) or raw HNSW file (`load_legacy`) | Rejected with `DiskANN data persists inside SQLite; use SQLite backup instead of save/load`. Use a SQLite backup. |
+| `index_prepare`, `consolidate`, `index_snapshot_step`, `index_claim_build`, `index_import_step`, `index_validate_step`, `index_publish`, `index_cancel`, `index_restart`, `index_cleanup_step` | Rejected (`unknown operation`; expected `save`, `load` or `load_legacy`) | TEXT JSON object for the fenced maintenance protocol |
+| `insert_batch` | Not used | Tagged native descriptor; unavailable from Python `sqlite3` and `node:sqlite` |
+| `knn_param(..., third)` | INTEGER `ef` | TEXT JSON `{"search_list_size": N}` |
 
 You can insert, update and delete a vectorlite table as if it's a normal sqlite table. 
 ```sql
@@ -238,10 +271,15 @@ The following functions should be only used when querying a vectorlite table
 ```sql
 -- returns knn_parameter that will be passed to knn_search(). 
 -- vector_blob: vector to search
--- k: how many nearest neighbors to search for
--- ef: optional, positive HNSW speed/accuracy parameter. Defaults to 10.
--- An override applies only to this query; later queries without ef use the default.
-knn_param(vector_blob, k, ef)
+-- k: how many nearest neighbors to search for; bind as INTEGER
+-- third argument is dispatched by SQLite type, not by table:
+--   INTEGER ef: optional positive HNSW speed/accuracy parameter. Defaults to 10.
+--   TEXT JSON: DiskANN options, currently only {"search_list_size": N}
+-- An HNSW ef override applies only to this query; later queries without ef use the default.
+-- A type mismatch is accepted by knn_param and rejected later by knn_search.
+knn_param(vector_blob, k)
+knn_param(vector_blob, k, ef)                         -- HNSW
+knn_param(vector_blob, k, '{"search_list_size":100}') -- DiskANN
 -- Should only be used in the `where clause` in a `select` statement to tell vectorlite to speed up the query using HNSW index
 -- vector_name should match the vectorlite table's definition
 -- knn_parameter is usually constructed using knn_param()
@@ -250,6 +288,9 @@ knn_search(vector_name, knn_parameter)
 select rowid, distance from my_vectorlite_table where knn_search(vector_name, knn_param({vector_blob}, {k}))
 -- An example of vector search query with pushed-down metadata(rowid) filter, requires sqlite_version >= 3.38 to run.
 select rowid, distance from my_vectorlite_table where knn_search(vector_name, knn_param({vector_blob}, {k})) and rowid in (1,2,3,4,5)
+-- Packed hidden `filter` BLOB: little-endian 8-byte rowids. Faster than a large `rowid IN (...)` list.
+-- HNSW IN and blob filters are capped and return SQLITE_TOOBIG when oversized.
+select rowid, distance from my_vectorlite_table where knn_search(vector_name, knn_param({vector_blob}, {k})) and filter = {packed_rowid_blob}
 ```
 
 ## Benchmark
@@ -506,7 +547,9 @@ import numpy as np
 Quick start of using vectorlite extension.
 """
 
-conn = sqlite3.connect(':memory:')
+# Python sqlite3 starts a transaction for DML unless isolation_level is None.
+# HNSW INSERT/UPDATE/DELETE/save/load require autocommit.
+conn = sqlite3.connect(':memory:', isolation_level=None)
 conn.enable_load_extension(True) # enable extension loading
 conn.load_extension(vectorlite_py.vectorlite_path()) # load vectorlite
 
@@ -633,14 +676,15 @@ select rowid, distance from my_table where knn_search(my_embedding, knn_param(ve
 
 select rowid, distance from my_table where knn_search(my_embedding, knn_param(vector_from_json('[1,2,3]'), 10)) or knn_search(my_embedding, knn_param(vector_from_json('[1,2,3]'), 10)) 
 ```
-2. Stored vectors may be `float32`, `float16` or `bfloat16`, but SQL vector inputs and outputs are always little-endian float32 blobs.
+2. HNSW stored vectors may be `float32`, `float16` or `bfloat16`, but SQL vector inputs and outputs are always little-endian float32 blobs. DiskANN stores `float32` only. `vector_from_json` / `vector_to_json` operate on those float32 blobs.
 3. ~~SIMD is only enabled on x86 platforms. Because the default implementation in hnswlib doesn't support SIMD on ARM. Vectorlite is 3x-4x slower on MacOS-ARM than MacOS-x64. I plan to improve it in the future.~~
 4. rowid in sqlite3 is of type int64_t and can be negative. However, rowid in a vectorlite table should be in this range `[0, min(max value of size_t, max value of int64_t)]`. The reason is rowid is used as `labeltype` in hnsw index, which has type `size_t`(usually 32-bit or 64-bit depending on the platform).
-5. HNSW mutations do not support transactions. DiskANN vectors/graph support SQLite transactions and savepoints; see the [DiskANN guide](<doc/diskann.md#transactions-and-persistence>).
+5. HNSW INSERT/UPDATE/DELETE and `save`/`load`/`load_legacy` require autocommit and are rejected inside a transaction. DiskANN vectors/graph support SQLite transactions and savepoints; see the [DiskANN guide](<doc/diskann.md#transactions-and-persistence>). DiskANN maintenance itself still requires autocommit for each step.
 6. Metadata filter(rowid filter) requires sqlite3 >= 3.38. Python 3.11's built-in `sqlite3` module typically bundles SQLite 3.39 or newer (>= 3.38); confirm the interpreter's SQLite version before relying on the filter. knn_search() without rowid fitler still works for old sqlite3.
 7. HNSW is held in memory; the SQLite-backed DiskANN alternative fetches records lazily from disk in a file-backed database.
 8. In HNSW, deleting a row only marks the vector as deleted and doesn't free the memory. The vector will not be included in later queries. However, if another vector is inserted with the same rowid, the memory will be reused.
 9. A vectorlite table can only have one vector column.
+10. Load vectorlite once per process against a single SQLite runtime. Reinstalling the same API table pointer is allowed. A second, different SQLite copy in the same process cannot load the same library.
 
 # Acknowledgement
 This project is greatly inspired by following projects

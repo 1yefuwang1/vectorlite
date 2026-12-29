@@ -1025,7 +1025,7 @@ fn batched_expand_preserves_sequential_distance_cache_clear_on_full_and_visit_li
     .unwrap();
 }
 
-// --- Format-6 store scoring hooks (`score_vectors_batch` /
+// --- Format-7 store scoring hooks (`score_vectors_batch` /
 // `start_point_distance`) and `search_candidates` ---------------------------
 
 /// Fixture whose public rowids are far from the native local ids, so a returned

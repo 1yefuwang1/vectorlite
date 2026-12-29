@@ -403,13 +403,17 @@ def test_diskann_sparse_rowids_filter_and_internal_ids(conn):
 def test_diskann_empty_table_and_negative_query_labels(conn):
     assert _knn(conn) == []
     _seed(conn)
-    assert _get(conn, -1) is None
-    assert conn.execute("SELECT rowid FROM v WHERE rowid IN (-1,-7)").fetchall() == []
-    assert conn.execute("SELECT rowid FROM v WHERE rowid IN (-1,1) ORDER BY rowid").fetchall() == [(1,)]
-    assert conn.execute(
-        "SELECT rowid FROM v WHERE knn_search(embedding,knn_param(?,3)) AND rowid=-1",
-        (_blob([1, 0]),),
-    ).fetchall() == []
+    with pytest.raises(sqlite3.OperationalError, match="non-negative"):
+        _get(conn, -1)
+    with pytest.raises(sqlite3.OperationalError, match="non-negative"):
+        conn.execute("SELECT rowid FROM v WHERE rowid IN (-1,-7)").fetchall()
+    with pytest.raises(sqlite3.OperationalError, match="non-negative"):
+        conn.execute("SELECT rowid FROM v WHERE rowid IN (-1,1) ORDER BY rowid").fetchall()
+    with pytest.raises(sqlite3.OperationalError, match="non-negative"):
+        conn.execute(
+            "SELECT rowid FROM v WHERE knn_search(embedding,knn_param(?,3)) AND rowid=-1",
+            (_blob([1, 0]),),
+        ).fetchall()
 
 
 def test_diskann_recreate_same_name_does_not_reuse_identity_or_cached_rows(conn):
@@ -911,7 +915,10 @@ def test_diskann_has_no_external_file_command(conn, tmp_path, operation):
     _seed(conn)
     path = tmp_path / "not-an-index.bin"
     before = _snapshot(conn)
-    with pytest.raises(sqlite3.DatabaseError):
+    with pytest.raises(
+        sqlite3.DatabaseError,
+        match="DiskANN data persists inside SQLite; use SQLite backup instead of save/load",
+    ):
         conn.execute("INSERT INTO v(operation,path) VALUES(?,?)", (operation, str(path)))
     assert not path.exists()
     assert _snapshot(conn) == before

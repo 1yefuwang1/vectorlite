@@ -232,7 +232,7 @@ mod tests {
                 "vector"
             ]
         );
-        // Format 6 makes the graph a rowid table addressed by one packed 64-bit
+        // Format 7 makes the graph a rowid table addressed by one packed 64-bit
         // INTEGER PRIMARY KEY: SQLite then emits no `pragma_index_list` entry for
         // it, so the only declared unique index is the (generation, entry) pair.
         assert!(!graph.without_rowid);

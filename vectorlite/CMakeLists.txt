@@ -46,9 +46,11 @@ elseif(MSVC)
     set(_rust_target "${_rust_arch}-pc-windows-msvc")
     set(_cargo_library vectorlite.dll)
 elseif(MINGW)
+    # Contributor mapping only. Official CI/release builds use MSVC, not MinGW.
     set(_rust_target "${_rust_arch}-pc-windows-gnu")
     set(_cargo_library vectorlite.dll)
 elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    # musl remains a contributor mapping; official wheels are manylinux GNU.
     if(VCPKG_TARGET_TRIPLET MATCHES "-linux-musl")
         set(_rust_target "${_rust_arch}-unknown-linux-musl")
     else()

@@ -16,7 +16,9 @@ vectorlite_path = os.environ.get("VECTORLITE_PATH", vectorlite_py.vectorlite_pat
 if vectorlite_path != vectorlite_py.vectorlite_path():
     print(f"Using local vectorlite: {vectorlite_path}")
 
-conn = sqlite3.connect(':memory:')
+# Python sqlite3 starts a transaction for DML unless isolation_level is None.
+# HNSW INSERT/UPDATE/DELETE/save/load require autocommit.
+conn = sqlite3.connect(':memory:', isolation_level=None)
 conn.enable_load_extension(True) # enable extension loading
 conn.load_extension(vectorlite_path) # loads vectorlite
 

@@ -21,7 +21,9 @@ data = np.float32(np.random.random((NUM_ELEMENTS, DIM)))
 
 def create_connection():
     # create connection to in-memory database
-    conn = sqlite3.connect(':memory:')
+    # Python sqlite3 starts a transaction for DML unless isolation_level is None.
+    # HNSW INSERT/UPDATE/DELETE/save/load require autocommit.
+    conn = sqlite3.connect(':memory:', isolation_level=None)
     conn.enable_load_extension(True)
     conn.load_extension(vectorlite_path)
     return conn

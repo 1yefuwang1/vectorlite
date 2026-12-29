@@ -2,8 +2,8 @@
 
 The `diskann(...)` backend stores vectors in SQLite and builds its **global
 DiskANN graph** with unmodified Microsoft DiskANN 0.60.0 Rust algorithms. It is an
-alternative to HNSW, not a change to HNSW's in-memory persistence or transaction
-behavior.
+alternative to HNSW, not a change to HNSW's in-memory persistence or autocommit
+mutation rules.
 
 This milestone is experimental and uses a **store-first, deferred-indexing** design:
 
@@ -394,7 +394,13 @@ this interface is for native C/Rust clients, not a raw-address Python workaround
 
 ## Maintenance on a worker connection
 
-Build steps are ordinary SQL, issued by your application. This worker helper runs
+Build steps are ordinary SQL, issued by your application. The Python package
+exports `status`, `control` and `publish`; the Node package exports the same
+helpers plus `packVector`. Those drivers wrap the fenced protocol below,
+including `index_cleanup_step`. Recover a lost candidate with `index_cancel` or
+`index_restart`. If `index_claim_build` commits durably but this connection loses
+the in-memory session, recover with `index_cancel` (`force`), the original
+connection, or a retry of `index_claim_build`. This worker helper runs
 the whole lifecycle for a **quiescent bulk load** - the application has finished
 writing before maintenance starts - and elects a no-op if the table is empty.
 Writes that land on another connection after the captured cutoff are valid and
@@ -512,6 +518,9 @@ building/importing, 3 validating, 4 validated, 5 completed, 6 abandoned), and
   `index_restart` with a fresh fence and a new build rather than reusing partial
   SQL progress. `index_cancel` abandons the job; `index_cleanup_step` reclaims
   garbage generations and retired history in bounded chunks.
+* If `index_claim_build` commits durably but this connection loses the in-memory
+  session, recover with `index_cancel` (`force`), the original connection, or a
+  retry of `index_claim_build`.
 * The example elects a no-op on an empty table because a bulk loader has nothing
   to index. The protocol itself supports population 0: prepare, capture (nothing to
   capture), claim, build (an explicit empty generation, no native constructor),
@@ -673,8 +682,11 @@ WHERE knn_search(embedding, knn_param(?, 10))
 ```
 
 The two-argument `knn_param(vector, k)` form works with either backend. A numeric
-third argument remains **HNSW `ef`** and is rejected by DiskANN. DiskANN accepts a
-JSON object containing only a positive integer `search_list_size`.
+third argument remains **HNSW `ef`**. `knn_param` dispatches by SQLite type, so
+DiskANN + INTEGER `ef` and HNSW + TEXT JSON are accepted by `knn_param` and
+rejected later by `knn_search`. DiskANN accepts a JSON object containing only a
+positive integer `search_list_size`. Filtered queries may use `rowid IN (...)`
+or the packed hidden `filter` BLOB of little-endian 8-byte rowids.
 
 Like existing vectorlite tables, queries require a KNN or rowid equality/IN
 constraint. Arbitrary SQL predicates are not automatically pushed into graph
@@ -1593,12 +1605,14 @@ on both sides.
   protected.
 
 Data automatically reopens with the database; there is no external index
-`save`/`load` command. Use normal SQLite backup/checkpoint procedures — the
-canonical vectors, published graph and job progress are all inside the database
-file. A running WAL database can have ordinary SQLite WAL/shared-memory files;
-these are not separate ANN index sidecars. The transaction guarantees above apply
-to DiskANN and ordinary SQLite tables, **not** to HNSW mutations in the same
-transaction.
+`save`/`load` command. Those HNSW file operations are rejected with
+`DiskANN data persists inside SQLite; use SQLite backup instead of save/load`.
+Use normal SQLite backup/checkpoint procedures — the canonical vectors, published
+graph and job progress are all inside the database file. A running WAL database
+can have ordinary SQLite WAL/shared-memory files; these are not separate ANN
+index sidecars. The transaction guarantees above apply to DiskANN and ordinary
+SQLite tables. HNSW INSERT/UPDATE/DELETE/`save`/`load`/`load_legacy` require
+autocommit and are rejected inside a transaction.
 
 The ten internal shadow tables, journal-carrier rows, the private atomic function
 and the candidate token internals are **not a supported editing/import API**.

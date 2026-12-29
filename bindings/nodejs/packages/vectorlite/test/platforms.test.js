@@ -27,6 +27,9 @@ function loadResolver(platform, arch) {
             if (name === 'os') {
                 return { platform: () => platform, arch: () => arch };
             }
+            if (name === './diskann.js') {
+                return require(path.join(__dirname, '../src/diskann.js'));
+            }
             packageRequests.push(name);
             return {
                 vectorlitePath() {
