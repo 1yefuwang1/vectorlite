@@ -20,7 +20,9 @@ import numpy as np
 Quick start of using vectorlite extension.
 """
 
-conn = sqlite3.connect(':memory:')
+# Python sqlite3 starts a transaction for DML unless isolation_level is None.
+# HNSW INSERT/UPDATE/DELETE/save/load require autocommit.
+conn = sqlite3.connect(':memory:', isolation_level=None)
 conn.enable_load_extension(True) # enable extension loading
 conn.load_extension(vectorlite_py.vectorlite_path()) # load vectorlite
 
