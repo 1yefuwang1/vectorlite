@@ -20,14 +20,21 @@ on:
   push:
     branches:
       - main
+    tags:
+      - 'v*'
 
   pull_request:
     branches:
       - main
 
+env:
+  CIBUILDWHEEL_VERSION: "3.3.1"
+
 jobs:
   check_version:
     name: Check version consistency
+    # Prerelease .dev tags are published by the scheduled workflow; skip the duplicate CI matrix.
+    if: ${{ !(github.event_name == 'push' && startsWith(github.ref, 'refs/tags/') && contains(github.ref_name, '.dev')) }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -35,9 +42,12 @@ jobs:
         with:
           python-version: '3.11'
       - run: python scripts/check_version.py
+      - name: Verify runtime notice inventory matches Cargo.lock
+        run: python scripts/check_runtime_inventory.py
 
   build_and_test:
     name: Build and test (${{ matrix.os }}, Rust stable)
+    if: ${{ !(github.event_name == 'push' && startsWith(github.ref, 'refs/tags/') && contains(github.ref_name, '.dev')) }}
     needs: check_version
     runs-on: ${{ matrix.os }}
     strategy:
@@ -225,6 +235,7 @@ jobs:
 
   build_wheels:
     name: Build Rust wheels on ${{ matrix.os }}
+    if: ${{ !(github.event_name == 'push' && startsWith(github.ref, 'refs/tags/') && contains(github.ref_name, '.dev')) }}
     needs: build_and_test
     runs-on: ${{ matrix.os }}
     defaults:
@@ -292,7 +303,7 @@ jobs:
           if [ "${RUNNER_OS:-}" = "Linux" ]; then
             # Linux wheels compile inside cibuildwheel's pinned manylinux_2_28
             # container (with the matching -release triplet), not with the Ubuntu host cc.
-            raw="manylinux_2_28-cibw3.3.1-${{ matrix.vcpkg_triplet }}"
+            raw="manylinux_2_28-cibw${CIBUILDWHEEL_VERSION}-${{ matrix.vcpkg_triplet }}"
           else
             compiler=unknown
             if command -v cc >/dev/null 2>&1; then
@@ -317,7 +328,7 @@ jobs:
           python-version: '3.11'
 
       - name: Install cibuildwheel
-        run: python -m pip install cibuildwheel==3.3.1
+        run: python -m pip install "cibuildwheel==${CIBUILDWHEEL_VERSION}"
 
       - name: Initialize the MSVC developer environment
         if: runner.os == 'Windows'
@@ -565,7 +576,9 @@ jobs:
 
   upload_release_assets:
     name: Upload validated wheels to release assets
-    if: ${{ github.event_name == 'workflow_dispatch' && (startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/heads/release/v')) }}
+    # Tag pushes can attach GitHub release assets. PyPI/npm stay behind the
+    # existing workflow_dispatch gates and repository tokens.
+    if: ${{ (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '.dev')) || (github.event_name == 'workflow_dispatch' && (startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/heads/release/v'))) }}
     needs: [build_and_test, build_wheels]
     runs-on: ubuntu-latest
     permissions:
@@ -582,7 +595,19 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          shopt -s nullglob
+          wheels=(wheelhouse/*.whl)
+          if [ "${#wheels[@]}" -eq 0 ]; then
+            echo "Error: no wheels found to upload as release assets"
+            exit 1
+          fi
           release_version="${GITHUB_REF_NAME#release/}"
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            release_version="${GITHUB_REF_NAME}"
+          fi
+          if ! gh release view "$release_version" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "$release_version" --repo "$GITHUB_REPOSITORY" --title "$release_version" --generate-notes
+          fi
           gh release upload "$release_version" wheelhouse/*.whl --repo "$GITHUB_REPOSITORY" --clobber
 
   upload_wheels:
@@ -601,6 +626,17 @@ jobs:
       - uses: actions/download-artifact@v8
         with:
           path: ./wheelhouse
+
+      - name: Require at least one wheel before Twine upload
+        shell: bash
+        run: |
+          shopt -s globstar nullglob
+          wheels=(wheelhouse/**/*.whl)
+          if [ "${#wheels[@]}" -eq 0 ]; then
+            echo "Error: Twine upload requires at least one .whl artifact"
+            exit 1
+          fi
+          printf 'Found %s wheel(s) for upload\n' "${#wheels[@]}"
 
       - name: Upload to test.pypi.org
         if: ${{ github.event.inputs.upload_wheel == 'testpypi' }}
@@ -643,6 +679,9 @@ jobs:
       - name: unzip wheels
         run: |
           sh extract_wheels.sh
+
+      - name: Checksum staged npm binaries against wheel payloads
+        run: python scripts/check_staged_npm_binaries.py
 
       - uses: actions/setup-node@v7
         with:

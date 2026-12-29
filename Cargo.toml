@@ -56,6 +56,10 @@ panic = "abort"
 [profile.release]
 opt-level = 3
 panic = "abort"
+# Thin LTO is intentionally omitted. This crate is a cdylib loaded through
+# SQLite's C ABI and links separately compiled C++ Highway/hnswlib archives;
+# enabling LTO without a full FFI/load verification could hide or break those
+# boundaries. Keep panic=abort as the unwind fence.
 
 [workspace]
 members = ["vectorlite/vectorlite-sqlite-sys"]

@@ -155,6 +155,15 @@ def test_native_overlay_precedes_project_and_tracks_cache_abi():
     assert source.index("$ENV{VCPKG_OVERLAY_TRIPLETS}") < source.index(managed_append)
     assert source.index("list(REMOVE_ITEM VCPKG_OVERLAY_TRIPLETS") < source.index(managed_append)
     assert 'set(VCPKG_OSX_DEPLOYMENT_TARGET "11.0")' in overlay
+    for triplet in (
+        "x64-linux-release.cmake",
+        "x64-windows-static-md-release.cmake",
+        "arm64-linux-release.cmake",
+    ):
+        contents = (ROOT / "cmake/triplets" / triplet).read_text(encoding="utf-8")
+        assert "set(VCPKG_BUILD_TYPE release)" in contents
+    assert "find_package(hwy CONFIG REQUIRED)" in source
+    assert "materializes the native installs that Cargo later consumes" in source
     assert "CMAKE_OSX_DEPLOYMENT_TARGET VERSION_LESS" in source
     native = (ROOT / "vectorlite/CMakeLists.txt").read_text(encoding="utf-8")
     assert "check_macos_artifact.py" in native
@@ -171,6 +180,7 @@ def test_sdist_explicitly_includes_new_build_and_notice_inputs():
     assert {
         "cmake/triplets/*.cmake", "scripts/check_macos_artifact.py",
         "scripts/check_generated_bindings.py", "scripts/collect_runtime_licenses.py",
+        "scripts/check_runtime_inventory.py", "scripts/check_staged_npm_binaries.py",
         "scripts/run_batch_native_test.py",
         "scripts/run_batch_tokio_host.py", "third_party/**",
         "vectorlite/src/**/*.rs", "vectorlite/include/*.h", "vectorlite/tests/*.py",
