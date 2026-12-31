@@ -43,6 +43,9 @@ def digest(payload):
 def cargo_lock_inventory_bytes(payload):
     """Return Cargo.lock bytes with workspace package versions canonicalized."""
     text = payload.decode("utf-8") if isinstance(payload, (bytes, bytearray)) else payload
+    # Windows nightly stamps rewrite the lockfile through text-mode writes, which
+    # can convert LF to CRLF. Inventory identity ignores those newline changes.
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
     normalized, count = WORKSPACE_LOCK_VERSION.subn(r"\g<1>0.0.0\g<2>", text)
     if count != len(WORKSPACE_LOCK_PACKAGES):
         raise ValueError(

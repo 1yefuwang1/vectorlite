@@ -197,13 +197,13 @@ def update_file_regex(path: Path, pattern: str, replacement: str) -> None:
     new_text, count = re.subn(pattern, replacement, text, flags=re.MULTILINE)
     if count == 0:
         raise SystemExit(f"no match for pattern in {path}")
-    path.write_text(new_text, encoding="utf-8")
+    path.write_text(new_text, encoding="utf-8", newline="\n")
 
 
 def update_json_version(path: Path, version: str) -> None:
     data = json.loads(path.read_text(encoding="utf-8"))
     data["version"] = version
-    path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8", newline="\n")
 
 
 def stamp(python_version: str, npm_version: str) -> None:
@@ -237,7 +237,7 @@ def stamp(python_version: str, npm_version: str) -> None:
     if "optionalDependencies" in data:
         for dep in data["optionalDependencies"]:
             data["optionalDependencies"][dep] = npm_version
-    main_pkg.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    main_pkg.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8", newline="\n")
 
     for pkg_name in PLATFORM_PACKAGES:
         update_json_version(nodejs_packages_dir() / pkg_name / "package.json", npm_version)

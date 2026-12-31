@@ -358,6 +358,9 @@ def test_runtime_inventory_digest_ignores_workspace_versions_but_not_external_cr
     external_path = tmp_path / "Cargo.lock.external"
     external_path.write_bytes(external)
     assert collector.cargo_lock_inventory_sha256(external_path) != digest
+    crlf_path = tmp_path / "Cargo.lock.crlf"
+    crlf_path.write_bytes(stamped.replace(b"\n", b"\r\n"))
+    assert collector.cargo_lock_inventory_sha256(crlf_path) == digest
 
 
 def test_runtime_collector_excludes_build_dev_and_proc_macro_subtrees():

@@ -16,9 +16,9 @@ based on the Cargo.lock inventory digest recorded in MANIFEST.json, and records
 each crate's registry archive checksum plus its Cargo-observed VCS metadata
 (including the pinned upstream DiskANN revision where the archive carries
 .cargo_vcs_info.json). That digest hashes Cargo.lock after canonicalizing the
-first-party `vectorlite` and `vectorlite-sqlite-sys` versions, so nightly
-version stamps do not require a new inventory while any external dependency
-change still does.
+first-party `vectorlite` and `vectorlite-sqlite-sys` versions and normalizing
+line endings, so nightly version stamps do not require a new inventory while
+any external dependency change still does.
 
 Each crate's declared SPDX expression is retained **without selecting or
 simplifying an OR alternative**. All license/copyright/notice files supplied in

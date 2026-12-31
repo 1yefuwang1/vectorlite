@@ -252,9 +252,15 @@ def test_nightly_stamp_keeps_runtime_license_inventory_valid(tmp_path):
     assert stamped_lock != original_lock
     assert hashlib.sha256(stamped_lock).hexdigest() != original_raw
     assert b'version = "0.3.0-nightly.20261229"' in stamped_lock
+    assert b"\r\n" not in stamped_lock
     assert checks.cargo_lock_inventory_sha256(tmp_path / "Cargo.lock") == original_inventory
     manifest = json.loads((tmp_path / "third_party/rust-runtime/MANIFEST.json").read_text())
     assert manifest["cargo_lock_sha256"] == original_inventory
+    checks.validate_runtime_notices(runtime_notices(tmp_path))
+
+    crlf_lock = stamped_lock.replace(b"\n", b"\r\n")
+    (tmp_path / "Cargo.lock").write_bytes(crlf_lock)
+    assert checks.cargo_lock_inventory_sha256(tmp_path / "Cargo.lock") == original_inventory
     checks.validate_runtime_notices(runtime_notices(tmp_path))
 
 
