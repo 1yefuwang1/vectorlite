@@ -67,7 +67,7 @@ def platform_payload(platform):
 def write_wheel(root, tag, filename, payload):
     directory = root / "wheelhouse" / f"vectorlite-wheel-{tag}"
     directory.mkdir(parents=True)
-    wheel = directory / f"vectorlite_py-0.3.0-py3-none-{tag}.whl"
+    wheel = directory / f"vectorlite_py-0.0.0-py3-none-{tag}.whl"
     with zipfile.ZipFile(wheel, "w") as archive:
         archive.writestr(f"vectorlite_py/{filename}", payload)
         archive.writestr("vectorlite_py/licenses/LICENSE.txt", (ROOT / "LICENSE").read_bytes())
