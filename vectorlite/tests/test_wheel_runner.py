@@ -29,10 +29,10 @@ def wheel_environment(tmp_path):
                 "    return str(Path(__file__).with_name('vectorlite'))\n",
                 encoding="utf-8",
             )
-        metadata = installed / "vectorlite_py-0.3.0.dist-info"
+        metadata = installed / "vectorlite_py-0.0.0.dist-info"
         metadata.mkdir()
         (metadata / "METADATA").write_text(
-            "Metadata-Version: 2.1\nName: vectorlite_py\nVersion: 0.3.0\n",
+            "Metadata-Version: 2.1\nName: vectorlite_py\nVersion: 0.0.0\n",
             encoding="utf-8",
         )
         # A stale checkout artifact must not make wheel-origin validation pass.

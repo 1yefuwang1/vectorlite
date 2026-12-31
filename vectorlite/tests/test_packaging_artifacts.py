@@ -16,6 +16,11 @@ ROOT = Path(__file__).resolve().parents[2]
 SPEC = importlib.util.spec_from_file_location("artifact_checks", ROOT / "scripts/check_macos_artifact.py")
 CHECKS = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(CHECKS)
+LOCK_SPEC = importlib.util.spec_from_file_location(
+    "cargo_lock_rewrite", ROOT / "vectorlite/tests/cargo_lock_rewrite.py"
+)
+LOCK = importlib.util.module_from_spec(LOCK_SPEC)
+LOCK_SPEC.loader.exec_module(LOCK)
 
 
 def macho(minimum=11, *, architecture=0x0100000C, file_type=6, legacy=False):
@@ -142,7 +147,7 @@ def test_actual_zip_notice_paths_and_expanded_sizes_are_bounded(name, payload):
 
 
 def test_actual_wheel_binary_floor_is_checked_not_only_filename(tmp_path):
-    wheel = tmp_path / "vectorlite_py-0.3.0-py3-none-macosx_11_0_arm64.whl"
+    wheel = tmp_path / "vectorlite_py-0.0.0-py3-none-macosx_11_0_arm64.whl"
     with zipfile.ZipFile(wheel, "w") as archive:
         for name, payload in notices().items():
             archive.writestr(CHECKS.NOTICE_PREFIX + name, payload)
@@ -336,30 +341,51 @@ def test_runtime_notice_payload_guards_missing_or_changed_crate_text(failure):
             CHECKS.notice_payloads(archive)
 
 
-def test_runtime_inventory_digest_ignores_workspace_versions_but_not_external_crates(tmp_path):
+def workspace_lock_starting_versions():
+    base = LOCK.checkout_base_version(ROOT)
+    return [
+        None,
+        "0.4.0",
+        "1.0.0",
+        f"{base}-nightly.20261231",
+        f"{base}-nightly.20261231.1",
+    ]
+
+
+@pytest.mark.parametrize("starting_workspace_version", workspace_lock_starting_versions())
+@pytest.mark.parametrize("newline", ["lf", "crlf"])
+def test_runtime_inventory_digest_ignores_workspace_versions_but_not_external_crates(
+    tmp_path, starting_workspace_version, newline
+):
     spec = importlib.util.spec_from_file_location("license_collector", ROOT / "scripts/collect_runtime_licenses.py")
     collector = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(collector)
     original = (ROOT / "Cargo.lock").read_bytes()
     digest = collector.cargo_lock_inventory_sha256(ROOT / "Cargo.lock")
-    stamped = original.replace(b'name = "vectorlite"\nversion = "0.3.0"', b'name = "vectorlite"\nversion = "0.3.0-nightly.20261229"', 1)
-    stamped = stamped.replace(
-        b'name = "vectorlite-sqlite-sys"\nversion = "0.3.0"',
-        b'name = "vectorlite-sqlite-sys"\nversion = "0.3.0-nightly.20261229"',
-        1,
-    )
-    assert stamped != original
+    current = original
+    if starting_workspace_version is not None:
+        current = original
+        for name in LOCK.WORKSPACE_PACKAGES:
+            current = LOCK.rewrite_lock_package_version(current, name, starting_workspace_version)
+    if newline == "crlf":
+        current = LOCK.to_crlf(current)
+        original_for_digest = tmp_path / "Cargo.lock.current"
+        original_for_digest.write_bytes(current)
+        assert collector.cargo_lock_inventory_sha256(original_for_digest) == digest
+    probe = LOCK.distinct_version(set(LOCK.lock_package_versions(current).values()))
+    stamped = LOCK.rewrite_workspace_versions(current, probe)
+    assert stamped != current
     stamped_path = tmp_path / "Cargo.lock"
     stamped_path.write_bytes(stamped)
-    assert hashlib.sha256(stamped).hexdigest() != hashlib.sha256(original).hexdigest()
+    assert hashlib.sha256(stamped).hexdigest() != hashlib.sha256(current).hexdigest()
     assert collector.cargo_lock_inventory_sha256(stamped_path) == digest
-    external = original.replace(b'name = "anyhow"\nversion = "1.0.105"', b'name = "anyhow"\nversion = "1.0.106"', 1)
-    assert external != original
+    external = LOCK.rewrite_external_package_version(current)
+    assert external != current
     external_path = tmp_path / "Cargo.lock.external"
     external_path.write_bytes(external)
     assert collector.cargo_lock_inventory_sha256(external_path) != digest
     crlf_path = tmp_path / "Cargo.lock.crlf"
-    crlf_path.write_bytes(stamped.replace(b"\n", b"\r\n"))
+    crlf_path.write_bytes(LOCK.to_crlf(stamped))
     assert collector.cargo_lock_inventory_sha256(crlf_path) == digest
 
 

@@ -62,28 +62,44 @@ def load_script(name):
 
 
 nightly = load_script("nightly_version")
+LOCK_SPEC = spec_from_file_location(
+    "cargo_lock_rewrite", ROOT / "vectorlite/tests/cargo_lock_rewrite.py"
+)
+LOCK = module_from_spec(LOCK_SPEC)
+LOCK_SPEC.loader.exec_module(LOCK)
+
+
+def checkout_base_version(root: Path = ROOT) -> str:
+    return LOCK.checkout_base_version(root)
+
+
+def nightly_stamp_versions(root: Path = ROOT) -> tuple[str, str]:
+    return LOCK.unused_nightly_versions(root, nightly.python_version_for, nightly.npm_version_for)
 
 
 def test_nightly_versions_are_monotonic_across_rebuilds_and_days():
-    first = nightly.python_version_for("0.3.0", "20261229", 0)
-    second = nightly.python_version_for("0.3.0", "20261229", 1)
-    next_day = nightly.python_version_for("0.3.0", "20261230", 0)
-    assert first == "0.3.0.dev2026122900"
-    assert second == "0.3.0.dev2026122901"
-    assert next_day == "0.3.0.dev2026123000"
+    base = checkout_base_version()
+    first = nightly.python_version_for(base, "20261229", 0)
+    second = nightly.python_version_for(base, "20261229", 1)
+    next_day = nightly.python_version_for(base, "20261230", 0)
+    assert first == f"{base}.dev2026122900"
+    assert second == f"{base}.dev2026122901"
+    assert next_day == f"{base}.dev2026123000"
     assert first < second < next_day
-    assert nightly.npm_version_for("0.3.0", "20261229", 0) == "0.3.0-nightly.20261229"
-    assert nightly.npm_version_for("0.3.0", "20261229", 1) == "0.3.0-nightly.20261229.1"
+    assert nightly.npm_version_for(base, "20261229", 0) == f"{base}-nightly.20261229"
+    assert nightly.npm_version_for(base, "20261229", 1) == f"{base}-nightly.20261229.1"
 
 
 def test_next_rebuild_increments_when_the_days_tag_already_exists():
-    tags = ["v0.3.0.dev2026122900", "v0.3.0.dev2026122800"]
-    assert nightly.next_rebuild("0.3.0", "20261229", tags) == 1
-    assert nightly.next_rebuild("0.3.0", "20261230", tags) == 0
+    base = checkout_base_version()
+    tags = [f"v{base}.dev2026122900", f"v{base}.dev2026122800"]
+    assert nightly.next_rebuild(base, "20261229", tags) == 1
+    assert nightly.next_rebuild(base, "20261230", tags) == 0
 
 
 def test_stamp_keeps_cmake_version_numeric_and_check_version_accepts_nightlies(tmp_path):
     copy_version_tree(tmp_path)
+    python_version, npm_version = nightly_stamp_versions(tmp_path)
     stamp = subprocess.run(
         [
             sys.executable,
@@ -92,28 +108,29 @@ def test_stamp_keeps_cmake_version_numeric_and_check_version_accepts_nightlies(t
             str(tmp_path),
             "stamp",
             "--python-version",
-            "0.3.0.dev2026122900",
+            python_version,
             "--npm-version",
-            "0.3.0-nightly.20261229",
+            npm_version,
         ],
         capture_output=True,
         text=True,
         check=False,
     )
     assert stamp.returncode == 0, stamp.stdout + stamp.stderr
-    assert (tmp_path / "VERSION").read_text(encoding="utf-8").strip() == "0.3.0"
+    base = checkout_base_version(tmp_path)
+    assert (tmp_path / "VERSION").read_text(encoding="utf-8").strip() == base
     pyproject = (tmp_path / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'version = "0.3.0.dev2026122900"' in pyproject
+    assert f'version = "{python_version}"' in pyproject
     init = (tmp_path / "bindings/python/vectorlite_py/__init__.py").read_text(encoding="utf-8")
-    assert "__version__ = '0.3.0-nightly.20261229'" in init
+    assert f"__version__ = '{npm_version}'" in init
     main_pkg = json.loads((tmp_path / "bindings/nodejs/packages/vectorlite/package.json").read_text())
-    assert main_pkg["version"] == "0.3.0-nightly.20261229"
-    assert set(main_pkg["optionalDependencies"].values()) == {"0.3.0-nightly.20261229"}
+    assert main_pkg["version"] == npm_version
+    assert set(main_pkg["optionalDependencies"].values()) == {npm_version}
     assert "@1yefuwang1/vectorlite-linux-arm64" in main_pkg["optionalDependencies"]
     linux_arm64 = json.loads(
         (tmp_path / "bindings/nodejs/packages/vectorlite-linux-arm64/package.json").read_text()
     )
-    assert linux_arm64["version"] == "0.3.0-nightly.20261229"
+    assert linux_arm64["version"] == npm_version
     result = subprocess.run(
         [sys.executable, str(ROOT / "scripts/check_version.py"), "--root", str(tmp_path)],
         capture_output=True,
@@ -121,7 +138,7 @@ def test_stamp_keeps_cmake_version_numeric_and_check_version_accepts_nightlies(t
         check=False,
     )
     assert result.returncode == 0, result.stdout + result.stderr
-    assert "Nightly Python version: 0.3.0.dev2026122900" in result.stdout
+    assert f"Nightly Python version: {python_version}" in result.stdout
 
 
 def test_release_check_version_still_requires_matching_base_versions():
@@ -151,6 +168,7 @@ def test_extract_wheels_accepts_nightly_wheel_filenames(tmp_path):
     shutil.copytree(ROOT / "third_party/diskann-0.60.0", tmp_path / "third_party/diskann-0.60.0")
     shutil.copytree(ROOT / "third_party/rust-runtime", tmp_path / "third_party/rust-runtime")
     shutil.copy2(ROOT / "Cargo.lock", tmp_path / "Cargo.lock")
+    python_version, _ = nightly_stamp_versions(ROOT)
 
     for platform, (tag, package, filename) in platforms.PLATFORMS.items():
         destination = tmp_path / "bindings/nodejs/packages" / package / "src" / filename
@@ -158,7 +176,7 @@ def test_extract_wheels_accepts_nightly_wheel_filenames(tmp_path):
         destination.write_bytes(b"not staged")
         directory = tmp_path / "wheelhouse" / f"vectorlite-wheel-{tag}"
         directory.mkdir(parents=True)
-        wheel = directory / f"vectorlite_py-0.3.0.dev2026122900-py3-none-{tag}.whl"
+        wheel = directory / f"vectorlite_py-{python_version}-py3-none-{tag}.whl"
         with zipfile.ZipFile(wheel, "w") as archive:
             archive.writestr(f"vectorlite_py/{filename}", platforms.platform_payload(platform))
             archive.writestr("vectorlite_py/licenses/LICENSE.txt", (ROOT / "LICENSE").read_bytes())
@@ -219,7 +237,8 @@ def runtime_notices(root: Path) -> dict[str, bytes]:
     return payloads
 
 
-def stamp_nightly(root: Path) -> None:
+def stamp_nightly(root: Path) -> tuple[str, str]:
+    python_version, npm_version = nightly_stamp_versions(root)
     stamp = subprocess.run(
         [
             sys.executable,
@@ -228,15 +247,16 @@ def stamp_nightly(root: Path) -> None:
             str(root),
             "stamp",
             "--python-version",
-            "0.3.0.dev2026122900",
+            python_version,
             "--npm-version",
-            "0.3.0-nightly.20261229",
+            npm_version,
         ],
         capture_output=True,
         text=True,
         check=False,
     )
     assert stamp.returncode == 0, stamp.stdout + stamp.stderr
+    return python_version, npm_version
 
 
 def test_nightly_stamp_keeps_runtime_license_inventory_valid(tmp_path):
@@ -246,20 +266,45 @@ def test_nightly_stamp_keeps_runtime_license_inventory_valid(tmp_path):
     checks = load_artifact_checks(tmp_path)
     original_inventory = checks.cargo_lock_inventory_sha256(tmp_path / "Cargo.lock")
 
-    stamp_nightly(tmp_path)
+    _, npm_version = stamp_nightly(tmp_path)
 
     stamped_lock = (tmp_path / "Cargo.lock").read_bytes()
     assert stamped_lock != original_lock
     assert hashlib.sha256(stamped_lock).hexdigest() != original_raw
-    assert b'version = "0.3.0-nightly.20261229"' in stamped_lock
+    assert f'version = "{npm_version}"'.encode() in stamped_lock
     assert b"\r\n" not in stamped_lock
     assert checks.cargo_lock_inventory_sha256(tmp_path / "Cargo.lock") == original_inventory
     manifest = json.loads((tmp_path / "third_party/rust-runtime/MANIFEST.json").read_text())
     assert manifest["cargo_lock_sha256"] == original_inventory
     checks.validate_runtime_notices(runtime_notices(tmp_path))
 
-    crlf_lock = stamped_lock.replace(b"\n", b"\r\n")
+    crlf_lock = LOCK.to_crlf(stamped_lock)
     (tmp_path / "Cargo.lock").write_bytes(crlf_lock)
+    assert checks.cargo_lock_inventory_sha256(tmp_path / "Cargo.lock") == original_inventory
+    checks.validate_runtime_notices(runtime_notices(tmp_path))
+
+    restamp_python, restamp_npm = nightly_stamp_versions(tmp_path)
+    assert restamp_npm != npm_version
+    stamp_nightly_with = subprocess.run(
+        [
+            sys.executable,
+            str(ROOT / "scripts/nightly_version.py"),
+            "--root",
+            str(tmp_path),
+            "stamp",
+            "--python-version",
+            restamp_python,
+            "--npm-version",
+            restamp_npm,
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert stamp_nightly_with.returncode == 0, stamp_nightly_with.stdout + stamp_nightly_with.stderr
+    restamped_lock = (tmp_path / "Cargo.lock").read_bytes()
+    assert restamped_lock != crlf_lock
+    assert f'version = "{restamp_npm}"'.encode() in restamped_lock
     assert checks.cargo_lock_inventory_sha256(tmp_path / "Cargo.lock") == original_inventory
     checks.validate_runtime_notices(runtime_notices(tmp_path))
 
@@ -267,14 +312,10 @@ def test_nightly_stamp_keeps_runtime_license_inventory_valid(tmp_path):
 def test_external_cargo_lock_change_still_requires_runtime_inventory_refresh(tmp_path):
     copy_license_inventory_tree(tmp_path)
     lock_path = tmp_path / "Cargo.lock"
-    original = lock_path.read_text(encoding="utf-8")
-    changed = original.replace(
-        'name = "anyhow"\nversion = "1.0.105"',
-        'name = "anyhow"\nversion = "1.0.106"',
-        1,
-    )
+    original = lock_path.read_bytes()
+    changed = LOCK.rewrite_external_package_version(original)
     assert changed != original
-    lock_path.write_text(changed, encoding="utf-8")
+    lock_path.write_bytes(changed)
     checks = load_artifact_checks(tmp_path)
     with pytest.raises(ValueError, match="Runtime license inventory must be refreshed after Cargo.lock changes"):
         checks.validate_runtime_notices(runtime_notices(tmp_path))
