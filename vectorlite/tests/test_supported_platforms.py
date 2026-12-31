@@ -88,6 +88,7 @@ def release_staging(tmp_path):
     def create(missing=None, extra_tag=None):
         (tmp_path / "scripts").mkdir()
         shutil.copy2(ROOT / "scripts/check_macos_artifact.py", tmp_path / "scripts")
+        shutil.copy2(ROOT / "scripts/collect_runtime_licenses.py", tmp_path / "scripts")
         shutil.copy2(ROOT / "LICENSE", tmp_path / "LICENSE")
         shutil.copy2(ROOT / "LICENSE-MIT", tmp_path / "LICENSE-MIT")
         shutil.copy2(ROOT / "LICENSE-APACHE", tmp_path / "LICENSE-APACHE")

@@ -8,6 +8,7 @@ lower final deployment target does not establish compatibility with that target.
 
 import argparse
 import hashlib
+import importlib.util
 import json
 from pathlib import Path
 import re
@@ -187,6 +188,15 @@ def notice_payloads(archive):
     return notices
 
 
+def cargo_lock_inventory_sha256(path):
+    """Hash Cargo.lock after ignoring nightly workspace version stamps."""
+    collector_path = Path(__file__).resolve().parent / "collect_runtime_licenses.py"
+    spec = importlib.util.spec_from_file_location("collect_runtime_licenses", collector_path)
+    collector = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(collector)
+    return collector.cargo_lock_inventory_sha256(path)
+
+
 def validate_runtime_notices(notices):
     """Verify committed inventory/lock identity and every runtime notice payload."""
     bundle = ROOT / "third_party/rust-runtime"
@@ -196,7 +206,7 @@ def validate_runtime_notices(notices):
     manifest = json.loads(expected_manifest)
     if manifest.get("format_version") != 1:
         raise ValueError("Unsupported runtime license manifest version")
-    if hashlib.sha256((ROOT / "Cargo.lock").read_bytes()).hexdigest() != manifest["cargo_lock_sha256"]:
+    if cargo_lock_inventory_sha256(ROOT / "Cargo.lock") != manifest["cargo_lock_sha256"]:
         raise ValueError("Runtime license inventory must be refreshed after Cargo.lock changes")
     if manifest["unresolved_notice_gaps"]:
         raise ValueError("Runtime license inventory reports unresolved notice gaps")
