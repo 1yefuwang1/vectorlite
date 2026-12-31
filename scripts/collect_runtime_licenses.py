@@ -22,6 +22,15 @@ TARGETS = [
     "x86_64-pc-windows-msvc",
     "aarch64-apple-darwin",
 ]
+# Nightly stamps rewrite only these first-party lockfile versions. External
+# crate identities must still change the inventory digest.
+WORKSPACE_LOCK_PACKAGES = ("vectorlite", "vectorlite-sqlite-sys")
+WORKSPACE_LOCK_VERSION = re.compile(
+    r'(^\[\[package\]\]\nname = "(?:'
+    + "|".join(re.escape(name) for name in WORKSPACE_LOCK_PACKAGES)
+    + r')"\nversion = ")[^"]*(")',
+    re.MULTILINE,
+)
 LEGAL = re.compile(r"copyright|permission (?:is hereby|to use)|redistribution and use|SPDX-License-Identifier", re.I)
 LEADING_COMMENTS = re.compile(r"(?:\s*//[^\n]*(?:\n|$)|\s*/\*[\s\S]*?\*/|\s+)*")
 TEXT_PREFIXES = ("license", "licence", "copying", "copyright", "notice", "unlicense")
@@ -29,6 +38,22 @@ TEXT_PREFIXES = ("license", "licence", "copying", "copyright", "notice", "unlice
 
 def digest(payload):
     return hashlib.sha256(payload).hexdigest()
+
+
+def cargo_lock_inventory_bytes(payload):
+    """Return Cargo.lock bytes with workspace package versions canonicalized."""
+    text = payload.decode("utf-8") if isinstance(payload, (bytes, bytearray)) else payload
+    normalized, count = WORKSPACE_LOCK_VERSION.subn(r"\g<1>0.0.0\g<2>", text)
+    if count != len(WORKSPACE_LOCK_PACKAGES):
+        raise ValueError(
+            "Cargo.lock must contain version entries for workspace packages "
+            + ", ".join(WORKSPACE_LOCK_PACKAGES)
+        )
+    return normalized.encode("utf-8")
+
+
+def cargo_lock_inventory_sha256(path):
+    return digest(cargo_lock_inventory_bytes(Path(path).read_bytes()))
 
 
 def selected(data):
@@ -135,7 +160,7 @@ def collect(metadata, output):
         })
     chosen = {(record["name"], record["version"]) for record in records}
     manifest = {
-        "format_version": 1, "cargo_lock_sha256": digest((ROOT / "Cargo.lock").read_bytes()),
+        "format_version": 1, "cargo_lock_sha256": cargo_lock_inventory_sha256(ROOT / "Cargo.lock"),
         "target_triples": TARGETS, "collection_method": "cargo metadata --locked --format-version 1 --offline --filter-platform <target>; normal-edge traversal from vectorlite stopping before proc-macro subtrees",
         "scope": "Conservative union of selected external normal runtime dependencies for official target triples; build/dev/proc-macro dependencies and unused optional dependency branches excluded. Project/workspace MIT OR Apache-2.0 license files and native HNSW/Highway notices are packaged separately. Rust standard-library/toolchain licensing is outside this crate inventory. This manifest is provenance, not legal review or a redistribution-compliance certification.",
         "excluded_packages": [{"name": name, "version": version} for name, version in sorted(exclusions - chosen)],

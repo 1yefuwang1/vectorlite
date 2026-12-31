@@ -2,6 +2,7 @@
 
 from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
+import hashlib
 import json
 import shutil
 import subprocess
@@ -143,6 +144,7 @@ def test_extract_wheels_accepts_nightly_wheel_filenames(tmp_path):
 
     (tmp_path / "scripts").mkdir()
     shutil.copy2(ROOT / "scripts/check_macos_artifact.py", tmp_path / "scripts")
+    shutil.copy2(ROOT / "scripts/collect_runtime_licenses.py", tmp_path / "scripts")
     shutil.copy2(ROOT / "LICENSE", tmp_path / "LICENSE")
     shutil.copy2(ROOT / "LICENSE-MIT", tmp_path / "LICENSE-MIT")
     shutil.copy2(ROOT / "LICENSE-APACHE", tmp_path / "LICENSE-APACHE")
@@ -182,6 +184,94 @@ def test_extract_wheels_accepts_nightly_wheel_filenames(tmp_path):
 
     result = platforms.extract_wheels(tmp_path)
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+def copy_license_inventory_tree(destination: Path) -> None:
+    copy_version_tree(destination)
+    (destination / "scripts").mkdir(parents=True, exist_ok=True)
+    for name in ("nightly_version.py", "check_macos_artifact.py", "collect_runtime_licenses.py"):
+        shutil.copy2(ROOT / "scripts" / name, destination / "scripts" / name)
+    shutil.copytree(ROOT / "third_party/diskann-0.60.0", destination / "third_party/diskann-0.60.0")
+    shutil.copytree(ROOT / "third_party/rust-runtime", destination / "third_party/rust-runtime")
+
+
+def load_artifact_checks(root: Path):
+    spec = spec_from_file_location("artifact_checks", root / "scripts/check_macos_artifact.py")
+    module = module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def runtime_notices(root: Path) -> dict[str, bytes]:
+    payloads = {
+        "LICENSE.txt": (root / "LICENSE").read_bytes(),
+        "LICENSE-MIT.txt": (root / "LICENSE-MIT").read_bytes(),
+        "LICENSE-APACHE.txt": (root / "LICENSE-APACHE").read_bytes(),
+    }
+    for component in ("hnswlib", "highway"):
+        payloads[f"{component}/LICENSE.txt"] = (root / "LICENSE").read_bytes()
+    for name in ("LICENSE.txt", "NOTICE.txt", "PROVENANCE.json"):
+        payloads[f"diskann-0.60.0/{name}"] = (root / "third_party/diskann-0.60.0" / name).read_bytes()
+    runtime = root / "third_party/rust-runtime"
+    for path in runtime.rglob("*"):
+        if path.is_file():
+            payloads[f"rust-runtime/{path.relative_to(runtime).as_posix()}"] = path.read_bytes()
+    return payloads
+
+
+def stamp_nightly(root: Path) -> None:
+    stamp = subprocess.run(
+        [
+            sys.executable,
+            str(ROOT / "scripts/nightly_version.py"),
+            "--root",
+            str(root),
+            "stamp",
+            "--python-version",
+            "0.3.0.dev2026122900",
+            "--npm-version",
+            "0.3.0-nightly.20261229",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert stamp.returncode == 0, stamp.stdout + stamp.stderr
+
+
+def test_nightly_stamp_keeps_runtime_license_inventory_valid(tmp_path):
+    copy_license_inventory_tree(tmp_path)
+    original_lock = (tmp_path / "Cargo.lock").read_bytes()
+    original_raw = hashlib.sha256(original_lock).hexdigest()
+    checks = load_artifact_checks(tmp_path)
+    original_inventory = checks.cargo_lock_inventory_sha256(tmp_path / "Cargo.lock")
+
+    stamp_nightly(tmp_path)
+
+    stamped_lock = (tmp_path / "Cargo.lock").read_bytes()
+    assert stamped_lock != original_lock
+    assert hashlib.sha256(stamped_lock).hexdigest() != original_raw
+    assert b'version = "0.3.0-nightly.20261229"' in stamped_lock
+    assert checks.cargo_lock_inventory_sha256(tmp_path / "Cargo.lock") == original_inventory
+    manifest = json.loads((tmp_path / "third_party/rust-runtime/MANIFEST.json").read_text())
+    assert manifest["cargo_lock_sha256"] == original_inventory
+    checks.validate_runtime_notices(runtime_notices(tmp_path))
+
+
+def test_external_cargo_lock_change_still_requires_runtime_inventory_refresh(tmp_path):
+    copy_license_inventory_tree(tmp_path)
+    lock_path = tmp_path / "Cargo.lock"
+    original = lock_path.read_text(encoding="utf-8")
+    changed = original.replace(
+        'name = "anyhow"\nversion = "1.0.105"',
+        'name = "anyhow"\nversion = "1.0.106"',
+        1,
+    )
+    assert changed != original
+    lock_path.write_text(changed, encoding="utf-8")
+    checks = load_artifact_checks(tmp_path)
+    with pytest.raises(ValueError, match="Runtime license inventory must be refreshed after Cargo.lock changes"):
+        checks.validate_runtime_notices(runtime_notices(tmp_path))
 
 
 def test_nightly_workflow_never_publishes_from_prs_or_latest():

@@ -247,7 +247,11 @@ def test_upstream_provenance_and_own_npm_license_remain_distinct():
 def test_runtime_inventory_is_registry_only_and_retains_every_exact_notice():
     bundle = ROOT / "third_party/rust-runtime"
     manifest = json.loads((bundle / "MANIFEST.json").read_text())
-    assert manifest["cargo_lock_sha256"] == hashlib.sha256((ROOT / "Cargo.lock").read_bytes()).hexdigest()
+    spec = importlib.util.spec_from_file_location("license_collector", ROOT / "scripts/collect_runtime_licenses.py")
+    collector = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(collector)
+    assert manifest["cargo_lock_sha256"] == collector.cargo_lock_inventory_sha256(ROOT / "Cargo.lock")
+    assert CHECKS.cargo_lock_inventory_sha256(ROOT / "Cargo.lock") == manifest["cargo_lock_sha256"]
     assert manifest["unresolved_notice_gaps"] == []
     assert set(manifest["target_triples"]) == {
         "x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu",
@@ -330,6 +334,30 @@ def test_runtime_notice_payload_guards_missing_or_changed_crate_text(failure):
     with zipfile.ZipFile(zip_payloads(payloads)) as archive:
         with pytest.raises(ValueError, match="runtime"):
             CHECKS.notice_payloads(archive)
+
+
+def test_runtime_inventory_digest_ignores_workspace_versions_but_not_external_crates(tmp_path):
+    spec = importlib.util.spec_from_file_location("license_collector", ROOT / "scripts/collect_runtime_licenses.py")
+    collector = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(collector)
+    original = (ROOT / "Cargo.lock").read_bytes()
+    digest = collector.cargo_lock_inventory_sha256(ROOT / "Cargo.lock")
+    stamped = original.replace(b'name = "vectorlite"\nversion = "0.3.0"', b'name = "vectorlite"\nversion = "0.3.0-nightly.20261229"', 1)
+    stamped = stamped.replace(
+        b'name = "vectorlite-sqlite-sys"\nversion = "0.3.0"',
+        b'name = "vectorlite-sqlite-sys"\nversion = "0.3.0-nightly.20261229"',
+        1,
+    )
+    assert stamped != original
+    stamped_path = tmp_path / "Cargo.lock"
+    stamped_path.write_bytes(stamped)
+    assert hashlib.sha256(stamped).hexdigest() != hashlib.sha256(original).hexdigest()
+    assert collector.cargo_lock_inventory_sha256(stamped_path) == digest
+    external = original.replace(b'name = "anyhow"\nversion = "1.0.105"', b'name = "anyhow"\nversion = "1.0.106"', 1)
+    assert external != original
+    external_path = tmp_path / "Cargo.lock.external"
+    external_path.write_bytes(external)
+    assert collector.cargo_lock_inventory_sha256(external_path) != digest
 
 
 def test_runtime_collector_excludes_build_dev_and_proc_macro_subtrees():

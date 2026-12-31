@@ -12,11 +12,13 @@ dependency**. Cargo.lock records the registry archive checksums; there is no
 Cargo dependency patch, local path source, vendored DiskANN algorithm/provider
 source, fork, or private-helper copy. The current inventory has 65 selected
 external runtime crates (17 excluded build/dev/proc-macro/optional packages), is
-based on Cargo.lock SHA-256
-236324cf4f89cc937d3575d3f9c99cc4dcb9981b00ad6e7a487b0bab880ac1d1, and records
+based on the Cargo.lock inventory digest recorded in MANIFEST.json, and records
 each crate's registry archive checksum plus its Cargo-observed VCS metadata
 (including the pinned upstream DiskANN revision where the archive carries
-.cargo_vcs_info.json).
+.cargo_vcs_info.json). That digest hashes Cargo.lock after canonicalizing the
+first-party `vectorlite` and `vectorlite-sqlite-sys` versions, so nightly
+version stamps do not require a new inventory while any external dependency
+change still does.
 
 Each crate's declared SPDX expression is retained **without selecting or
 simplifying an OR alternative**. All license/copyright/notice files supplied in
@@ -53,9 +55,10 @@ refuses to overwrite an existing output directory.
 Review the new inventory, declared expressions, missing-notice list, source
 provenance, and target-feature changes before replacing committed inputs. The
 collection algorithm and official target triples are part of the manifest. CI
-packaging checks require the committed lock file hash, source bundle README/
-MANIFEST identity, and every bundled notice's SHA-256 to match the current
-inventory.
+packaging checks require the committed inventory digest of Cargo.lock, source
+bundle README/MANIFEST identity, and every bundled notice's SHA-256 to match
+the current inventory. Nightly builds may rewrite the workspace crate versions
+in Cargo.lock; those first-party stamps are excluded from the digest.
 
 Every release wheel contains this entire versioned union under
 vectorlite_py/licenses/rust-runtime, and native npm staging preserves it under
