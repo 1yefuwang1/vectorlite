@@ -232,6 +232,10 @@ def test_upstream_provenance_and_own_npm_license_remain_distinct():
         directory = ROOT / "bindings/nodejs/packages" / package
         manifest = json.loads((directory / "package.json").read_text())
         assert manifest["license"] == "(MIT OR Apache-2.0)"
+        assert manifest["repository"] == {
+            "type": "git",
+            "url": "https://github.com/1yefuwang1/vectorlite",
+        }
         assert {"src", "LICENSE", "LICENSE-MIT", "LICENSE-APACHE"} <= set(manifest["files"])
         for name in ("LICENSE", "LICENSE-MIT", "LICENSE-APACHE"):
             assert (directory / name).read_bytes() == (ROOT / name).read_bytes()
