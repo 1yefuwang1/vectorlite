@@ -195,6 +195,14 @@ def check_license_metadata(errors: list) -> None:
                 errors.append(f"  {packaged}: missing")
             elif packaged.read_bytes() != source.read_bytes():
                 errors.append(f"  {packaged}: differs from repository root {name}")
+        repository = manifest.get("repository")
+        repository_url = repository.get("url") if isinstance(repository, dict) else repository
+        expected_repository = "https://github.com/1yefuwang1/vectorlite"
+        if repository_url != expected_repository:
+            errors.append(
+                f"  {package_dir / 'package.json'}: repository '{repository_url}', "
+                f"expected '{expected_repository}'"
+            )
 
 
 def main() -> None:

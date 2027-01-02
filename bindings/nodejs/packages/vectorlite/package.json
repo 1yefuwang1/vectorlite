@@ -2,6 +2,10 @@
   "name": "vectorlite",
   "version": "0.3.0",
   "homepage": "https://github.com/1yefuwang1/vectorlite",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/1yefuwang1/vectorlite"
+  },
   "main": "src/index.js",
   "files": [
     "src",

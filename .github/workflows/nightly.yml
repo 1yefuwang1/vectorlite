@@ -321,6 +321,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      id-token: write
     steps:
       - uses: actions/checkout@v7
 
@@ -392,9 +393,32 @@ jobs:
 
       - name: Publish npm packages under the nightly dist-tag
         working-directory: bindings/nodejs
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_PUBLISH_TOKEN }}
         run: |
+          node --version
+          npm --version
+          python - <<'PY'
+          import subprocess
+          import sys
+
+          npm_version = subprocess.check_output(["npm", "--version"], text=True).strip()
+          parts = tuple(int(part) for part in npm_version.split(".")[:3])
+          # Trusted publishing needs npm 11.5.1+. Node 26 ships a newer CLI, and
+          # npm publish --tag nightly is part of that publish flow.
+          if parts[0] < 11 or (parts[0] == 11 and parts < (11, 5, 1)):
+              raise SystemExit(
+                  f"npm {npm_version} is too old for trusted publishing with --tag nightly"
+              )
+          print(f"Publishing with npm {npm_version} via GitHub OIDC trusted publishing")
+          PY
+          # setup-node writes //registry.npmjs.org/:_authToken=${NODE_AUTH_TOKEN}.
+          # With no token configured, that placeholder expands empty and can keep
+          # npm from starting the OIDC exchange. Drop the token line so publish
+          # authenticates with the workflow id-token.
+          npmrc="${NPM_CONFIG_USERCONFIG:-$HOME/.npmrc}"
+          if [ -f "$npmrc" ]; then
+            grep -v '_authToken' "$npmrc" > "$npmrc.oidc" || true
+            mv "$npmrc.oidc" "$npmrc"
+          fi
           mv package.json.tpl package.json
           npm publish --workspaces --access public --tag nightly
 

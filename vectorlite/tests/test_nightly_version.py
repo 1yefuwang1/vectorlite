@@ -127,10 +127,16 @@ def test_stamp_keeps_cmake_version_numeric_and_check_version_accepts_nightlies(t
     assert main_pkg["version"] == npm_version
     assert set(main_pkg["optionalDependencies"].values()) == {npm_version}
     assert "@1yefuwang1/vectorlite-linux-arm64" in main_pkg["optionalDependencies"]
+    expected_repository = {
+        "type": "git",
+        "url": "https://github.com/1yefuwang1/vectorlite",
+    }
+    assert main_pkg["repository"] == expected_repository
     linux_arm64 = json.loads(
         (tmp_path / "bindings/nodejs/packages/vectorlite-linux-arm64/package.json").read_text()
     )
     assert linux_arm64["version"] == npm_version
+    assert linux_arm64["repository"] == expected_repository
     result = subprocess.run(
         [sys.executable, str(ROOT / "scripts/check_version.py"), "--root", str(tmp_path)],
         capture_output=True,
@@ -335,5 +341,12 @@ def test_nightly_workflow_never_publishes_from_prs_or_latest():
     assert "ubuntu-24.04-arm" in workflow
     assert "aarch64-unknown-linux-gnu" in workflow
     assert "vectorlite-linux-arm64" in workflow
+    assert "id-token: write" in workflow
+    assert "NPM_PUBLISH_TOKEN" not in workflow
+    assert "NODE_AUTH_TOKEN: ${{ secrets." not in workflow
+    assert "registry-url: 'https://registry.npmjs.org'" in workflow
+    assert "_authToken" in workflow
     ci = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
     assert "nightly" not in ci
+    assert "NPM_PUBLISH_TOKEN" in ci
+    assert "id-token: write" not in ci

@@ -93,3 +93,17 @@ test('supported platform package manifests retain their platform constraints', (
         assert.deepEqual(manifest.cpu, [arch]);
     }
 });
+
+test('published package manifests name the GitHub repository used for trusted publishing', () => {
+    const expectedRepository = {
+        type: 'git',
+        url: 'https://github.com/1yefuwang1/vectorlite',
+    };
+    assert.deepEqual(mainManifest.repository, expectedRepository);
+    for (const { packageName } of supportedPlatforms) {
+        const manifest = JSON.parse(fs.readFileSync(
+            path.join(packagesRoot, packageName, 'package.json'), 'utf8',
+        ));
+        assert.deepEqual(manifest.repository, expectedRepository);
+    }
+});
